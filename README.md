@@ -5,6 +5,7 @@ Curated, save-safe, zero-DX12-hook mod pack for GTA VI (`1.0.2.1`) running on `s
 Every file is SHA-256 verified in [`manifest.json`](manifest.json), with zero shader-cache invalidation and a safe 1-command installer/updater that never overwrites saves, `vodka.exe`, `cache/`, or personal Modmee character presets.
 
 > **For AI agents & automated installers:** Read [`INSTALL-GUIDE.md`](INSTALL-GUIDE.md) and [`manifest.json`](manifest.json) for the exact install, update, preserve-list, and verification workflow.
+> **Want the companion third-party mods too (VISE, ExtendedShops, RunAnywhere, Simple Camera VI, No Filter)?** See [`RECOMMENDED-UPSTREAM-MODS.md`](RECOMMENDED-UPSTREAM-MODS.md) for official upstream links, tested versions, and conflict-free configs.
 
 ## Prerequisites
 

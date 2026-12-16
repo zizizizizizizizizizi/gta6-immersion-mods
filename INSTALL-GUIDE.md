@@ -79,3 +79,7 @@ After launching the game once, check `<InstallRoot>\bin\vise.log` and plugin log
 - To disable a plugin temporarily: move `<Mod>.asi` from `bin\plugins\` into `bin\plugins\disabled\`.
 - To disable a Luau script temporarily: move `<Script>.luau` from `bin\scripts\` into `bin\scripts\disabled\`.
 - To roll back an update: restore files from `<InstallRoot>\mod-pack-backups\<timestamp>\`.
+
+## 7. Optional Companion Third-Party Mods
+
+For unmodified upstream mods tested alongside this pack (**VISE**, **ExtendedShops**, **RunAnywhere**, **Simple Camera VI**, **No Filter**) — including official GitHub links, recommended conflict-free `.ini` settings, and the full hotkey map — see [`RECOMMENDED-UPSTREAM-MODS.md`](RECOMMENDED-UPSTREAM-MODS.md).
