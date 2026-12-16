@@ -1,0 +1,277 @@
+diff --git a/source/src/creator.inc b/source/src/creator.inc
+index cc8f886..57ff9aa 100644
+--- a/source/src/creator.inc
++++ b/source/src/creator.inc
+@@ -4102,6 +4102,9 @@ void cc_start_name(int n)
+             return;
+         }
+ }
++int g_cc_active_slot[2] = {0, 0};  // 0 Lucia, 1 Jason: currently selected/saved slot for UI highlight
++int& cc_active_slot_of(uint32_t who) { return g_cc_active_slot[who == PERSCHAR_JASON ? 1 : 0]; }
++bool g_wself_pending_save[2] = {false, false};
+ void cc_slot_new()
+ {
+     std::error_code ec;
+@@ -4119,6 +4122,7 @@ void cc_slot_new()
+         g_cc_note = "Could not save this character.";
+         return;
+     }
++    cc_active_slot_of(g_cc_who) = n;
+     g_cc_note = "Saved as character " + std::to_string(n) + ". Use Rename in Saved characters to name it.";
+     if (g_cc.page == P_SAVED) cc_start_name(n);
+     logf("creator: saved as character %d (%ls)", n, cc_slot_file(n).filename().c_str());
+@@ -4137,6 +4141,7 @@ void cc_slot_load(int n)
+     cc_mark(-1);
+     std::string look;
+     cc_load_from(cc_slot_file(n), &look);
++    cc_active_slot_of(g_cc_who) = n;
+     if (auto* controls = f5_controls(sk_model_of(player_ptr())))
+         controls->manual.clear();  // choosing a different slot ends the old manual overrides
+     g_cc_retry_all = true;
+@@ -4145,6 +4150,15 @@ void cc_slot_load(int n)
+         gn_put(c);
+ #endif
+     cc_touch();
++    cc_save();  // persist immediately so the played/world character file reflects the loaded slot right away
++    if ((g_cc_who == PERSCHAR_LUCIA || g_cc_who == PERSCHAR_JASON) && g_cc_who != g_who_played) {
++        g_wself_pending_save[g_cc_who == PERSCHAR_JASON ? 1 : 0] = true;
++        if (g_subj.on && g_subj.who == g_cc_who) {
++            // Force a fresh calm shape settle before snapshotting the newly loaded slot to modmee_world_<who>.txt
++            g_subj.shaped = false;
++            g_subj.calm_since = 0;
++        }
++    }
+     g_cc_note = "Character " + std::to_string(n) + " is on.";
+     // the person the character sits on: asked for when it is not the one worn now
+     std::string head;
+@@ -4193,6 +4207,8 @@ void cc_slot_del(int n)
+     ec.clear();
+     std::filesystem::rename(f, bin / (std::wstring(stamp) + f.filename().wstring()), ec);
+     if (!ec) {
++        if (cc_active_slot_of(g_cc_who) == n)
++            cc_active_slot_of(g_cc_who) = 0;
+         g_cc_note = "Character " + std::to_string(n) + " removed (a copy is kept in modmee_saved\\removed).";
+         logf("creator: saved character %d moved to modmee_saved\\removed", n);
+     } else {
+@@ -5601,6 +5617,7 @@ struct WorldSelf {
+     std::vector<std::pair<uint32_t, float>> ctl;
+     std::vector<Item> items;  // the pieces the editor's copy wore
+     int gen = 0;
++    int body_gen = 0;
+     bool loaded = false;
+ } g_wself[2];
+ // A whole-look selection is independent of any F5 mirror. Only a verified
+@@ -5716,13 +5733,21 @@ void wself_snapshot(uint32_t who, uintptr_t doll, vise::NativeHandle dh, bool to
+ {
+     if ((who != PERSCHAR_LUCIA && who != PERSCHAR_JASON) || !doll)
+         return;
+-    if (g_subj.on && doll == g_subj.ptr && g_shape_base == &g_subj.preview_defaults)
++    // Allow preview_defaults for the non-played protagonist (e.g. customizing Lucia while playing Jason),
++    // because read_story_defaults() only runs when that protagonist is actively played; still require
++    // !g_subj.cross, non-empty preview_defaults, and valid_story_controls(body).
++    const bool using_preview_base = g_subj.on && doll == g_subj.ptr && g_shape_base == &g_subj.preview_defaults;
++    if (using_preview_base && (g_subj.who == g_subj.real_who || g_subj.cross || g_subj.preview_defaults.empty()))
+         own_body = false;
+     std::vector<std::pair<uint32_t, float>> body;
+     if (own_body) {
+         body = read_body(doll);
+         if (body.size() < 20)
+             return;
++        if (using_preview_base && !valid_story_controls(body))
++            own_body = false;
++    }
++    if (own_body) {
+         // The body as it is read must be the one that is held on it: a control the game has put back to its own value
+         // since the last shape pass (a change of clothes does that) is not the character's - nothing of this body is
+         // taken then; the next reading, or the record kept before, stands.
+@@ -5746,10 +5771,15 @@ void wself_snapshot(uint32_t who, uintptr_t doll, vise::NativeHandle dh, bool to
+         return;
+     WorldSelf& w = wself_of(who);
+     if (own_body) {
+-        w.ctl.clear();
++        std::vector<std::pair<uint32_t, float>> next_ctl;
++        next_ctl.reserve(body.size());
+         for (const auto& [id, v] : body)
+             if (std::isfinite(v))
+-                w.ctl.emplace_back(id, v);
++                next_ctl.emplace_back(id, std::clamp(v, CC_MIN_CTL, CC_MAX_CTL));
++        if (next_ctl != w.ctl) {
++            w.ctl = std::move(next_ctl);
++            ++w.body_gen;
++        }
+         float pm[16], held = 0;
+         // nopoll N1b: the size held on the editor's copy (frame_set), not its live slot - the game's own size shows there
+         // for part of a tick when it copies it back, and went into the world copy's record (taller/shorter for a moment)
+@@ -5945,6 +5975,44 @@ struct WorldIncoming {
+         return out;
+     }
+ } g_world_incoming;
++// Cached body slider overrides from modmee_character*.txt for the unplayed protagonist,
++// used as a fallback if modmee_world_<who>.txt has not yet captured full body controls.
++const std::vector<std::pair<uint32_t, float>>& wself_char_overrides(uint32_t who, uint32_t* out_rev = nullptr)
++{
++    struct Cache {
++        uint32_t who = 0, rev = 0, gen = 0;
++        double next = 0;
++        std::filesystem::file_time_type mt{};
++        std::vector<std::pair<uint32_t, float>> ctls;
++    };
++    static Cache cache[2];
++    Cache& e = cache[who == PERSCHAR_JASON ? 1 : 0];
++    const uint32_t rev = g_character_revision[who == PERSCHAR_JASON ? 1 : 0];
++    if (e.who != who || e.rev != rev || g_now >= e.next) {
++        e.next = g_now + 2.0;
++        std::error_code ec;
++        const auto file = cc_char_file_of(who);
++        const auto mt = std::filesystem::last_write_time(file, ec);
++        if (e.who != who || e.rev != rev || ec || mt != e.mt) {
++            e.who = who, e.rev = rev, e.mt = ec ? std::filesystem::file_time_type{} : mt;
++            e.ctls.clear();
++            if (FILE* f = _wfopen(file.c_str(), L"rb")) {
++                char line[512];
++                unsigned id = 0;
++                float v = 0;
++                while (fgets(line, sizeof line, f)) {
++                    if (sscanf(line, "c %x %f", &id, &v) == 2 && std::isfinite(v) && e.ctls.size() < 2000)
++                        e.ctls.emplace_back(id, std::clamp(v, CC_MIN_CTL, CC_MAX_CTL));
++                }
++                fclose(f);
++            }
++            ++e.gen;
++        }
++    }
++    if (out_rev)
++        *out_rev = e.gen;
++    return e.ctls;
++}
+ void wself_tick()
+ {
+     static double next = 0, live = 0;
+@@ -5960,12 +6028,22 @@ void wself_tick()
+     const auto me = real_player_ped();
+     if (!me.valid() || !mine)
+         return;
+-    if (g_subj.on && g_subj.who == other && doll && g_now >= live) {  // while they are being edited: the world one follows
+-        live = g_now + 0.5;
+-        // (not from a copy that has not got their body yet, nor the pieces of one that is not dressed yet)
+-        wself_snapshot(other, doll, subj_pieces_ready() ? cc_doll_handle() : vise::NativeHandle{}, false, subj_body_ready());
++    if (g_subj.on && g_subj.who == other && doll) {  // while they are being edited: the world one follows
++        bool& pend_save = g_wself_pending_save[other == PERSCHAR_JASON ? 1 : 0];
++        if (pend_save && !g_cc_retry_all && subj_body_ready()) {
++            pend_save = false;
++            live = g_now + 0.5;
++            wself_snapshot(other, doll, subj_pieces_ready() ? cc_doll_handle() : vise::NativeHandle{}, true, true);
++        } else if (g_now >= live) {
++            live = g_now + 0.5;
++            // (not from a copy that has not got their body yet, nor the pieces of one that is not dressed yet)
++            wself_snapshot(other, doll, subj_pieces_ready() ? cc_doll_handle() : vise::NativeHandle{}, false, subj_body_ready());
++        }
+     }
+     WorldSelf& w = wself_of(other);
++    uint32_t char_ctl_gen = 0;
++    const auto& char_ctls = wself_char_overrides(other, &char_ctl_gen);
++    const auto& active_ctls = !w.ctl.empty() ? w.ctl : char_ctls;
+     struct Seen {
+         uint64_t lo = 0, hi = 0;
+         uint32_t owner = 0;
+@@ -5985,6 +6063,8 @@ void wself_tick()
+         uint64_t last_event = 0;
+         uint64_t actor = 0;
+         double sample_at = 0;
++        int body_gen = -1;
++        uint32_t char_ctl_gen = 0;
+     };
+     static std::unordered_map<uintptr_t, Seen> seen;
+     if (seen.size() > 64) {
+@@ -6073,7 +6153,7 @@ void wself_tick()
+             }
+             if (m!=models.front()) continue;  // player_lucia already has a separate dressing path
+             g_wself_peds.insert(p);
+-            if (companion_tick(other,p,h,cut,sn.actor) || w.ctl.empty()) {
++            if (companion_tick(other,p,h,cut,sn.actor) || active_ctls.empty()) {
+                 sn.gap={};
+                 if (coll_valid(sn.pending)) coll_release(sn.pending);
+                 sn.pending = 0xffffffff;
+@@ -6203,14 +6283,23 @@ void wself_tick()
+                 }
+                 if (!coll_valid(sn.pending)) gap={};
+             }
+-            if (sn.dress.native) continue;
++            // Apply body controls on the unplayed protagonist's own story body even when sn.dress.native is set
++            // (cutscenes / safehouse re-dresses keep native clothes, but user body sliders still belong on their own body).
++            const bool allow_own_body = !cut && stock && (other != PERSCHAR_LUCIA || !g_cfg.enabled);
++            if (sn.dress.native && !allow_own_body) continue;
+             const uintptr_t st = store_of(p);
+             if (!st)
+                 continue;
++            if (sn.body_gen != w.body_gen || sn.char_ctl_gen != char_ctl_gen) {
++                sn.body_gen = w.body_gen;
++                sn.char_ctl_gen = char_ctl_gen;
++                sn.hold = CtlHold{};
++                sn.said = false;
++            }
+             const auto cur = read_body(p);
+             const uint64_t body_model = g_cfg.f5_session_yield ? sk_model_of(p) : 0;
+             int wrote = 0;
+-            for (const auto& [id, v] : w.ctl) {
++            for (const auto& [id, v] : active_ctls) {
+                 const auto it = std::find_if(cur.begin(), cur.end(), [&](const auto& c) { return c.first == id; });
+                 if (it == cur.end())
+                     continue;
+@@ -11020,7 +11109,8 @@ void cc_build(CcView& v)
+             }
+             std::string title = s.custom.empty() ? "Character " + std::to_string(s.n) + " - " + s.label : s.custom;
+             if (naming) title = g_slot_edit.name.empty() ? "Type a name..." : g_slot_edit.name + (g_slot_edit.replace ? "" : "|");
+-            cc_row(v, 6, title, A_SLOT, s.n, naming ? "Editing" : "");
++            const bool active = !naming && cc_active_slot_of(g_cc_who) == s.n;
++            cc_row(v, 6, title, A_SLOT, s.n, naming ? "Editing" : active ? "on now" : "", active);
+             v.rows.back().shareable = true;
+             v.rows.back().naming = naming;
+             v.rows.back().copyFace = s.face && !naming && (g_cc_who == PERSCHAR_LUCIA || g_cc_who == PERSCHAR_JASON);  // Copy face
+@@ -12106,6 +12196,7 @@ void cc_toggle()
+ void cc_reset_all()
+ {
+     cc_mark(-2);
++    cc_active_slot_of(g_cc_who) = 0;
+     cc_snap_put(cc_snap_base(), true);
+     g_cc_note = "Everything is back at the base look (Undo brings it back).";
+     logf("creator: reset to the base look");
+@@ -12132,6 +12223,7 @@ void cc_original()
+     const int look = cc_look_now();
+     const size_t sliders = g_cc_over.size(), kinds = g_wear.kinds.size();
+     cc_head_pick_end();
++    cc_active_slot_of(who) = 0;
+     if (who == PERSCHAR_LUCIA)  // the other person's head is Lucia's only (head_model): Jason's row leaves it alone
+         cc_head_off();
+     su_undo_wd_put({}, who, g_wear_cross);
+@@ -12181,6 +12273,7 @@ void cc_random_body()
+ void cc_reset_body()
+ {
+     cc_mark(-4);
++    cc_active_slot_of(g_cc_who) = 0;
+     // what a click on it took away is in the log (12-10: a character's 33 sliders and skin tone were gone and nothing said why)
+     const size_t had = g_cc_over.size();
+     const float size_was = g_cc_size;
+@@ -12872,6 +12965,8 @@ void cc_press_do(const CcRow& r, int chip)
+         break;
+     case A_SLOT:
+         cc_slot_load(r.arg);
++        if (cc_active_slot_of(g_cc_who) == r.arg && g_subj.on && g_subj.who == g_subj.real_who)
++            g_wd_changed_in_subj = true;
+         break;
+     case A_RESET_ALL:
+         cc_reset_all();
+diff --git a/source/src/ui1.inc b/source/src/ui1.inc
+index a189da2..0acc344 100644
+--- a/source/src/ui1.inc
++++ b/source/src/ui1.inc
+@@ -182,7 +182,8 @@ void su_who_build(CcView& v)
+                     snprintf(b, sizeof b, "%s - %s, %d slider%s, %d piece%s", who.c_str(), s.label.c_str(), s.changes, s.changes == 1 ? "" : "s", s.picks, s.picks == 1 ? "" : "s");
+                 else
+                     snprintf(b, sizeof b, "%s - %s", who.c_str(), s.label.c_str());
+-                su_who_card(v, 3, ix::slot_title(s.custom,s.n), b, A_SLOT, s.n, false), ++shown;
++                const bool active = cc_active_slot_of(ed == 2 ? PERSCHAR_JASON : PERSCHAR_LUCIA) == s.n;
++                su_who_card(v, 3, ix::slot_title(s.custom,s.n), b, A_SLOT, s.n, active), ++shown;
+             }
+         }
+     }

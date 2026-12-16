@@ -1,0 +1,47 @@
+# GTA VI Mod Pack (VODKA + VISE v0.6.2+)
+
+Curated, save-safe, zero-DX12-hook mod pack for GTA VI (`1.0.2.1`) running on `skuza-oss/vodka` + `letilav0/VISE` (`v0.6.2+`).
+
+Every file is SHA-256 verified in [`manifest.json`](manifest.json), with zero shader-cache invalidation and a safe 1-command installer/updater that never overwrites saves, `vodka.exe`, `cache/`, or personal Modmee character presets.
+
+> **For AI agents & automated installers:** Read [`INSTALL-GUIDE.md`](INSTALL-GUIDE.md) and [`manifest.json`](manifest.json) for the exact install, update, preserve-list, and verification workflow.
+
+## Prerequisites
+
+You need an existing working GTA VI (`1.0.2.1`) installation on VODKA with **VISE `v0.6.2+`** installed (including `vise-luau.asi` for the Luau scripts):
+
+- VISE releases: <https://github.com/letilav0/VISE/releases>
+- Recommended `bin/vise.ini`: `enable_overlay = false` (keeps Streamline / DLSS-FG / Reflex clean).
+
+## Included Mods (6)
+
+| ID | Mod | Version | Hotkeys / Controls | What It Does |
+|---|---|---|---|---|
+| `modmee` | **Modmee Character Editor *(Patched)*** | `v0.36.4+bugfix8` | **`F3`** / **`RB + D-Pad Right`** | Live character/body/hair/wardrobe editor (`WS_EX_LAYERED`, zero DX12 hooks). Includes 4 custom patches on top of upstream `v0.36.4`: full body/armpit/leg/pubic/fine hair categories + hair colours, Jason lower-torso vs. pubic hair split, Wardrobe `No clothes (Naked)` support, Lucia/Jason custom body persistence through sleep/pyjamas & showers, 3rd-person camera restore, and hotkeys moved off VODKA's `F5`–`F10`. |
+| `no_cig_damage` | **No Cigarette Damage** | `2.0.0` | *(automatic)* | Refunds small smoking HP drain ticks without touching combat, vehicle, fire, fall, or external-attacker damage. |
+| `shower_cam_unlock` | **Shower 360° Orbit Camera** | `4.0.0` | **`F2`** / **`Home`** / **`LB + D-Pad Down`** / **`LB + D-Pad Left`** | Smooth 360° safehouse shower orbit camera with 5-ray wall-collision stopping so the camera stops cleanly at bathroom walls instead of clipping through them (`RS` orbit, `LB+RY` zoom, `LB+LY` height, `LB+D-Pad Left` / `Home` 180° turn, `LB+D-Pad Down` / `F2` manual indoor toggle). |
+| `cutscene_photo_cam` | **Cutscene Photo Mode Free Camera** | `1.0.0` | **`End`** | Unlocks full Photo Mode free/orbit camera movement and zoom during story cutscenes and scripted scenes. |
+| `innocent_bystander` | **Innocent Bystander Police Blame Fix** | `1.0.0` | **`PageDown`** | Prevents police from blaming you for nearby ambient NPC violence or self-defense while leaving real player-initiated crimes and missions untouched. |
+| `snappy_menus` | **Snappy / Fast Menus** | `1.0.0` | **`ScrollLock`** | Speeds up cosmetic UI animations, HUD fades, menu D-pad/stick repeat speed, list scrolling, and short hold-to-confirm prompts while strictly excluding loading fades, asset streaming, camera blends, alert popups, world QTEs, cutscenes, and Photo Mode. |
+
+## Quick Install or Update
+
+1. Make sure **`vodka.exe` is closed**.
+2. Clone once (or `git pull` for future updates):
+   ```powershell
+   git clone https://github.com/zizizizizizizizizizi/gta6-mod-pack.git
+   cd gta6-mod-pack
+   ```
+3. Preview with `-DryRun`, then install/update (replace the path with your VODKA folder):
+   ```powershell
+   .\Install-Or-Update.ps1 -InstallRoot "C:\Games\GTA6-Vodka" -DryRun
+   .\Install-Or-Update.ps1 -InstallRoot "C:\Games\GTA6-Vodka"
+   ```
+   Or double-click **`Update-Mods.bat`**.
+   - To install only specific mods: pass `-Mods modmee,shower_cam_unlock` (comma-separated IDs from the table above).
+   - Existing `.ini` configs are **preserved** on updates; pass `-ForceConfigs` only if you want default `.ini` settings overwritten.
+
+## Source Code & Licensing
+
+- **First-party plugins & Luau scripts** (`CutscenePhotoCam`, `InnocentBystander`, `SnappyMenus`, `no_cig_damage`, `shower_cam_unlock`): full source included under `src/` and `pack/bin/scripts/`.
+- **Modmee Character Editor** (`modmee.asi`, `modmee_core.dll`): compiled from upstream [`Modmee/modmee-character-editor`](https://github.com/Modmee/modmee-character-editor) `v0.36.4` (`f7a3d8f3`) under **GPL-3.0** ([`LICENSES/GPL-3.0-MODMEE.txt`](LICENSES/GPL-3.0-MODMEE.txt)) with all 4 custom patches included in [`patches/modmee/`](patches/modmee/).

@@ -1,0 +1,169 @@
+diff --git a/source/src/creator.inc b/source/src/creator.inc
+index aba9376..cc8f886 100644
+--- a/source/src/creator.inc
++++ b/source/src/creator.inc
+@@ -7365,12 +7365,12 @@ void cc_doll_tick()
+                     logf("stand-in: the played character is shown again from the script that hid him (game script %p, script id %u, %.2f s after the editor let him go)",
+                          reinterpret_cast<void*>(key_prog), key, g_now - unfile_from);
+                 }
+-            } else if (!wait_said && g_now - unfile_from > 3.0) {
+-                // that script has stopped running the mod: his hide is taken back with the game's own routine instead
++            } else if (!wait_said && g_now - unfile_from > 0.20) {
++                // that script has stopped running the mod: his hide is taken back promptly with the game's own routine instead
+                 wait_said = true;
+-                logf("stand-in: the script that hid him (game script %p, script id %u) has not run the mod for 3 s - taken back from the game's list",
++                logf("stand-in: the script that hid him (game script %p, script id %u) did not tick within 0.2 s - taken back from the game's list",
+                      reinterpret_cast<void*>(key_prog), key);
+-                cc_vis_untangle("the script that hid him stopped running the mod");
++                cc_vis_untangle("the script that hid him did not tick promptly");
+                 filed = false;
+                 need_until = g_now + 60.0, need_from = unfile_from;
+             }
+@@ -8659,6 +8659,111 @@ void cc_cam_tick()  // open: every tick the point the camera circles follows the
+         g_cv.flips = 0;
+     }
+ }
++struct CcViewRestore {
++    int saved_mode = 1;       // 0=near, 1=med, 2=far, 4=first-person
++    bool saved_fp = false;    // already in first-person before opening editor
++    bool has_saved = false;
++    bool restoring = false;   // armed on close when !saved_fp
++    double until = 0.0;
++    double ok_since = -1.0;
++    double next_try = 0.0;
++    int tries = 0;
++    bool logged = false;
++} g_cc_vrestore;
++bool cc_cam_is_first_person()
++{
++    vise::NativeCall a{};
++    a.push_bool(false);
++    a.push_bool(false);
++    a.push_bool(false);
++    if (call(0xE391F2AC5DB3E2CBULL, a) && a.return_bool())  // CAMERA::IS_FIRST_PERSON_CAMERA_ACTIVE
++        return true;
++    vise::NativeCall b{};
++    return call(0x6BA55EF6A2A154F5ULL, b) && b.return_bool();  // CAMERA::_IS_IN_FULL_FIRST_PERSON_MODE
++}
++int cc_cam_query_view_mode(bool& is_fp)
++{
++    is_fp = cc_cam_is_first_person();
++    if (is_fp)
++        return 4;
++    for (int m = 0; m <= 2; ++m) {
++        vise::NativeCall nc{};
++        nc.push_i32(m);
++        if (call(0xBCEC04005EA61048ULL, nc) && nc.return_bool())  // CAMERA::_IS_IN_GAMEPLAY_CAM_VIEW_MODE
++            return m;
++    }
++    return 1;
++}
++void cc_view_snapshot_open()
++{
++    if (g_cc_vrestore.restoring && g_cc_vrestore.has_saved && !g_cc_vrestore.saved_fp) {
++        // Re-opened while still recovering from a post-close first-person drift: keep original 3rd-person mode.
++        g_cc_vrestore.restoring = false;
++        logf("editor cam: kept prior pre-open view_mode=%d across reopen", g_cc_vrestore.saved_mode);
++        return;
++    }
++    bool fp = false;
++    const int mode = cc_cam_query_view_mode(fp);
++    g_cc_vrestore = CcViewRestore{};
++    g_cc_vrestore.saved_mode = mode;
++    g_cc_vrestore.saved_fp = fp;
++    g_cc_vrestore.has_saved = true;
++    logf("editor cam: saved pre-open view_mode=%d fp=%d", mode, fp ? 1 : 0);
++}
++void cc_view_restore_arm()
++{
++    auto& r = g_cc_vrestore;
++    if (!r.has_saved || r.saved_fp)
++        return;
++    r.restoring = true;
++    r.until = g_now + 2.5;
++    r.ok_since = -1.0;
++    r.next_try = 0.0;
++    r.tries = 0;
++    r.logged = false;
++}
++void cc_view_restore_tick()
++{
++    auto& r = g_cc_vrestore;
++    if (!r.restoring || g_cc.open)
++        return;
++    if (g_now > r.until) {
++        r.restoring = false;
++        return;
++    }
++    if (ch_hold() || in_load()) {
++        r.until = std::max(r.until, g_now + 1.0);
++        return;
++    }
++    vise::NativeCall cs{};
++    if (call(0x5729033625EDA6F2ULL, cs) && cs.return_bool()) {  // _IS_CUTSCENE_PLAYING
++        r.restoring = false;
++        return;
++    }
++    if (!cc_cam_is_first_person()) {
++        if (r.ok_since < 0.0)
++            r.ok_since = g_now;
++        else if (g_now - r.ok_since >= 0.40)
++            r.restoring = false;
++        return;
++    }
++    r.ok_since = -1.0;
++    if (g_now >= r.next_try && r.tries < 12) {
++        const int target = std::clamp(r.saved_mode, 0, 2);
++        vise::NativeCall ul{};
++        ul.push_bool(false);
++        call(0x4A6B5CCCEFA7811AULL, ul);  // CAMERA::_CAM_SET_VIEW_MODE_LOCKED(false)
++        vise::NativeCall vm{};
++        vm.push_i32(target);
++        call(0x45F06CF45EEF51DAULL, vm);  // CAMERA::SET_FOLLOW_PED_CAM_VIEW_MODE(target)
++        ++r.tries;
++        r.next_try = g_now + 0.12;
++        if (!r.logged) {
++            r.logged = true;
++            logf("editor cam: restored 3rd-person view_mode=%d after close (was stuck in first-person)", target);
++        }
++    }
++}
+ void cc_cam_close()
+ {
+     g_cv.on = 0;
+@@ -11907,6 +12012,7 @@ void cc_menu_controls()
+         cc_input_hash("input_script_rs"), cc_input_hash("input_script_select"),
+         cc_input_hash("input_frontend_select"), cc_input_hash("input_frontend_pause"),
+         cc_input_hash("input_frontend_pause_alternate"), cc_input_hash("input_map"),
++        cc_input_hash("input_next_camera"), cc_input_hash("input_next_camera_alt"),
+     };
+     for (uint32_t action : actions) disable(0, action);
+     for (uint32_t action : menu) disable(2, action);
+@@ -11946,8 +12052,10 @@ void cc_toggle()
+     }
+     if (!g_cc.open && bs_editor_wait())
+         return;  // bodyswap.inc: the story character's own body takes the controls back first; the editor opens then
+-    if (!g_cc.open)
++    if (!g_cc.open) {
+         cc_unfreeze_mark_open();
++        cc_view_snapshot_open();
++    }
+     if (g_cc.open) {
+         iris_live::surface::close_copy();
+         clothing_rgb::processLive(true);
+@@ -11960,6 +12068,7 @@ void cc_toggle()
+         cc_cmp(false);
+         cc_cam_close();
+         ch_begin();  // SMOOTH: the close hold starts with the copy still standing
++        cc_view_restore_arm();
+     }
+     if (!g_cc.open) {
+         g_wd_changed_in_subj = false;  // the visit starts here, before the copy is ready
+@@ -13361,6 +13470,7 @@ void cc_tick()
+     walk_tick();  // walkstyle: the pick onto the played one, at the game's events only
+     cc_doll_tick();
+     clothing_rgb::refresh();
++    cc_view_restore_tick();
+     if (const auto sk = editor_pose::active.load()) {
+         StSkel current;
+         const auto p = cc_pose_target();

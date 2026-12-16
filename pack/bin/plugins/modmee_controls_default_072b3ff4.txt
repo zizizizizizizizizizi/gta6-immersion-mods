@@ -1,0 +1,173 @@
+# Modmee: which body control moves what, as measured on this character. id, size of the effect (minus: the slider runs the other way), group | name.
+# This list comes with the mod. "Measure the body sliders" in the F5 panel writes your own list, which is used instead.
+0009cac0 0.1093 Belly and waist | Finger + Gm u01 c spine5 lf (right)
+03c7fcdd -0.4639 Neck and head | Retargeting r eye lid + Retargeting l eye lid
+04748bbc 0.2469 Back | Mastoid + Gm u01 c neck1 rb
+07608fb2 0.0898 Other | Teeth additive bot
+083e8443 4.0759 Belly and waist | Spine + Armpit
+0978bf99 3.5255 Other | Mastoid (left)
+09afd383 0.1796 Other | Teeth l incisor01 top
+0a42d341 0.0898 Other | Teeth l canine01 bot
+0b8484e2 1.3952 Neck and head | Head
+0ce3a390 0.2384 Neck and head | Retargeting r eye lid + Retargeting l eye lid 2
+0f19e1d8 0.0903 Other | Teeth r incisor10 top
+0f586b3f 0.0181 Legs | Retargeting r lip upper + Hamstrings
+1187f132 0.0071 Legs | Hamstrings + Metatarsals
+11bc9f64 0.0076 Legs | Hamstrings + Knee (right)
+12b6dd5f -0.0205 Legs | Hamstrings + Knee
+1312d5f0 0.0170 Legs | Hamstrings + Finger10bulge
+1bd90917 0.0585 Back | Gm u01 c neck1 rb + Neck back
+1bea8c5e 0.3466 Legs | Retargeting r eye lid + Retargeting l eye lid (right)
+1d70bfc2 1.2176 Hips and butt | Thigh + pelvis rear
+1d88ecbc 0.1796 Other | Teeth r canine01 top
+2267feeb 0.0398 Hips and butt | Oh torso dir + Eyeball roll
+2740d3e7 0.6205 Neck and head | Oh facing dir + Face c look at primary (left)
+2bfbb973 0.1740 Belly and waist | Oh facing dir + Hamstrings
+2dbf7e99 -0.0740 Legs | Hamstrings + Knee (right) 2
+32f0e9ef 0.1289 Hips and butt | Oh torso dir + Hamstrings (right)
+334633c1 1.2308 Back | Trapezius + Neck
+33c4e1ea 0.1044 Legs | Retargeting r lip upper + Retargeting r lip lower
+35911106 -0.7231 Legs | Calf
+35dc31b3 0.0751 Hips and butt | Oh torso dir + Toe (left)
+3630b7d8 0.0774 Other | Teeth l incisor00 top
+3647cadf 0.0337 Hips and butt | Oh torso dir + Oh torso direction
+36c800c8 0.9909 Chest | Gm cull c spine4 cf + Bot breast
+37657a6b 8.6237 Arms and shoulders | Bicep + Deltoid definition
+377b0101 4.2223 Chest | Pectoralis lo + Bot breast
+37e2fe88 0.0159 Chest | Sec r mid breast + Sec l mid breast
+396a4892 0.0774 Other | Teeth l incisor00 top 2
+3f088cd7 1.4730 Hips and butt | Spine + Pelvis
+3f34cf94 0.0565 Belly and waist | Hamstrings + Mastoid (left)
+43835cc8 0.1546 Other | Teeth l incisor01 top 2
+44f16e30 0.0908 Neck and head | Retargeting r lip lower + Retargeting r lip upper
+47164eb7 -3.5517 Arms and shoulders | Armpit
+48f90678 -4.9272 Chest | Breast + Gm cull c spine4 lf
+49c5ac98 -1.9946 Arms and shoulders | Brachioradialis + Wrist
+4b39b6b7 0.0897 Chest | Gm u01 c neck1 rf + Gm u01 c neck1 lb
+4c92b04a 0.2257 Back | Face c look at primary + Gm u01 c neck1 rb
+4d4cc0e0 0.1660 Neck and head | Ear rig r canal
+525a6395 -3.9911 Legs | Gm l01 l thigh02 i + Gm l01 r thigh02 i
+5352a430 8.3311 Belly and waist | Scapula + Gm u01 c spine4 rb (right)
+58f75232 0.4848 Neck and head | Retargeting r eye lid + Retargeting l eye lid 3
+596b89f1 0.2478 Hips and butt | pelvis front
+5a012cd6 0.2082 Neck and head | Teeth r canine00 bot + Mastoid (right)
+5a502ae2 2.1005 Hips and butt | Butt + Gm cull c pelvis lb
+5a7029e5 27.0264 Hips and butt | Mastoid + Scapula
+5b447a12 0.1796 Other | Teeth l incisor11 top
+5cd482f6 0.0924 Other | Teeth r canine00 bot
+5e6e92d3 2.0445 Neck and head | Ear rig r lobe + Ear rig r top
+5ebebbe7 -4.0151 Neck and head | Head + Neck
+5eca52c6 -4.4391 Legs | Gm l01 r calf02 cf + Gm l01 r calf02 o
+5f33531a 0.0158 Arms and shoulders | Root + Retargeting l eyebrow inner
+61c8e0a6 20.4859 Other | Oh look target + Oh look target reference
+627340d0 9.8786 Neck and head | Face c look at primary + Oh look target
+64ca147f -15.3564 Belly and waist | Oh look target + Scapula (right)
+67253ca9 -14.8311 Belly and waist | Scapula + Face c look at body (right)
+67f93daa -5.9809 Other | Mastoid + Oh look target (left)
+68879e22 -12.7266 Other | Oh look target + Oh look target reference 2
+69f4c3af 2.4730 Chest | Deltoid definition + Pectoralis lo
+6a9f7a7e -6.7053 Chest | Elbow crease + Brachioradialis
+6d536a05 7.4933 Chest | Pectoralis lo + Deltoid definition
+6d8264ca -6.2804 Chest | Deltoid mid + Deltoid back
+6e0bfb25 1.7337 Chest | Deltoid definition + Elbow crease
+6f3688a6 3.6561 Chest | Armpit + Pectoralis lo
+6f577982 -2.5983 Chest | Armpit + Tricep lower
+6fd47fec -0.8987 Arms and shoulders | Elbow crease + Tricep lower
+722b3991 3.7908 Belly and waist | Spine + Scapula
+7431e44d 138974437088406141451530886184960.0000 Arms and shoulders | Finger (right)
+74a5940e 0.0024 Neck and head | Retargeting r lip lower + Retargeting r lip upper 2
+74c28945 -0.0067 Legs | Gm l01 l calf02 cf + Tricep lower (right)
+75d13db8 0.0074 Arms and shoulders | Wrist volume out + Tricep lower
+7636ca63 8.0525 Belly and waist | Scapula + Gm u01 c spine4 rb (right) 2
+765bea5a 0.1796 Other | Teeth additive bot + Teeth main top
+78c9d171 0.8223 Legs | Gm l01 r calf02 cf + Gm l01 r calf02 i
+7965eee3 0.1098 Other | Teeth r incisor10 bot + Mastoid (left)
+798aa11f 8.0541 Belly and waist | Scapula + Gm u01 c spine4 rb (right) 3
+7a60b9ed 0.6903 Back | Mastoid + Gm u01 c neck1 rb 2
+7b90688d 3.5267 Other | Mastoid (left) 2
+7d9b1b79 138974437088406141451530886184960.0000 Arms and shoulders | Finger (right) 2
+7e5f130b 10.5526 Chest | Elbow crease + Brachioradialis (right)
+82b1ae31 8.2113 Belly and waist | Scapula + Gm u01 c spine4 rb (right) 4
+82d6a3b7 0.9502 Chest | Ear rig l canal + Pectoralis lo (right)
+860a629a 1.0332 Chest | Stomach + Stomach upper (right)
+868f1f8f 0.7490 Chest | Elbow upper + Elbow crease (right)
+87af6174 -0.6023 Chest | Upper arm + Gm u01 r upper arm01 o (right)
+8833bbd7 -2.6862 Chest | Elbow upper + Elbow crease (right) 2
+89c3f665 7.4031 Chest | Elbow crease + Brachioradialis (right) 2
+8efed9b5 0.1796 Other | Teeth r incisor11 top
+9004154a 0.0898 Other | Teeth r incisor11 top 2
+94e5aa7b 1.4111 Arms and shoulders | Oh l hand + Ch l hand
+97d111cf 3.5665 Back | Trapezius + Neck 2
+9913e60e 0.1796 Other | Teeth r canine01 bot
+9a8334e9 0.3520 Neck and head | Teeth l incisor11 bot + Retargeting r eye lid
+9b89a2b0 3.5497 Other | Mastoid (left) 3
+9c978205 4.0605 Neck and head | Head + Neck 2
+9e37dc2e 2.9447 Legs | Quadriceps + Gm l01 r thigh01 o
+9f8ff43b 8.9213 Belly and waist | Gm cull c spine0 l + Gm srfl c spine0 l
+9ffec641 -2.3194 Belly and waist | Spine + Oh facing dir
+a064c82b 8.8249 Belly and waist | Gm cull c spine0 l + Gm srfl c spine0 l 2
+a1aede2a -0.8735 Chest | Deltoid definition + Arm pit (right)
+a483665f -0.4072 Arms and shoulders | Teeth r incisor00 bot + Elbow crease
+a5266084 3.5503 Other | Mastoid (left) 4
+a64a2b22 0.6060 Hips and butt | Thigh + Tricep lower
+a6db6df9 -0.2517 Chest | Deltoid definition + Pectoralis lo 2
+a8b6b8bf 0.1796 Other | Teeth r incisor01 bot
+a981e727 1.7957 Arms and shoulders | Tricep + Deltoid back
+ab82da7b -6.7418 Arms and shoulders | Deltoid definition + Teres
+aeefe251 0.1796 Other | Teeth l incisor01 bot
+af56d3b2 0.0255 Legs | Tricep lower + Gm u01 c neck1 rb
+b0c81e7f 3.8199 Hips and butt | Spine + Pelvis 2
+b3925c52 -0.7241 Legs | Knee + Calf
+b3e7142f -0.7074 Belly and waist | Cleavage + Gm cull c spine4 cf
+b43049fd -0.1499 Chest | Teeth l incisor11 bot + Sec l mid breast
+b51c2a49 0.8225 Legs | Gm l01 l calf02 cf + Gm l01 l calf02 i
+b65f7951 -0.0223 Legs | Hamstrings + Knee (right) 3
+b915959f 0.0898 Other | Teeth l canine01 top
+bc8a9180 -0.1037 Legs | Hamstrings + Gm l01 l knee cf
+c092b82e 0.8845 Neck and head | Retargeting r eye lid + Retargeting l eye lid 4
+c0fd5915 0.7773 Arms and shoulders | Bicep
+c19e4cd1 0.0738 Legs | Teeth main bot + Teeth main top (left)
+c270db94 8.1478 Belly and waist | Scapula + Gm u01 c spine4 rb (right) 5
+c57dc93e 77.6078 Neck and head | Oh look target + Oh look target reference
+c5970594 11.0343 Neck and head | Face c look at primary + Oh look target 2
+c7717edf -6.4625 Neck and head | Face c look at primary + Face c look at body
+c8930d12 -1.6083 Neck and head | Oh look target + Face c look at primary
+c8a41369 -6.5891 Arms and shoulders | Tricep + Oh look target
+c9e5717c 25.0667 Neck and head | Face c look at body + Face c look at primary
+cbc1bbf2 -13.2217 Belly and waist | Scapula + Gm u01 c spine4 rb (right) 6
+d0e96ee1 -43.6225 Other | Oh look target + Oh look target reference 3
+d3eecd24 3.5481 Other | Mastoid (left) 5
+d51fd20d 0.0357 Belly and waist | Eyeball roll + Gm cull c spine4 lf
+d683ac55 0.3242 Neck and head | Retargeting r eye lid + Retargeting l eye lid 5
+d749588e 0.0404 Arms and shoulders | Finger + Retargeting r lip lower (left)
+d9460f71 0.0919 Other | Teeth l canine00 bot
+e1ed2327 27.5436 Belly and waist | Mastoid + Gm u01 l trap
+e32e937a 0.0259 Legs | Tricep lower + Brachioradialis
+e52b1e60 0.0098 Belly and waist | Metatarsals + Finger (left)
+e556a598 317361099693424870686720.0000 Neck and head | Xh secondary surface
+e79422cf 138974437088406141451530886184960.0000 Arms and shoulders | Finger (right) 3
+e8c99030 -8.6242 Chest | Deltoid definition + Arm pit (right) 2
+e9dd4978 -0.6377 Chest | Bot breast + Ear rig r canal (right)
+ea8b1dfb 10.9571 Chest | Elbow crease + Deltoid definition (right)
+ee16a69c 1.1021 Legs | Deltoid definition + Hand
+ee5efe7c 29.4282 Other | Oh look target + Oh look target reference 4
+eea3f7d6 10.6045 Neck and head | Face c look at primary + Face c look at body 2
+efc4dbff -3.3075 Neck and head | Face c look at body + Face c look at primary 2
+efc858c0 -3.9478 Belly and waist | Oh look target + Face c look at body
+f0ddf78d -1.2072 Neck and head | Oh look target + Retargeting r eye lid
+f3be363f -0.9535 Neck and head | Oh look target + Oh look target reference 2
+f6dde9a7 501463923166281728.0000 Arms and shoulders | Finger (left)
+f80f8742 -6.3667 Chest | Elbow crease + Brachioradialis (right) 3
+f8ca1901 28.8625 Belly and waist | Face c look at body + Gm u01 l trap (left)
+f929ac5b -2.1238 Chest | Oh look target + Deltoid definition
+f970cc47 -25.6439 Other | Oh look target + Oh look target reference 5
+f97babb1 0.1796 Other | Teeth r incisor01 top
+f9b5de22 0.1003 Arms and shoulders | Retargeting r eye lid + Retargeting l eye lid (left)
+f9bc636e -2.3792 Chest | Bot breast + Gm cull c spine5 lf
+f9dc7b4c 0.1672 Chest | Sec r mid breast + Sec l mid breast 2
+fa9307f2 0.0386 Chest | Sec r mid breast + Sec l mid breast 3
+fb039566 -0.8800 Arms and shoulders | Upper arm + Deltoid back
+fbc18785 7.5890 Chest | Bot breast + Sec l mid breast
+fc1aaed3 0.9800 Hips and butt | Hip side + pelvis front
+fdbdcb37 0.1297 Back | Gm u01 c neck1 rb + Mastoid
+ff4b8862 0.0786 Other | Teeth r incisor00 bot

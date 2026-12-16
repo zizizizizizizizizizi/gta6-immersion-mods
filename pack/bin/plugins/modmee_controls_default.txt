@@ -1,0 +1,139 @@
+# Modmee: which body control moves what, as measured on this character. id, size of the effect (minus: the slider runs the other way), group | name.
+# This list comes with the mod. "Measure the body sliders" in the F5 panel writes your own list, which is used instead.
+07608fb2 0.0394 Other | Teeth additive bot
+083e8443 2.4092 Other | Teres
+0978bf99 1.1206 Arms and shoulders | Hand (left)
+09afd383 0.1796 Other | Teeth l incisor01 top
+0a42d341 0.0898 Other | Teeth l canine01 bot
+0b8484e2 9.9417 Arms and shoulders | Xh l hand + Finger (left)
+0ce3a390 0.0867 Other | Teeth l incisor10 bot
+0f19e1d8 0.0901 Other | Teeth r incisor10 top
+12b6dd5f 2.1180 Chest | Bot breast + Cleavage
+1312d5f0 0.0867 Other | Teeth r incisor10 bot
+1bea8c5e 0.0867 Other | Teeth l incisor10 top
+1d70bfc2 1.2565 Hips and butt | pelvis rear lo + Pelvis
+1d88ecbc 0.1796 Other | Teeth r canine01 top
+2267feeb 0.2874 Hips and butt | Butt + Rear spine
+2740d3e7 0.0898 Other | Teeth r incisor11 bot
+2bfbb973 0.7905 Neck and head | Face c look at primary + Face c look at body
+2dbf7e99 0.2606 Other | Tongue
+32f0e9ef 0.0919 Other | Teeth r canine00 top
+334633c1 1.3087 Neck and head | Neck
+33c4e1ea 1.1277 Arms and shoulders | Brachioradialis + Wrist
+35dc31b3 0.0022 Other | Oh facing dir
+3630b7d8 0.0036 Other | Tongue 2
+37657a6b 0.8586 Arms and shoulders | Upper arm lo + Tricep lower
+377b0101 4.2166 Chest | Bot breast + Sec l full breast
+37e2fe88 0.1796 Other | Teeth r incisor11 bot 2
+396a4892 0.0808 Other | Teeth l incisor00 top
+3f088cd7 0.0055 Other | Rib lo + diaphragm
+3f34cf94 0.0912 Other | Teeth l canine00 top
+43835cc8 0.1111 Other | Teeth l incisor01 top 2
+47164eb7 1.3899 Chest | Gm bra c spine4 c + Cleavage (right)
+48f90678 4.6435 Chest | Bot breast + Gm bra c spine4 c
+49c5ac98 0.9649 Arms and shoulders | Eyeball + Face c look at primary
+4b39b6b7 0.0218 Belly and waist | Spine
+4c92b04a 1.2034 Legs | Calf + Gm l01 l knee cf
+4d4cc0e0 0.1660 Neck and head | Ear rig r canal
+525a6395 3.2160 Hips and butt | Thigh inner + Thigh
+5352a430 0.0058 Other | Teeth additive bot 2
+596b89f1 1.8345 Hips and butt | Pelvis
+5a012cd6 1.0936 Neck and head | Face c look at primary + Face c look at body 2
+5a502ae2 1.0128 Hips and butt | Butt + Rear spine 2
+5a7029e5 0.8184 Arms and shoulders | Upper arm lo + Upper arm
+5b447a12 0.0405 Belly and waist | Spine + Oh facing dir
+5cd482f6 3.6345 Neck and head | Face c look at primary + Face c look at body 3
+5e6e92d3 2.0445 Neck and head | Ear rig r lobe + Ear rig r top
+5ebebbe7 3.4111 Neck and head | Head + Neck
+61c8e0a6 0.0898 Other | Teeth l incisor11 top
+64ca147f 2.0445 Neck and head | Ear rig l lobe + Ear rig l top
+67253ca9 0.0556 Belly and waist | Spine + Oh facing dir 2
+67f93daa 0.1178 Other | Teeth r incisor01 top
+68879e22 0.0145 Other | Oh facing dir 2
+69f4c3af 0.0936 Other | Teeth l canine00 top 2
+6a9f7a7e 0.6821 Other | Teeth main bot + Teeth main top
+6c83d62b 0.7610 Hips and butt | Pelvis 2
+6d536a05 0.7587 Neck and head | Face c look at body
+6d8264ca 0.7822 Arms and shoulders | Upper arm + Scapula
+6e0bfb25 0.0058 Other | Tongue root
+6f577982 0.0435 Neck and head | Teeth main bot + Teeth main top
+6fd47fec 0.0034 Belly and waist | Spine (left)
+722b3991 4.7845 Belly and waist | Rear spine + Spine
+7431e44d 0.0010 Other | Oh facing dir 3
+74a5940e 0.6294 Hips and butt | Stomach upper + pelvis front
+7636ca63 2.5933 Legs | Quadriceps + Gm l01 r thigh02 cb
+765bea5a 0.1796 Other | Teeth additive bot + Teeth main top
+7965eee3 0.0867 Other | Teeth r incisor10 bot 2
+798aa11f 0.0809 Belly and waist | Calf + Gm l01 l calf01 cb
+7b90688d 0.0919 Other | Teeth l canine00 bot
+7d9b1b79 0.0011 Arms and shoulders | Tricep lower (left)
+7e5f130b 1.5302 Arms and shoulders | Wrist + Forearm
+7e9117a3 0.0015 Arms and shoulders | Tricep lower (left) 2
+82b1ae31 5.9402 Arms and shoulders | Xh l hand + Finger (left) 2
+860a629a 0.0527 Hips and butt | Stomach + pelvis front
+868f1f8f 0.0898 Other | Teeth r canine01 top 2
+87af6174 0.0939 Belly and waist | Spine 2
+8833bbd7 0.0919 Other | Teeth r canine00 top 2
+89c3f665 0.0202 Belly and waist | Spine + Tricep lower
+8a7d0c78 0.0349 Belly and waist | Spine 3
+8efed9b5 0.1796 Other | Teeth r incisor11 top
+9004154a 0.1638 Other | Teeth r incisor11 top 2
+94e5aa7b 0.4236 Neck and head | Teeth additive bot + Teeth main top
+97d111cf 0.4330 Back | Neck + Neck back (right)
+9913e60e 0.1796 Other | Teeth r canine01 bot
+9a8334e9 0.1796 Other | Teeth l incisor11 bot
+9b89a2b0 2.4300 Chest | Bot breast + Sec l full breast 2
+9c978205 0.1064 Belly and waist | Spine + Tricep lower 2
+9e37dc2e 1.9206 Legs | Quadriceps + Hamstrings
+9f8ff43b 0.0400 Belly and waist | Spine 4
+9ffec641 0.5245 Belly and waist | Spine + Stomach r low
+a064c82b 0.3648 Chest | Rib lo + Spine
+a1aede2a 5.9352 Arms and shoulders | Xh l hand + Finger (left) 3
+a483665f 0.0748 Other | Teeth r incisor00 bot
+a64a2b22 0.0476 Hips and butt | pelvis
+a6db6df9 0.0429 Belly and waist | Spine 5
+a8b6b8bf 0.1796 Other | Teeth r incisor01 bot
+a981e727 0.2888 Arms and shoulders | Tricep lower
+ab82da7b 1.1542 Arms and shoulders | Tricep lower + Upper arm
+aeefe251 0.1796 Other | Teeth l incisor01 bot
+af56d3b2 0.0019 Arms and shoulders | Tricep lower (left) 3
+b0c81e7f 3.6098 Belly and waist | Spine 6
+b3925c52 0.2411 Legs | Calf
+b43049fd 0.1148 Belly and waist | Teeth l incisor11 bot + Spine (left)
+b65f7951 1.9930 Hips and butt | Butt + Gm l01 c pelvis cb
+b915959f 0.0898 Other | Teeth l canine01 top
+bc8a9180 0.0898 Other | Teeth r canine01 bot 2
+c092b82e 0.1671 Neck and head | Ear rig l canal
+c19e4cd1 0.0544 Belly and waist | Teeth main bot + Teeth main top (left)
+c270db94 0.1796 Other | Teeth additive bot 3
+c57dc93e 0.1660 Neck and head | Ear rig r canal 2
+c5970594 0.1301 Belly and waist | Teeth l incisor00 bot + Spine (left)
+c8930d12 0.0243 Belly and waist | Spine 7
+c8a41369 1.9320 Arms and shoulders | Upper arm lo + Bicep
+c9e5717c 0.0843 Belly and waist | Spine + Tricep lower 3
+d0e96ee1 0.1668 Neck and head | Teeth r incisor01 bot + Face c look at primary
+d3eecd24 0.1239 Neck and head | Ear rig l canal 2
+d683ac55 0.0667 Belly and waist | Tricep lower + Spine (left)
+d9460f71 0.1431 Belly and waist | Teeth l canine00 bot + Spine (left)
+e32e937a 0.0453 Neck and head | Face c look at body 2
+e52b1e60 5.9358 Arms and shoulders | Xh l hand + Finger (left) 4
+e556a598 0.0592 Other | Teeth main bot + Teeth main top 2
+e79422cf 0.0116 Belly and waist | Spine + Tricep lower 4
+e9dd4978 0.1231 Neck and head | Ear rig r canal 3
+ee16a69c 0.0476 Hips and butt | pelvis 2
+eea3f7d6 0.0808 Other | Teeth r incisor00 top
+efc4dbff 0.1037 Neck and head | Neck 2
+efc858c0 2.5310 Hips and butt | Stomach upper + pelvis front 2
+f0ddf78d 0.0867 Other | Teeth l incisor10 top 2
+f3be363f 0.0897 Other | Teeth r incisor10 top 2
+f6dde9a7 0.0300 Belly and waist | Spine 8
+f80f8742 0.0867 Other | Teeth l incisor10 bot 2
+f8ca1901 0.3763 Belly and waist | Deltoid front + Stomach upper
+f929ac5b 0.0801 Other | Teeth r incisor00 top 2
+f970cc47 0.1796 Other | Teeth l canine01 top 2
+f97babb1 0.1796 Other | Teeth r incisor01 top 2
+f9bc636e 5.2226 Chest | Bot breast + Sec r mid breast
+fb039566 1.3203 Arms and shoulders | Face c look at body + Armpit
+fbc18785 3.5130 Chest | Face c look at primary + Face c look at body
+fc1aaed3 2.6461 Other | Mastoid (right)
+ff4b8862 0.1009 Arms and shoulders | Teeth r incisor00 bot + Tricep lower (left)

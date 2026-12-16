@@ -1,0 +1,230 @@
+diff --git a/source/src/creator.inc b/source/src/creator.inc
+index ff41099..cf161b3 100644
+--- a/source/src/creator.inc
++++ b/source/src/creator.inc
+@@ -6285,7 +6285,8 @@ void wself_tick()
+             }
+             // Apply body controls on the unplayed protagonist's own story body even when sn.dress.native is set
+             // (cutscenes / safehouse re-dresses keep native clothes, but user body sliders still belong on their own body).
+-            const bool allow_own_body = !cut && stock && (other != PERSCHAR_LUCIA || !g_cfg.enabled);
++            const bool allow_own_body = !cut && (other != PERSCHAR_LUCIA || !g_cfg.enabled) &&
++                (stock || (w.items.empty() && story_body::own(other, story_body::inspect(capture(h)))));
+             if (sn.dress.native && !allow_own_body) continue;
+             const uintptr_t st = store_of(p);
+             if (!st)
+diff --git a/source/src/dressgate.inc b/source/src/dressgate.inc
+index 6ea6faf..4697434 100644
+--- a/source/src/dressgate.inc
++++ b/source/src/dressgate.inc
+@@ -1479,7 +1479,8 @@ std::vector<Item> gt_recover_display(uint32_t who,const std::vector<Item>& game)
+ struct ActivityPlan {
+     uintptr_t actor = 0;
+     uint32_t who = 0, load = 0, slot = 0, set = 0, seq = 0;
+-    double deadline = 0;
++    double deadline = 0, last_apply = -100.0;
++    int attempts = 0;
+     std::vector<Item> outfit;
+     bool done = false, ready = false;
+ };
+@@ -2771,11 +2772,14 @@ void activity_tick(uint32_t who, uintptr_t actor, uint32_t id)
+         logf("wardrobe: confirmed %s for %08x slot %08x",id==ShowerOutfit::key?"shower":"sleep",who,id);
+     }
+     // The named sleep slot stays selected across multiple scripted dresses,
+-    // including waking up. Recheck once per new request, never on a timer.
++    // including waking up. Recheck once per genuinely new game request, never
++    // re-triggering on the async callback from our own apply_request().
+     if (plan.seq != g_story_dresses.load()) {
+-        plan.done = false;
+-        plan.deadline = g_now + 2.0;
+         plan.seq = g_story_dresses.load();
++        if (g_now - plan.last_apply > 0.6 && plan.attempts < 3) {
++            plan.done = false;
++            plan.deadline = g_now + 2.0;
++        }
+     }
+     if (plan.done || g_now > plan.deadline || *gt_why_not(who,true)) return;
+     const auto me = real_player_ped();
+@@ -2830,9 +2834,16 @@ void activity_tick(uint32_t who, uintptr_t actor, uint32_t id)
+     const auto worn = capture(me);
+     const auto target = story_body::inspect(out.want);
+     const auto shown = story_body::inspect(worn);
+-    const bool already = shown.h == target.h && shown.u == target.u && shown.l == target.l &&
+-        std::all_of(out.want.begin(),out.want.end(),[&](const Item& i){return std::find(worn.begin(),worn.end(),i)!=worn.end();});
+-    const bool ok = already || apply_request(me,req);
++    const bool body_match = shown.h == target.h && shown.u == target.u && shown.l == target.l;
++    const bool own_story = (who == PERSCHAR_LUCIA ? !g_cfg.enabled : !ol_on()) && story_body::own(who, shown);
++    const bool already = body_match && (own_story ||
++        std::all_of(out.want.begin(),out.want.end(),[&](const Item& i){return std::find(worn.begin(),worn.end(),i)!=worn.end();}));
++    bool ok = already;
++    if (!already) {
++        ++plan.attempts;
++        plan.last_apply = g_now;
++        ok = apply_request(me,req);
++    }
+     plan.seq = g_story_dresses.load(); // exclude our own Apply callback
+     if (ok) {
+         plan.ready = true;
+diff --git a/source/src/plugin.cpp b/source/src/plugin.cpp
+index 64cafc5..5b45b9c 100644
+--- a/source/src/plugin.cpp
++++ b/source/src/plugin.cpp
+@@ -4850,12 +4850,12 @@ static const bool g_tf_worn_foreign_set = [] {
+ // are still Jason's. Only a verified native body can define slider defaults.
+ // Never promote an edited look or the F5 mirror into a character's base.
+ using StoryControls = std::vector<std::pair<uint32_t, float>>;
+-StoryControls read_story_defaults(uint32_t who, uintptr_t actor)
++StoryControls read_story_defaults(uint32_t who, uintptr_t actor, bool allow_activity = false)
+ {
+     const auto& f = g_story_fix;
+     if (!actor || !orig_slot(who) || g_subj.on || g_bs_on || g_pe.on ||
+         g_cc_who != who || g_who_played != who || !who_fresh() || actor != real_player_ptr() ||
+-        f.who != who || f.ptr != actor || f.load != g_load_over_gen || f.blocked ||
++        (!allow_activity && (f.who != who || f.ptr != actor || f.load != g_load_over_gen || f.blocked)) ||
+         f.verify || f.returning || f.put.st || (f.armed && !f.observed.empty()) || g_story_manual ||
+         orig_due_for(who) || coll_valid(g_pending)) return {};
+     const auto me = real_player_ped();
+@@ -4870,19 +4870,119 @@ StoryControls read_story_defaults(uint32_t who, uintptr_t actor)
+     auto values = read_body(actor);
+     if (!valid_story_controls(values) ||
+         !who_fresh() || real_player_ptr() != actor || !bs_same(me, real_player_ped()) ||
+-        g_story_dresses.load() != seq || f.load != g_load_over_gen) return {};
+-    logf("shape: verified %zu native controls for %08x on %p", values.size(), who, reinterpret_cast<void*>(actor));
++        g_story_dresses.load() != seq || (!allow_activity && f.load != g_load_over_gen)) return {};
++    logf("shape: verified %zu native controls for %08x on %p%s", values.size(), who, reinterpret_cast<void*>(actor), allow_activity ? " (activity)" : "");
+     return values;
+ }
+ 
+-bool lucia_defaults(uintptr_t actor)
++bool lucia_defaults(uintptr_t actor, bool allow_activity = false)
+ {
+     if (!g_lucia_dofs.empty()) return true;
+     static const bool from_disk = lucia_shape_load();
+-    if (!from_disk) g_lucia_dofs = read_story_defaults(PERSCHAR_LUCIA, actor);
++    if (!from_disk) g_lucia_dofs = read_story_defaults(PERSCHAR_LUCIA, actor, allow_activity);
+     return !g_lucia_dofs.empty();
+ }
+ 
++// Keep custom body sliders and custom height armed while an activity (sleep/pyjamas or shower)
++// suspends normal street-outfit dressing. Street clothes stay untouched.
++void activity_hold_body()
++{
++    const uintptr_t hp = player_ptr();
++    const uint32_t who = g_who_played;
++    if (!hp || !who || !who_fresh() || !story_model(who, hp) || gt_who_of(hp) != who ||
++        (g_subj.on && g_subj.cross))
++        return;
++    if (g_cc_who != who)
++        cc_who_sync();
++    static uintptr_t s_logged_ped = 0;
++    static uint32_t s_logged_who = 0, s_logged_slot = 0, s_logged_load = 0;
++    const bool need_log = s_logged_ped != hp || s_logged_who != who ||
++                          s_logged_slot != g_shower.slot || s_logged_load != g_load_over_gen;
++    if (who == PERSCHAR_LUCIA) {
++        if (g_cfg.shape && g_shape_ok && g_shape_hold != hp) {
++            if (!g_cfg.enabled) {
++                if (lucia_defaults(hp, true)) {
++                    g_shape_base = &g_lucia_dofs;
++                    do_shape(hp);
++                    g_shape_hold = hp;
++                }
++            } else if (!g_src_dofs.empty() || !g_cc_over.empty()) {
++                g_shape_base = &g_src_dofs;
++                do_shape(hp);
++                g_shape_hold = hp;
++            }
++        }
++        if (g_cfg.frame && g_frame_ped != hp) {
++            if (!g_cfg.enabled) {
++                if (g_cc_size > 0) {
++                    float o1 = 0, o2 = 0;
++                    if (frame_set(hp, std::clamp(g_cc_size, CC_MIN_SIZE, CC_MAX_SIZE) - 1.f, &o1, &o2)) {
++                        g_frame_ped = hp;
++                        g_lucia_w1 = o1 != 0 ? o1 : -0.058f;
++                        g_lucia_w2 = g_lucia_w1;
++                    }
++                }
++            } else {
++                frame_apply(hp);
++            }
++        }
++    } else {
++        if (g_cfg.shape && g_shape_ok && g_shape_hold != hp) {
++            if (who == PERSCHAR_JASON && g_jason_dofs.empty()) {
++                wchar_t fn[48];
++                swprintf(fn, 48, L"modmee_shape_%08x.txt", who);
++                if (FILE* f = _wfopen((g_dir / fn).c_str(), L"rb")) {
++                    unsigned id;
++                    float v;
++                    while (fscanf(f, "%x %f", &id, &v) == 2 && g_jason_dofs.size() < 2000)
++                        g_jason_dofs.emplace_back(id, v);
++                    fclose(f);
++                }
++                if (!valid_story_controls(g_jason_dofs))
++                    g_jason_dofs.clear();
++                if (g_jason_dofs.empty())
++                    g_jason_dofs = read_story_defaults(who, hp, true);
++            }
++            if (who == PERSCHAR_JASON && ol_on() && !g_ol.dofs.empty())
++                g_shape_base = &g_ol.dofs;
++            else if (who == PERSCHAR_JASON && !g_jason_dofs.empty())
++                g_shape_base = ol_shape(g_jason_dofs);
++            if (g_shape_base && (!g_shape_base->empty() || !g_cc_over.empty())) {
++                do_shape(hp);
++                g_shape_hold = hp;
++            }
++        }
++        if (g_cfg.frame && g_cc_size > 0 && g_other_frame_ped != hp) {
++            if (g_other_size <= 0) {
++                wchar_t fn[48];
++                swprintf(fn, 48, L"modmee_size_%08x.txt", who);
++                if (FILE* f = _wfopen((g_dir / fn).c_str(), L"rb")) {
++                    float v = 0;
++                    if (fscanf(f, "%f", &v) == 1 && v > 0.7f && v < 1.3f)
++                        g_other_size = v;
++                    fclose(f);
++                }
++                if (g_other_size <= 0)
++                    g_other_size = 1.f;
++            }
++            const float want = std::clamp(g_cc_size, std::max(g_other_size, CC_MIN_SIZE), CC_MAX_SIZE) - 1.f;
++            if (frame_set(hp, want)) {
++                g_other_want = want;
++                g_other_frame_ped = hp;
++            }
++        }
++    }
++    if (need_log && (g_shape_hold == hp || g_frame_ped == hp || g_other_frame_ped == hp)) {
++        s_logged_ped = hp;
++        s_logged_who = who;
++        s_logged_slot = g_shower.slot;
++        s_logged_load = g_load_over_gen;
++        logf("shape: activity hold armed for %08x slot %08x on %p (base=%zu, sliders=%zu, size=%.3f)",
++             who, g_shower.slot, reinterpret_cast<void*>(hp),
++             g_shape_base ? g_shape_base->size() : size_t(0), g_cc_over.size(), g_cc_size);
++    }
++}
++
+ // A preview has an explicit owner. Only resolve the real player here.
+ // Do not bind a new set of controls until the live model confirms the ID.
+ // The preview and real player can wear different looks until F5 closes.
+@@ -5179,10 +5279,17 @@ void VISE_CALL on_tick(void*, double dt)
+     }
+     if (g_frame_ped && g_cfg.frame) {  // and her size: hold it every frame too
+         const uintptr_t hp = player_ptr();
+-        if (hp && hp == g_frame_ped)
+-            frame_apply(hp);
++        if (hp && hp == g_frame_ped) {
++            if (!g_cfg.enabled && g_cc_size > 0)
++                frame_set(hp, std::clamp(g_cc_size, CC_MIN_SIZE, CC_MAX_SIZE) - 1.f);
++            else
++                frame_apply(hp);
++        }
++    }
++    if (activity_holds_target(g_who_played)) {
++        activity_hold_body();
++        return;  // no street outfit on an active sleep or shower body
+     }
+-    if (activity_holds_target(g_who_played)) return;  // no street outfit on an active sleep or shower body
+     // (12-10) Copies of Lucia - a cutscene's, a mirror's, her own body while Jason is played - are looked at four times a
+     // second between the rounds as well (once a round before: a new copy showed her own head for a second or two, and
+     // its look, asked for in one round, went on in the next)

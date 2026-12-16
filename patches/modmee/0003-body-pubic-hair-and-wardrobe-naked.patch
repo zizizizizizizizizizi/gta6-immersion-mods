@@ -1,0 +1,1256 @@
+diff --git a/source/src/cat_reset.inc b/source/src/cat_reset.inc
+index a7067ec..48d2d34 100644
+--- a/source/src/cat_reset.inc
++++ b/source/src/cat_reset.inc
+@@ -18,7 +18,7 @@ bool cr_default_list(int k, std::vector<Item>& out)
+             out.push_back(x);
+     return true;
+ }
+-inline bool cr_hairy(int k) { return k >= 31 && k <= 35; }
++inline bool cr_hairy(int k) { return (k >= 31 && k <= 35) || k == 41 || (k >= 43 && k <= 49); }
+ bool cr_same(std::vector<Item> a, std::vector<Item> b)
+ {
+     auto lt = [](const Item& x, const Item& y) { return x.h != y.h ? x.h < y.h : x.v < y.v; };
+diff --git a/source/src/creator.inc b/source/src/creator.inc
+index 57ff9aa..ff41099 100644
+--- a/source/src/creator.inc
++++ b/source/src/creator.inc
+@@ -7973,8 +7973,9 @@ void cc_doll_tick()
+                 // the very pieces her copy wears at the close - the list read off the copy now, in one write
+                 // (wd_keep_tick), and the dress gate gives that list for the game's re-dress that follows (gt_body).
+                 if (!relook && !gone && !g_cc.open && d.ptr && real == PERSCHAR_LUCIA && g_subj.who == real && g_cc_who == real &&
+-                    !g_subj.cross && !g_pe.on && !game_layers(real) && !full_pending(real) && !shower_active(real))
++                    !g_subj.cross && !g_pe.on && !game_layers(real) && !full_pending(real) && !shower_active(real) && !un_manual_on())
+                     wd_close_player(d);
++                nk_on_editor_close(real, relook, gone);
+                 if (!relook)  // (made again for another look: what was picked and changed still counts at the close)
+                     g_wd_changed_in_subj = false, g_ol_picked_in_subj = false;
+                 g_subj = Subj{};
+@@ -9330,7 +9331,7 @@ void wd_close_player(const CcDoll& d)
+     // A place can hold several selected designs. Protect existing IDs
+     // confirmed alongside the new pick, keeping the player's own variants.
+     for (auto& [k, row] : edits.kinds) {
+-        if (!wd_stack(k) || row.empty() || !g_wear.has(k)) continue;
++        if (!(wd_stack(k) || k == 48) || row.empty() || !g_wear.has(k)) continue;
+         for (const auto& x : out)
+             if (wd_item_in(g_wear.kinds.at(k),x.h) && contains(items,x.h) && !wd_item_in(row,x.h) &&
+                 std::any_of(row.begin(),row.end(),[&](Item y){return wd_share_place(wd_places(y.h),wd_places(x.h));}))
+@@ -11023,6 +11024,8 @@ void cc_build(CcView& v)
+         cc_defaults_row(v);
+         wd_clothes_filter_row(v);
+         cc_row(v, 4, "An outfit is what the Clothes and the Jewellery and accessories pages show: save it once, put it on again any time, on anyone with the same body (a woman's or a man's).");
++        if (!g_pe.on)
++            cc_row(v, 7, "No clothes (Naked)\x1f" "Off|On", A_NAKED, 0, un_manual_on() ? "01" : "10", un_manual_on());
+         cc_row(v, 0, "Save what " + who + " wears now as a new outfit", A_OUTFIT_NEW);
+         cc_row(v, 0, "Surprise me", A_SURPRISE_WD, 3, "a random outfit");
+         su_outfit_rows(v,body,who);
+diff --git a/source/src/dressgate.inc b/source/src/dressgate.inc
+index bb08af4..6ea6faf 100644
+--- a/source/src/dressgate.inc
++++ b/source/src/dressgate.inc
+@@ -681,7 +681,9 @@ bool gt_choice_piece(uint32_t who, uint32_t h)
+ // places) that is neither the set's nor what the game showed there when k was last picked.
+ bool gt_steps_aside(uint32_t who, int k, const std::vector<Item>& game, const WearSet& w)
+ {
+-    if (wd_stack(k) && w.has(k))
++    if ((k == 41 || (k >= 43 && k <= 47)) && w.has(k) && w.kinds.at(k).empty() && !w.partial(k))
++        return false;  // explicit None (shaved) body/pubic hair choice persists across game outfit changes
++    if ((wd_stack(k) || k == 48) && w.has(k))
+         return false;  // several at once: the game's new ones go on beside the set's (wd_merge keeps them)
+     const auto b = w.base.find(k);
+     if (b == w.base.end())
+diff --git a/source/src/garment.inc b/source/src/garment.inc
+index 9d6118a..32ed7d8 100644
+--- a/source/src/garment.inc
++++ b/source/src/garment.inc
+@@ -6,6 +6,19 @@ namespace garment {
+ // Restore explicit additions and removals. A new item in the same slot wins. Only the
+ // exact pre-edit item (including its variant) can give way to a saved pick.
+ bool jewellery(int k){return k>=22 && k<=25;}
++bool body_hair(int k){return k==41 || (k>=43 && k<=49);}
++WearSet body_hair_edits(uint32_t who)
++{
++    WearSet out;
++    const auto& eff=gt_main_set(who);
++    for(const auto& [k,v]:eff.kinds){
++        if(!body_hair(k))continue;
++        out.kinds[k]=v;
++        if(auto it=eff.was.find(k); it!=eff.was.end())out.was[k]=it->second;
++        if(auto it=eff.base.find(k); it!=eff.base.end())out.base[k]=it->second;
++    }
++    return out;
++}
+ // A missing watch can still be repaired without retrying a rejected necklace.
+ // A different outfit, even without a dress callback, ends the exception.
+ bool same_outfit(const std::vector<Item>& a,const std::vector<Item>& b)
+@@ -110,7 +123,7 @@ void tick(bool preserve)
+     };
+     if(!preserve || g_cc.open || g_subj.on || g_pe.on || g_bs_on || !who || g_cc_who!=who ||
+        g_load_now || g_load_screen || g_hl_transition || g_game_cut || g_cc_release.pending ||
+-       !g_pool_ok || !g_req_ok || g_gt_pend>=0 || g_story_manual || orig_due_for(who)){
++       !g_pool_ok || !g_req_ok || g_gt_pend>=0 || g_story_manual || orig_due_for(who) || nk_busy()){
+         cancel();return;
+     }
+     if(r.actor && !sameActor(r)){cancel();return;}
+@@ -118,10 +131,11 @@ void tick(bool preserve)
+     const Item selected=g_wear.has(1) && g_wear.kinds.at(1).size()==1 ? g_wear.kinds.at(1).front() : Item{};
+     const bool shirt=selected.h && wd_needs_state({selected.h,WD_BASE});
+     const bool gems=g_wear.has(22)||g_wear.has(23)||g_wear.has(24)||g_wear.has(25);
+-    if(r.settled && !gems && !r.stock_checks)return;
++    const bool bh=std::any_of(g_wear.kinds.begin(),g_wear.kinds.end(),[](const auto& kv){return body_hair(kv.first);});
++    if(r.settled && !gems && !bh && !r.stock_checks)return;
+     if(r.settled)r.next=g_now+2;
+     const bool hair=hairwear::reload_cut(who,g_wear)!=0;
+-    if(!shirt && !gems && !hair){cancel();return;}
++    if(!shirt && !gems && !hair && !bh){cancel();return;}
+     if(g_now<3 || bs_game_switching() || !who_fresh() || !real_player_ptr() || !real_player_ped().valid() ||
+        ol_busy() || story_saving() || ch_hold() || coll_valid(g_pending) ||
+        (who==PERSCHAR_LUCIA && g_cfg.enabled && g_stage!=Stage::Ready)){
+@@ -129,7 +143,7 @@ void tick(bool preserve)
+         return;
+     }
+     const auto me=real_player_ped();
+-    if((gems || hair) && *bs_unsafe(me,false)){
++    if((gems || hair || bh) && *bs_unsafe(me,false)){
+         if(!r.settled)cancel();
+         return;
+     }
+@@ -209,14 +223,22 @@ void tick(bool preserve)
+     }
+     r.next=g_now+2;
+     if(g_wd_keep.st==1 || current.empty())return;
+-    if((gems || hair) && !story_ok(who,current))return;
++    if((gems || hair || bh) && !story_ok(who,current))return;
+     auto add=gems ? missing(g_wear,current,wd_main_sex(who)) : WearSet{};
+     if(!add.empty() && wd_hold_set(add)==0)return;
+-    auto want=wd_merge(current,add,false);
++    auto bh_set=bh ? body_hair_edits(who) : WearSet{};
++    if(!bh_set.empty() && wd_hold_set(bh_set)==0)return;
++    auto want=wd_merge(current,add,un_manual_on());
+     if(gems)removals(g_wear,want);
+     const bool accessories=want!=current;
++    bool bh_changed=false;
++    if(!bh_set.empty()){
++        auto merged=wd_merge(want,bh_set,un_manual_on());
++        bh_changed=merged!=want;
++        want=std::move(merged);
++    }
+     const bool fitted=hair && hairwear::restore(who,g_wear,want);
+-    if(want.empty() || want.size()>255 || ((gems || hair) && !story_ok(who,want)))return;
++    if(want.empty() || want.size()>255 || ((gems || hair || bh) && !story_ok(who,want)))return;
+     const bool changed=shirt && wd_repair_present(want,selected);
+     if(!changed && want==current){
+         r.initial.clear();
+@@ -230,11 +252,12 @@ void tick(bool preserve)
+         return;
+     }
+     if(!r.initial.empty() && orig_sorted(current)==orig_sorted(r.initial))return;
+-    if(accessories || fitted){
++    if(accessories || fitted || bh_changed){
+         const auto it=g_gt_game.find(who);
+         if(it!=g_gt_game.end() && g_now-it->second.at<1.0){r.next=g_now+.5;return;}
+         if(accessories)logf("wardrobe: %08x restoring jewellery edits on %zu live pieces, result %zu",who,current.size(),want.size());
+         if(fitted)logf("wardrobe: %08x repairing the selected hairstyle",who);
++        if(bh_changed)logf("wardrobe: %08x syncing body/pubic hair edits on %zu live pieces, result %zu",who,current.size(),want.size());
+     }
+     r.actor=real_player_ptr();r.who=who;r.load=g_load_over_gen;r.revision=g_wd_gen;
+     r.epoch=g_outfit_epoch.load();r.dresses=g_story_dresses.load();
+diff --git a/source/src/naked.inc b/source/src/naked.inc
+index d858a45..23d47e8 100644
+--- a/source/src/naked.inc
++++ b/source/src/naked.inc
+@@ -47,13 +47,50 @@ bool nk_defined_clothing(uint32_t h)
+     const uint32_t t = nk_def_type(h);
+     return t && t != NK_TYPE_WEAPON && t != NK_KIND_HAIR;
+ }
++bool nk_wardrobe_cloth(uint32_t h, int* kind_out);  // wear.inc: true if piece/slot is a clothing category (wd_cloth)
++bool nk_editor_world_busy();                        // wear_ui.inc: true while editor is open or wardrobe keeper write is in flight
++bool nk_is_clothing(uint32_t h, const std::vector<Item>& app, bool app_ok)
++{
++    const uint32_t sl = story_body::place(h);
++    const bool protected_body =
++        h == NK_JASON_LAYER ||
++        story_body::essential(sl) ||
++        sl == 0x9D283797u || sl == 0xEBE0092Eu ||  // first-person arms/hands rig slots (must stay on)
++        story_body::identity_piece(story_body::jason, h) ||
++        story_body::identity_piece(story_body::lucia, h) ||
++        nk_has(zt::HEADS, std::size(zt::HEADS), h) ||
++        nk_has(zt::BODY_UPPER, std::size(zt::BODY_UPPER), h) ||
++        nk_has(zt::BODY_LOWER, std::size(zt::BODY_LOWER), h) ||
++        nk_has(zt::BARE_LAYERS, std::size(zt::BARE_LAYERS), h) ||
++        nk_has(zt::PUBIC, std::size(zt::PUBIC), h) ||
++        nk_has(zt::APPEAR, std::size(zt::APPEAR), h);
++    int k = -1;
++    const bool wcloth = nk_wardrobe_cloth(h, &k);
++    if (k >= 0)
++        return wcloth && !protected_body;  // all wardrobe clothing (tops/pants/shorts/shoes/socks/bras/hats/etc.) comes off; jewellery & hair/body-hair stay
++    if (protected_body)
++        return false;
++    if (app_ok)
++        return !contains(app, h);  // game engine's own ground truth: not in appearance => clothing; in appearance (e.g. FP arms 6f26d753) => stays on
++    const bool known = nk_has(zt::CLOTHING, std::size(zt::CLOTHING), h) || nk_has(zt::WARDROBE, std::size(zt::WARDROBE), h) ||
++                       h == 0x016A3A89u || h == 0xD4E2C10Du || h == 0x08006A1Cu;
++    return known || nk_defined_clothing(h);
++}
+ struct NkState {
+     enum St { None, Strip, Off, Restore } st = None;
+     vise::NativeHandle ped{};
+     std::vector<Item> saved;
++    std::vector<Item> removed;  // exact clothing items stripped by Naked (re-applied on restore so body/hair edits stay)
+     uint32_t coll = 0xFFFFFFFF;
+     std::pair<uint64_t, uint64_t> id{};
+     double at = 0;
++    uint32_t who = 0;
++    bool on_copy = false;
++    bool pending_world = false;
++    bool pending_restore_world = false;
++    vise::NativeHandle world_ped{};
++    std::vector<Item> world_saved;
++    std::vector<Item> world_removed;
+ } g_nk;
+ void nk_drop()
+ {
+@@ -63,85 +100,257 @@ void nk_drop()
+ }
+ extern bool g_ol_bare;  // other_look.inc: with a person's whole look on, Naked goes through the look itself
+ bool ol_naked(bool on);
+-bool un_manual_on() { return g_ol_bare || g_nk.st == NkState::Strip || g_nk.st == NkState::Off; }
+-const char* un_manual_set(bool on)
++bool nk_busy() { return g_nk.st == NkState::Strip || g_nk.st == NkState::Restore || g_nk.pending_world || g_nk.pending_restore_world; }
++bool un_manual_on()
+ {
+-    if (on) {
+-        if (g_nk.st == NkState::None && ol_naked(true))
+-            return "Clothes come off in a moment.";
+-        if (g_nk.st != NkState::None)
+-            return g_nk.st == NkState::Restore ? "Still dressing again: try in a moment." : "Already off.";
+-        const auto me = player_ped();
+-        if (!me.valid() || !exists(me))
+-            return "No player yet.";
+-        const auto worn = capture(me);
+-        std::vector<Item> bare;
+-        bool child = false;
+-        for (const auto& it : worn) {
+-            child = child || nk_has(zt::CHILD_ITEMS, std::size(zt::CHILD_ITEMS), it.h);
+-            const bool known = nk_has(zt::CLOTHING, std::size(zt::CLOTHING), it.h) || nk_has(zt::WARDROBE, std::size(zt::WARDROBE), it.h) ||
+-                               it.h == 0x016A3A89u || it.h == 0xD4E2C10Du || it.h == 0x08006A1Cu;
+-            const bool body = story_body::essential(story_body::place(it.h)) ||
+-                              nk_has(zt::HEADS, std::size(zt::HEADS), it.h) || nk_has(zt::BODY_UPPER, std::size(zt::BODY_UPPER), it.h) ||
+-                              nk_has(zt::BODY_LOWER, std::size(zt::BODY_LOWER), it.h) || nk_has(zt::APPEAR, std::size(zt::APPEAR), it.h);
+-            if (body || (!known && !nk_defined_clothing(it.h)))
+-                bare.push_back(it);  // stays on
+-        }
+-        if (child || worn.empty() || bare.empty() || bare.size() == worn.size()) {
+-            logf("naked: nothing taken off (%zu items worn, %zu would stay%s)", worn.size(), bare.size(), child ? ", refused" : "");
+-            return "Nothing could be taken off.";
+-        }
+-        g_nk.coll = coll_new();
+-        if (!coll_valid(g_nk.coll))
+-            return "No free outfit: try again.";
+-        int refused = 0;
+-        std::string ref;
++    return g_ol_bare || (!g_nk.pending_restore_world && (g_nk.st == NkState::Strip || g_nk.st == NkState::Off || g_nk.pending_world));
++}
++std::string nk_fmt_items(const std::vector<Item>& items)
++{
++    std::string out;
++    for (size_t i = 0; i < items.size(); ++i) {
++        char b[16];
++        snprintf(b, sizeof b, "%s%08x", i ? " " : "", items[i].h);
++        out += b;
++    }
++    return out;
++}
++const char* nk_begin_strip(vise::NativeHandle me, bool on_copy)
++{
++    if (!me.valid() || !exists(me))
++        return "No player yet.";
++    const auto worn = capture(me);
++    std::vector<Item> app;
++    bool app_ok = false;
++    if (const uint32_t ca = coll_new(); coll_valid(ca)) {
++        if (coll_capture_appearance(ca, me))
++            app = coll_items(ca);
++        coll_release(ca);
++        app_ok = app.size() >= 3;
++    }
++    std::vector<Item> bare, rem;
++    bool child = false;
++    for (const auto& it : worn) {
++        child = child || nk_has(zt::CHILD_ITEMS, std::size(zt::CHILD_ITEMS), it.h);
++        if (nk_is_clothing(it.h, app, app_ok))
++            rem.push_back(it);
++        else
++            bare.push_back(it);  // stays on
++    }
++    if (child || worn.empty() || bare.empty() || rem.empty()) {
++        logf("naked: nothing taken off (%zu items worn, %zu would stay, app_ok=%d%s)", worn.size(), bare.size(), int(app_ok), child ? ", refused" : "");
++        return "Nothing could be taken off.";
++    }
++    nk_drop();
++    g_nk.coll = coll_new();
++    if (!coll_valid(g_nk.coll))
++        return "No free outfit: try again.";
++    int refused = 0;
++    std::string ref;
+ #ifdef MODMEE_ANATOMY
+-        {  // anatomy.inc: the body's anatomy goes on with Naked (a person's look's, or the lower anatomy chosen)
+-            int sex = 0;
+-            uint64_t model = 0;
+-            bn_body_now(g_who_played, sex, model);
+-            bn_dress(bare, &worn, g_who_played, sex, model, "Naked");
+-        }
++    {  // anatomy.inc: the body's anatomy goes on with Naked (a person's look's, or the lower anatomy chosen)
++        const uint32_t who = g_subj.on ? g_subj.who : g_who_played;
++        int sex = 0;
++        uint64_t model = 0;
++        bn_body_now(who, sex, model);
++        bn_dress(bare, &worn, who, sex, model, "Naked");
++    }
+ #endif
+-        insert_items(g_nk.coll, bare, &refused, &ref);
+-        if (refused > 0) {
+-            logf("naked: the game refused %d of the body items (%s); nothing taken off", refused, ref.c_str());
+-            nk_drop();
+-            return "Nothing could be taken off.";
+-        }
+-        internal_request(g_nk.coll);
+-        g_nk.id = coll_request_id(g_nk.coll);
+-        g_nk.ped = me;
+-        g_nk.saved = worn;
+-        g_nk.st = NkState::Strip;
+-        g_nk.at = g_now;
+-        logf("naked: asked for the look without %zu clothing items", worn.size() - bare.size());
+-        return "Clothes come off in a moment.";
++    insert_items(g_nk.coll, bare, &refused, &ref);
++    if (refused > 0) {
++        logf("naked: the game refused %d of the body items (%s); nothing taken off", refused, ref.c_str());
++        nk_drop();
++        return "Nothing could be taken off.";
+     }
+-    if (ol_naked(false))
+-        return "Dressing again.";
+-    if (g_nk.st != NkState::Off)
+-        return g_nk.st == NkState::Strip ? "Still coming off: try in a moment." : "Already dressed.";
++    internal_request(g_nk.coll);
++    g_nk.id = coll_request_id(g_nk.coll);
++    g_nk.ped = me;
++    g_nk.saved = worn;
++    g_nk.removed = rem;
++    g_nk.on_copy = on_copy;
++    if (!on_copy) {
++        g_nk.world_ped = me;
++        g_nk.world_saved = worn;
++        g_nk.world_removed = rem;
++    }
++    g_nk.who = g_subj.on ? g_subj.who : g_who_played;
++    g_nk.pending_world = false;
++    g_nk.pending_restore_world = false;
++    g_nk.st = NkState::Strip;
++    g_nk.at = g_now;
++    logf("naked: asked for the look without %zu clothing items (copy=%d, app_ok=%d): %s", rem.size(), int(on_copy), int(app_ok), nk_fmt_items(rem).c_str());
++    return "Clothes come off in a moment.";
++}
++const char* nk_begin_restore(vise::NativeHandle target, const std::vector<Item>& add_back, const std::vector<Item>& fallback_saved, bool on_copy)
++{
++    if (!target.valid() || !exists(target))
++        return "No player yet.";
++    auto want = capture(target);
++    if (want.empty()) {
++        want = fallback_saved;
++    } else {
++        for (const auto& x : add_back)
++            if (!contains(want, x.h))
++                want.push_back(x);
++    }
++    if (want.empty() || want.size() > 255)
++        want = fallback_saved;
++    nk_drop();
+     g_nk.coll = coll_new();
+     if (!coll_valid(g_nk.coll))
+         return "No free outfit: try again.";
+     int refused = 0;
+-    insert_items(g_nk.coll, g_nk.saved, &refused, nullptr);
++    insert_items(g_nk.coll, want, &refused, nullptr);
+     if (refused || !internal_request(g_nk.coll)) {
+         nk_drop();
+         return "Outfit unavailable. No partial outfit applied.";
+     }
++    g_nk.ped = target;
++    g_nk.on_copy = on_copy;
+     g_nk.id = coll_request_id(g_nk.coll);
+     g_nk.st = NkState::Restore;
+     g_nk.at = g_now;
++    logf("naked: restoring %zu clothing items (copy=%d): %s", add_back.size(), int(on_copy), nk_fmt_items(add_back).c_str());
+     return "Dressing again.";
+ }
++const char* un_manual_set(bool on)
++{
++    if (on) {
++        if (g_nk.st == NkState::None && !g_nk.pending_world && !g_nk.pending_restore_world && ol_naked(true))
++            return "Clothes come off in a moment.";
++        if (g_nk.pending_restore_world && g_subj.on && g_subj.tick) {
++            // Re-enabled Naked before closing editor: strip copy again and keep world naked
++            g_nk.pending_restore_world = false;
++            return nk_begin_strip(player_ped(), true);
++        }
++        if (g_nk.st != NkState::None || g_nk.pending_world)
++            return g_nk.st == NkState::Restore ? "Still dressing again: try in a moment." : "Already off.";
++        const bool on_copy = g_subj.on && g_subj.tick;
++        return nk_begin_strip(on_copy ? g_subj.h : real_player_ped(), on_copy);
++    }
++    if (ol_naked(false))
++        return "Dressing again.";
++    if (g_nk.pending_world) {
++        nk_drop();
++        g_nk = NkState{};
++        return "Already dressed.";
++    }
++    if (g_nk.st != NkState::Off)
++        return g_nk.st == NkState::Strip ? "Still coming off: try in a moment." : "Already dressed.";
++    if (g_subj.on && g_subj.tick) {
++        if (g_nk.on_copy) {
++            // Naked was enabled in this editor session on the copy only (or world was also naked)
++            if (g_nk.world_ped.valid() && !g_nk.world_removed.empty())
++                g_nk.pending_restore_world = true;
++            return nk_begin_restore(g_subj.h, g_nk.removed, g_nk.saved, true);
++        }
++        // Naked was ALREADY on in the live world before editor opened -> redress copy now and queue world redress on close
++        g_nk.pending_restore_world = true;
++        return nk_begin_restore(g_subj.h, g_nk.world_removed, g_nk.world_saved, true);
++    }
++    const auto& add_back = !g_nk.world_removed.empty() ? g_nk.world_removed : g_nk.removed;
++    const auto& fb = !g_nk.world_saved.empty() ? g_nk.world_saved : g_nk.saved;
++    return nk_begin_restore(g_nk.ped, add_back, fb, false);
++}
++void nk_on_editor_close(uint32_t real, bool relook, bool gone)
++{
++    if (g_ol_bare)
++        return;
++    if (relook) {
++        if (g_nk.on_copy) {
++            nk_drop();
++            if (g_nk.world_ped.valid() && !g_nk.world_saved.empty() && !g_nk.pending_restore_world) {
++                g_nk.ped = g_nk.world_ped;
++                g_nk.on_copy = false;
++                g_nk.st = NkState::Off;
++            } else {
++                g_nk = NkState{};
++            }
++        }
++        return;
++    }
++    if (g_nk.pending_restore_world) {
++        nk_drop();
++        g_nk.on_copy = false;
++        g_nk.ped = g_nk.world_ped;
++        g_nk.st = NkState::Off;
++        g_nk.at = g_now;
++        logf("naked: editor closed after Naked turned off - redressing played character %08x in world", real);
++        return;
++    }
++    if ((g_nk.st == NkState::Strip || g_nk.st == NkState::Off) && g_nk.on_copy) {
++        nk_drop();
++        g_nk.on_copy = false;
++        if (!gone && g_nk.who == real) {
++            if (g_nk.world_ped.valid() && exists(g_nk.world_ped) && !g_nk.world_saved.empty()) {
++                // World ped was already stripped before this editor visit
++                g_nk.ped = g_nk.world_ped;
++                g_nk.st = NkState::Off;
++            } else {
++                g_nk.ped = {};
++                g_nk.st = NkState::Off;
++                g_nk.pending_world = true;
++                g_nk.at = g_now;
++                logf("naked: editor closed with Naked on - stripping played character %08x in world", real);
++            }
++        } else {
++            g_nk = NkState{};
++        }
++    }
++}
+ void nk_tick()
+ {
++    if (g_nk.pending_world) {
++        if (in_load() || nk_editor_world_busy())
++            return;
++        if (g_nk.who && g_who_played && g_nk.who != g_who_played) {
++            nk_drop();
++            g_nk = NkState{};
++            return;
++        }
++        const auto me = real_player_ped();
++        if (!me.valid() || !exists(me)) {
++            if (g_now - g_nk.at > 10.0) { nk_drop(); g_nk = NkState{}; }
++            return;
++        }
++        const char* r = nk_begin_strip(me, false);
++        if (g_nk.st != NkState::Strip) {
++            logf("naked: world handoff skipped (%s)", r);
++            g_nk = NkState{};
++        }
++        return;
++    }
++    if (g_nk.pending_restore_world && !g_subj.on && g_nk.st != NkState::Restore) {
++        if (in_load() || nk_editor_world_busy())
++            return;
++        const auto me = exists(g_nk.world_ped) ? g_nk.world_ped : real_player_ped();
++        if (!me.valid() || !exists(me) || g_nk.world_saved.empty()) {
++            nk_drop();
++            g_nk = NkState{};
++            return;
++        }
++        nk_begin_restore(me, g_nk.world_removed, g_nk.world_saved, false);
++        if (g_nk.st != NkState::Restore) {
++            nk_drop();
++            g_nk = NkState{};
++        }
++        return;
++    }
+     if (g_nk.st == NkState::None)
+         return;
++    if (!g_nk.on_copy && g_nk.who && g_who_played && g_nk.who != g_who_played && !g_subj.on) {
++        nk_drop();
++        g_nk = NkState{};
++        return;
++    }
+     if (!exists(g_nk.ped)) {  // another character, a load
++        if (g_nk.on_copy && g_nk.world_ped.valid() && exists(g_nk.world_ped) && !g_nk.world_saved.empty()) {
++            nk_drop();
++            g_nk.on_copy = false;
++            g_nk.ped = g_nk.world_ped;
++            g_nk.st = NkState::Off;
++            return;
++        }
+         nk_drop();
+         g_nk = NkState{};
+         return;
+@@ -158,26 +367,38 @@ void nk_tick()
+         return;
+     }
+     const bool ok = story_collection_ok(g_nk.ped, g_nk.coll) && apply_request(g_nk.ped, g_nk.id);
+-    logf("naked: %s=%d after %.2f s", strip ? "clothes off" : "dressed again", ok, g_now - g_nk.at);
++    logf("naked: %s=%d after %.2f s (copy=%d)", strip ? "clothes off" : "dressed again", ok, g_now - g_nk.at, int(g_nk.on_copy));
+     nk_drop();
+-    if (strip && ok)
++    if (strip && ok) {
+         g_nk.st = NkState::Off;
+-    else
++    } else if (!strip && g_nk.on_copy && g_nk.pending_restore_world) {
++        // Editor copy redressed; keep pending_restore_world armed for editor close
++        g_nk.on_copy = false;
++        g_nk.ped = g_nk.world_ped;
++        g_nk.st = NkState::Off;
++    } else {
+         g_nk = NkState{};
++    }
+ }
+ // Unload: the clothes go back on at once.
+ void nk_shutdown()
+ {
+-    if (g_nk.st == NkState::Off && exists(g_nk.ped)) {
++    auto redress = [](vise::NativeHandle ped, const std::vector<Item>& saved) {
++        if (!ped.valid() || !exists(ped) || saved.empty())
++            return;
+         const uint32_t c = coll_new();
+         if (coll_valid(c)) {
+             int refused = 0;
+-            insert_items(c, g_nk.saved, &refused, nullptr);
+-            const bool ok = !refused && coll_force_apply(c, g_nk.ped);
++            insert_items(c, saved, &refused, nullptr);
++            const bool ok = !refused && coll_force_apply(c, ped);
+             coll_release(c);
+             logf("naked: unload - dressed again at once (%d)", ok);
+         }
+-    }
++    };
++    if (g_nk.st == NkState::Off && !g_nk.on_copy && exists(g_nk.ped))
++        redress(g_nk.ped, g_nk.saved);
++    else if (g_nk.world_ped.valid() && exists(g_nk.world_ped) && !g_nk.world_saved.empty())
++        redress(g_nk.world_ped, g_nk.world_saved);
+     nk_drop();
+     g_nk = NkState{};
+ }
+diff --git a/source/src/shopui.inc b/source/src/shopui.inc
+index 19a470b..5486d4e 100644
+--- a/source/src/shopui.inc
++++ b/source/src/shopui.inc
+@@ -1058,22 +1058,24 @@ bool su_style_run(const CcView& v, int i, int& a, int& b, std::string& base)
+ // a card's kind in words (the wardrobe's 43 kinds, as the strip names them)
+ const char* su_kind_word(int k)
+ {
+-    static const char* const N[43] = {"Top", "Shirt", "Sweatshirt", "Hoodie", "Jacket", "Vest", "Bra", "Bodysuit", "Dress", "Coverall", "Pants", "Shorts",
++    static const char* const N[50] = {"Top", "Shirt", "Sweatshirt", "Hoodie", "Jacket", "Vest", "Bra", "Bodysuit", "Dress", "Coverall", "Pants", "Shorts",
+                                       "Skirt", "Bikini", "Leggings", "Shoes", "Socks", "Hat", "Helmet", "Mask", "Glasses", "Headphones", "Necklace", "Watch",
+                                       "Bracelet", "Ring", "Gloves", "Bag", "Armor", "Outfit", "Clothing", "Hairstyle", "Hair colour", "Beard", "Beard colour",
+-                                      "Eyebrows", "Makeup", "Nails", "Tattoo", "Piercing", "Grill", "Chest hair", "Other"};
+-    return k >= 0 && k < 43 ? N[k] : "Piece";
++                                      "Eyebrows", "Makeup", "Nails", "Tattoo", "Piercing", "Grill", "Chest hair", "Other",
++                                      "Body hair", "Armpit hair", "Leg hair", "Pubic hair", "Fine body hair", "Body hair colour", "Pubic hair colour"};
++    return k >= 0 && k < 50 ? N[k] : "Piece";
+ }
+ // its stand-in picture until a capture of it exists: the kind's emoji, drawn in one colour (Segoe UI Emoji's outlines)
+ const wchar_t* su_kind_glyph(int k)
+ {
+-    static const wchar_t* const G[43] = {
++    static const wchar_t* const G[50] = {
+         L"\U0001F455", L"\U0001F454", L"\U0001F455", L"\U0001F9E5", L"\U0001F9E5", L"\U0001F9BA", L"\U0001F459", L"\U0001FA71", L"\U0001F457", L"\U0001F97C",
+         L"\U0001F456", L"\U0001FA73", L"\U0001F457", L"\U0001F459", L"\U0001F456", L"\U0001F45F", L"\U0001F9E6", L"\U0001F9E2", L"⛑", L"\U0001F3AD",
+         L"\U0001F576", L"\U0001F3A7", L"\U0001F4FF", L"⌚", L"\U0001F48E", L"\U0001F48D", L"\U0001F9E4", L"\U0001F45C", L"\U0001F9BA", L"\U0001F458",
+         L"\U0001F3F7", L"\U0001F487", L"\U0001F3A8", L"\U0001F9D4", L"\U0001F3A8", L"\U0001F441", L"\U0001F484", L"\U0001F485", L"\U0001F409", L"\U0001F48E",
+-        L"\U0001F601", L"\U0001F9D4", L"\U0001F3F7"};
+-    return k >= 0 && k < 43 ? G[k] : L"\U0001F3F7";
++        L"\U0001F601", L"\U0001F9D4", L"\U0001F3F7",
++        L"\U0001F9D4", L"\U0001F9D4", L"\U0001F9D4", L"\U0001F9D4", L"\U0001F9D4", L"\U0001F3A8", L"\U0001F3A8"};
++    return k >= 0 && k < 50 ? G[k] : L"\U0001F3F7";
+ }
+ // a colour named in a style's name ("Light Pink", "Black & Gray", "Faded Black"): up to two; false when none is known
+ bool su_var_cols(const std::string& var, SuCol& a, SuCol& b, bool& two)
+@@ -1135,7 +1137,7 @@ inline float su_lum(SuCol c) { return 0.2126f * c.r + 0.7152f * c.g + 0.0722f *
+ // the kinds' own tint for a card with no colour in its name (clothes slate, hair warm, skin art violet, jewellery gold)
+ SuCol su_kind_tint(int k)
+ {
+-    if (k >= 31 && k <= 35 || k == 41)
++    if ((k >= 31 && k <= 35) || k == 41 || (k >= 43 && k <= 49))
+         return {0.36f, 0.27f, 0.20f, 1};
+     if (k >= 36 && k <= 38)
+         return {0.34f, 0.22f, 0.40f, 1};
+diff --git a/source/src/thumbs.inc b/source/src/thumbs.inc
+index 43455e9..6661ad5 100644
+--- a/source/src/thumbs.inc
++++ b/source/src/thumbs.inc
+@@ -248,7 +248,7 @@ uint32_t tb_look_sig()  // the editor's copy's own script only (its pieces are r
+     std::vector<uint32_t> hs;
+     for (const Item& x : capture(d.h)) {
+         const int k = wd_kind_of(x.h);
+-        if (k == 31 || k == 32 || k == 33 || k == 34 || k == 35 || k == 41)
++        if (k == 31 || k == 32 || k == 33 || k == 34 || k == 35 || k == 41 || (k >= 43 && k <= 49))
+             hs.push_back(x.h);
+     }
+     std::sort(hs.begin(), hs.end());
+@@ -562,7 +562,7 @@ struct TbRack {
+ } g_tbr;
+ bool tb_rack_way() { return g_tbt.n > 0 && !g_tbr.failed && !g_pe.on; }
+ // CRASH GUARD (g4q): the kinds the game paints into the body's skin (beard, brows, makeup, nails, chest hair)
+-bool tb_skin_kind(int k) { return k == 33 || k == 35 || k == 36 || k == 37 || k == 41; }
++bool tb_skin_kind(int k) { return k == 33 || k == 35 || k == 36 || k == 37 || k == 41 || (k >= 43 && k <= 49); }
+ int tb_rack_standing()
+ {
+     int n = 0;
+diff --git a/source/src/ui1.inc b/source/src/ui1.inc
+index 0acc344..996ed86 100644
+--- a/source/src/ui1.inc
++++ b/source/src/ui1.inc
+@@ -420,7 +420,7 @@ void su_wd_cards(CcView& v, int k, const std::vector<uint16_t>& rows, const std:
+     // what is worn in each place of this kind (several-at-once kinds: one per place)
+     std::unordered_map<uint32_t, std::string> worn_at;
+     std::unordered_map<uint32_t, uint32_t> worn_h;
+-    if (wd_stack(k) && g_wd_slots_done) {
++    if ((wd_stack(k) || k == 48) && g_wd_slots_done) {
+         auto note = [&](uint32_t h) {
+             const std::string nm = su_worn_name(h);
+             for (uint32_t sl : wd_places(h))
+diff --git a/source/src/wardrobe.inc b/source/src/wardrobe.inc
+index 2c408c6..fc124e6 100644
+--- a/source/src/wardrobe.inc
++++ b/source/src/wardrobe.inc
+@@ -7,7 +7,7 @@
+ #pragma once
+ namespace wd {
+ struct Cat { const char* name; uint8_t group; };  // group 0 clothing, 1 hair and body
+-constexpr Cat CATS[43] = {
++constexpr Cat CATS[50] = {
+     {"T-Shirts & Tops", 0},
+     {"Shirts", 0},
+     {"Sweatshirts", 0},
+@@ -51,6 +51,13 @@ constexpr Cat CATS[43] = {
+     {"Grills", 1},
+     {"Chest Hair", 1},
+     {"Other", 1},
++    {"Body Hair", 1},
++    {"Armpit Hair", 1},
++    {"Leg Hair", 1},
++    {"Pubic Hair", 1},
++    {"Fine Body Hair", 1},
++    {"Body Hair Color", 1},
++    {"Pubic Hair Color", 1},
+ };
+ constexpr const char* STR[4112] = {
+     "", "247 Big Chug T-Shirt", "Light Pink", "247 Big Chug Tank", "Bright Green", "247 Chuggernaut T-Shirt", "White", "247 Chuggernaut Tank",
+diff --git a/source/src/wardrobe_more.inc b/source/src/wardrobe_more.inc
+index 24352a6..bdec97d 100644
+--- a/source/src/wardrobe_more.inc
++++ b/source/src/wardrobe_more.inc
+@@ -7,6 +7,9 @@ struct WdLibraryEntry {
+     const char* name = nullptr;
+     uint8_t featured = 0;
+     int kind = -1;
++    uint32_t state = WD_BASE;
++    uint8_t sex = 0;
++    bool body_hair = false;
+ };
+ #include "wardrobe_index.inc"
+ constexpr uint32_t WD_MASK = 0x7505EF42u, WD_WRAP = 0xBF718B3Au, WD_BAND = 0xB8F8D0AEu, WD_PIGMENT = 0x83BC550Au;
+@@ -18,9 +21,30 @@ struct WdLibrary {
+     bool started = false;
+     size_t next = 0;
+     std::vector<WdLibraryEntry> pending, accepted;
+-    size_t counts[4] = {};  // original mask and pigment groups only
++    size_t counts[4] = {};       // original mask and pigment groups only
++    size_t hair_tested = 0;      // body/pubic hair appearance candidates probed
++    size_t hair_no_slot = 0;     // body/pubic hair candidates skipped due to unmapped live slot
++    size_t hair_counts[8] = {};  // 0 chest, 1 body, 2 armpit, 3 leg, 4 pubic, 5 fine, 6 body colour, 7 pubic colour
++    std::vector<uint32_t> hair_slots[8];
++    std::unordered_set<uint32_t> protected_slots;
+ };
+ WdLibrary g_wd_library;
++int wd_body_hair_bucket(int kind)
++{
++    return kind == 41 ? 0 : kind == 43 ? 1 : kind == 44 ? 2 : kind == 45 ? 3 : kind == 46 ? 4 : kind == 47 ? 5 : kind == 48 ? 6 : kind == 49 ? 7 : -1;
++}
++uint8_t wd_body_hair_sex(uint32_t h, uint32_t sl)
++{
++    if (sl == 0x8C8F5410u || h == 0x76978833u) return 1;  // male pubic hair (Jason 0x76978833, alt 0x5A0A328B)
++    if (sl == 0xA228CC57u) {
++        if (wd_is_torso_hair_family(h) || appear_sub(h) == 24)
++            return 1;  // male lower-torso / happy-trail body hair overlays (root 0xC4F2A5A3)
++        return 2;      // female pubic hair (Lucia 0x1058A252, alt 0x87F58D72)
++    }
++    if (h == 0x1058A252u) return 2;
++    if (h == 0xB2024167u || h == 0xC8C73DA0u || h == 0xBB795106u || h == 0x38C92BD2u) return 1;  // Jason story_body hair pieces
++    return 0;
++}
+ bool wd_library_tick(int budget)
+ {
+     auto& r = g_wd_library;
+@@ -31,19 +55,61 @@ bool wd_library_tick(int budget)
+             skip.insert(p.h);  // named people still need the owner and adult checks
+         skip.insert(WD_LUCIA_HAIR);
+         skip.insert(0x764295ABu);  // the empty parent for the mascot family
+-        std::unordered_set<uint32_t> protected_slots;
+         auto protect = [&](const auto& ids) {
+             for (const auto h : ids)
+                 if (const auto sl = wd_slot(h))
+-                    protected_slots.insert(sl);
++                    r.protected_slots.insert(sl);
+         };
+         protect(zt::HEADS);
+         protect(zt::BODY_UPPER);
+         protect(zt::BODY_LOWER);
+         protect(zt::BARE_LAYERS);
+-        protect(zt::PUBIC);
++        // Probe Z-ROX body/pubic hair appearance items FIRST (before consider() marks unmapped g_wd_slot entries in skip).
++        // Protected mesh/bare-layer slots remain strictly excluded so body meshes are never disturbed.
++        auto consider_body_hair = [&](uint32_t h, int kind, const char* label) {
++            if (!h || wd_find(h) || g_wd_item_piece.count(h) || in(zt::CHILD_ITEMS, h) ||
++                in(zt::HEADS, h) || is_body_mesh(h) || in(zt::BARE_LAYERS, h))
++                return;
++            const uint32_t sl = wd_slot(h);
++            if (sl && r.protected_slots.count(sl))
++                return;
++            if (!skip.insert(h).second)
++                return;
++            WdLibraryEntry e{};
++            e.h = h;
++            e.slot = sl;
++            e.name = label;
++            e.kind = kind;
++            e.state = WD_BASE;
++            e.body_hair = true;
++            r.pending.push_back(e);
++            ++r.hair_tested;
++        };
++        for (uint32_t h : zt::PUBIC)
++            consider_body_hair(h, 46, "Pubic hair");
++        for (size_t i = 0; i < std::size(zt::APPEAR) && i < std::size(zt::APPEAR_SUB); ++i) {
++            const uint8_t sub = zt::APPEAR_SUB[i];
++            int kind = -1;
++            const char* label = nullptr;
++            switch (sub) {
++            case 24: kind = 43; label = "Body hair"; break;
++            case 25: kind = 48; label = "Body hair colour"; break;
++            case 26: kind = 41; label = "Chest hair"; break;
++            case 27: kind = 48; label = "Chest hair colour"; break;
++            case 28: kind = 44; label = "Armpit hair"; break;
++            case 29: kind = 48; label = "Armpit hair colour"; break;
++            case 30: kind = 45; label = "Leg hair"; break;
++            case 31: kind = 48; label = "Leg hair colour"; break;
++            case 32: kind = 46; label = "Pubic hair"; break;
++            case 33: kind = 49; label = "Pubic hair colour"; break;
++            case 42: kind = 47; label = "Fine body hair"; break;
++            default: break;
++            }
++            if (kind >= 0)
++                consider_body_hair(zt::APPEAR[i], kind, label);
++        }
+         auto consider = [&](WdLibraryEntry e) {
+-            if (!e.h || !e.slot || protected_slots.count(e.slot) || skip.count(e.h) || wd_find(e.h) ||
++            if (!e.h || !e.slot || r.protected_slots.count(e.slot) || skip.count(e.h) || wd_find(e.h) ||
+                 g_wd_item_piece.count(e.h) || in(zt::CHILD_ITEMS, e.h) || in(zt::HEADS, e.h) ||
+                 is_body_mesh(e.h) || in(zt::BARE_LAYERS, e.h) || in(zt::PUBIC, e.h))
+                 return;
+@@ -63,6 +129,14 @@ bool wd_library_tick(int budget)
+                 e.kind = live == g_wd_slot.end() ? mapped->second : wd_kind_of(e.h);
+                 if (e.kind < 0 || e.kind >= WD_N || (e.kind == 30 && e.slot != 0xCB9390D3u) || e.kind == 42)
+                     return;
++                if (e.kind == 41 || (e.kind >= 43 && e.kind <= 49)) {
++                    // Exclude abstract parent/container archetypes (w2 > 0) from pubic/body hair slots (0x8C8F5410 / 0xA228CC57)
++                    // and enforce sex tagging even for items discovered via g_wd_slot.
++                    if ((e.slot == 0x8C8F5410u || e.slot == 0xA228CC57u) && wd_is_parent_archetype(e.h))
++                        return;
++                    e.body_hair = true;
++                    e.sex = wd_body_hair_sex(e.h, e.slot);
++                }
+             }
+             r.pending.push_back(e);
+         };
+@@ -78,29 +152,98 @@ bool wd_library_tick(int budget)
+         }
+     }
+     while (budget-- > 0 && r.next < r.pending.size()) {
+-        const auto& e = r.pending[r.next];
++        WdLibraryEntry e = r.pending[r.next];
+         const uint32_t c = coll_new();
+         if (!coll_valid(c))
+             return false;
+         bool accepted = false;
++        uint32_t used_state = WD_BASE;
+         if (coll_insert(c, e.h, WD_BASE)) {
+             const auto a = coll_items(c);
+-            accepted = a.size() == 1 && a.front().h == e.h;
++            accepted = e.body_hair ? std::any_of(a.begin(), a.end(), [&](const Item& it) { return it.h == e.h; })
++                                   : (a.size() == 1 && a.front().h == e.h);
++        } else if (e.body_hair && coll_insert(c, e.h, 0)) {
++            const auto a = coll_items(c);
++            accepted = std::any_of(a.begin(), a.end(), [&](const Item& it) { return it.h == e.h; });
++            used_state = 0;
+         }
+         coll_release(c);
+         if (accepted) {
+-            r.accepted.push_back(e);
+-            if (const int group = wd_library_group(e.slot); group >= 0)
+-                ++r.counts[group];
++            e.state = used_state;
++            const uint32_t live_sl = e.slot ? e.slot : wd_slot(e.h);
++            if (e.body_hair && (!live_sl || r.protected_slots.count(live_sl))) {
++                if (!live_sl)
++                    ++r.hair_no_slot;
++                accepted = false;
++            } else {
++                e.slot = live_sl;
++                if (e.body_hair) {
++                    // Disambiguate shared slot 0xA228CC57: 0xC4F2A5A3 family -> kind 43 (Body hair / lower torso),
++                    // female pubic leaves (0x1058A252 / 0x87F58D72) -> kind 46 (Pubic hair).
++                    if ((live_sl == 0x8C8F5410u || live_sl == 0xA228CC57u) && wd_is_parent_archetype(e.h)) {
++                        accepted = false;
++                    } else {
++                        const int resolved = wd_kind_of(e.h);
++                        if (resolved == 41 || (resolved >= 43 && resolved <= 49))
++                            e.kind = resolved;
++                        if (e.kind == 43) e.name = "Torso/lower body hair";
++                        else if (e.kind == 46) e.name = "Pubic hair";
++                        e.sex = wd_body_hair_sex(e.h, live_sl);
++                    }
++                }
++                if (!accepted) {
++                    // Parent container node filtered out after live-slot resolution.
++                } else {
++                if (e.body_hair && live_sl && e.kind >= 0 && e.kind < WD_N && !(e.kind == 43 && live_sl == 0xA228CC57u)) {
++                    if (g_wd_slot_kind.emplace(live_sl, e.kind).second) {
++                        auto& v = g_wd_kind_slots[static_cast<size_t>(e.kind)];
++                        if (std::find(v.begin(), v.end(), live_sl) == v.end())
++                            v.push_back(live_sl);
++                    }
++                }
++                r.accepted.push_back(e);
++                if (const int group = wd_library_group(e.slot); group >= 0)
++                    ++r.counts[group];
++                if (const int hb = wd_body_hair_bucket(e.kind); e.body_hair && hb >= 0) {
++                    ++r.hair_counts[hb];
++                    auto& sv = r.hair_slots[hb];
++                    if (live_sl && std::find(sv.begin(), sv.end(), live_sl) == sv.end())
++                        sv.push_back(live_sl);
++                }
++                }
++            }
+         }
+         if (e.featured)
+             logf("mask library: %s %08x, live slot %08x, scratch %s", e.name, e.h, wd_slot(e.h), accepted ? "accepted" : "refused");
+         ++r.next;
+     }
++    if (r.next == r.pending.size() && r.hair_tested > 0) {
++        size_t htot = 0;
++        for (size_t c : r.hair_counts) htot += c;
++        logf("body hair library: chest=%zu body=%zu armpit=%zu leg=%zu pubic=%zu fine=%zu bcol=%zu pcol=%zu (accepted %zu/%zu, no_slot=%zu)",
++             r.hair_counts[0], r.hair_counts[1], r.hair_counts[2], r.hair_counts[3], r.hair_counts[4], r.hair_counts[5],
++             r.hair_counts[6], r.hair_counts[7], htot, r.hair_tested, r.hair_no_slot);
++        static const char* const bnames[8] = {"chest", "body", "armpit", "leg", "pubic", "fine", "bcol", "pcol"};
++        std::string sls;
++        for (int b = 0; b < 8; ++b) {
++            if (r.hair_slots[b].empty()) continue;
++            sls += std::string(" ") + bnames[b] + ":";
++            for (size_t j = 0; j < r.hair_slots[b].size(); ++j) {
++                char buf[16];
++                snprintf(buf, sizeof buf, "%s%08x", j ? "," : "", r.hair_slots[b][j]);
++                sls += buf;
++            }
++        }
++        logf("body hair slots:%s", sls.empty() ? " none" : sls.c_str());
++    }
+     return r.next == r.pending.size();
+ }
+ std::string wd_library_label(const WdLibraryEntry& e)
+ {
++    if (e.h == 0x76978833u) return "Pubic hair (Jason native) 76978833";
++    if (e.h == 0x5A0A328Bu) return "Pubic hair (Male alt) 5A0A328B";
++    if (e.h == 0x1058A252u) return "Pubic hair (Lucia native) 1058A252";
++    if (e.h == 0x87F58D72u) return "Pubic hair (Female alt) 87F58D72";
+     const char* base = e.name ? e.name : e.slot == WD_MASK ? "Full mask" : e.slot == WD_WRAP ? "Face cover" :
+                        e.slot == WD_BAND ? "Head wrap" : e.slot == WD_PIGMENT ? "Hair tint" :
+                        e.slot == 0x9EE0C21Au ? "Duffel bag" : e.slot == 0xA0D27180u ? "Backpack" :
+diff --git a/source/src/wear.inc b/source/src/wear.inc
+index fbf3710..872da21 100644
+--- a/source/src/wear.inc
++++ b/source/src/wear.inc
+@@ -24,8 +24,8 @@ constexpr int WD_N = static_cast<int>(std::size(wd::CATS));
+ // kinds that hold several pieces at once (each in its own place): makeup, nails, tattoos, necklaces, watches,
+ // bracelets, rings, piercings & earrings - a click puts a piece on or takes it off again
+ inline bool wd_stack(int k) { return k == 36 || k == 37 || k == 38 || k == 22 || k == 23 || k == 24 || k == 25 || k == 39; }
+-// kinds that can be taken off altogether (not hair, its colour, the beard's colour or the eyebrows: a body keeps those)
+-inline bool wd_can_none(int k) { return k != 31 && k != 32 && k != 34 && k != 35; }
++// kinds that can be taken off altogether (not hair, its colour, the beard/body/pubic hair colours or the eyebrows: a body keeps those)
++inline bool wd_can_none(int k) { return k != 31 && k != 32 && k != 34 && k != 35 && k != 48 && k != 49; }
+ inline bool wd_full_body(int k) { return k == 7 || k == 8 || k == 9 || k == 29; }
+ inline bool wd_top_bottom(int k) { return (k >= 0 && k <= 6) || (k >= 10 && k <= 14); }
+ // Clothing categories can compete even with distinct physical slots. Resolve
+@@ -170,6 +170,8 @@ void wd_kits_tick(int budget)
+ // a piece picked replaces what is worn in the same place, and nothing else. Read once, a part each tick, from the
+ // game's list for the human body (COutfitManager item catalog 0; read only - VISE notes, MIT).
+ std::unordered_map<uint32_t, uint32_t> g_wd_slot;  // game piece -> its place
++std::unordered_map<uint32_t, uint32_t> g_wd_parent;    // game piece -> parent archetype hash (+0x04)
++std::unordered_map<uint32_t, uint32_t> g_wd_children;  // game piece -> child/variant count (+0x08; >0 = abstract parent container)
+ uint32_t g_wd_slot_groups = 0, g_wd_slot_at = 0;    // groups in the game's table, groups read
+ bool g_wd_slots_done = false;
+ // A whole look can stream its private head, hat and glasses after the
+@@ -206,8 +208,14 @@ void wd_slots_tick(uint32_t budget)
+             uint32_t h = 0, idx = 0, slot = 0;
+             memcpy(&h, g + 0x10 + k * 12, 4);
+             memcpy(&idx, g + 0x10 + k * 12 + 4, 4);
+-            if (h && idx < cnt && rd(dense + size_t(idx) * 0x58 + 0x18, slot))
++            if (h && idx < cnt && rd(dense + size_t(idx) * 0x58 + 0x18, slot)) {
+                 g_wd_slot[h] = slot;
++                uint32_t parent = 0, children = 0;
++                if (rd(dense + size_t(idx) * 0x58 + 0x04, parent) && parent)
++                    g_wd_parent[h] = parent;
++                if (rd(dense + size_t(idx) * 0x58 + 0x08, children) && children)
++                    g_wd_children[h] = children;
++            }
+         }
+     }
+     if (g_wd_slot_at >= ngroups) {
+@@ -227,6 +235,27 @@ uint32_t wd_slot(uint32_t h)
+     const auto it = g_wd_slot.find(h);
+     return it == g_wd_slot.end() ? 0 : it->second;
+ }
++// Lower-torso / happy-trail body hair family (root 0xC4F2A5A3) shares live slot 0xA228CC57 with female pubic hair.
++constexpr uint32_t WD_TORSO_HAIR_ROOT = 0xC4F2A5A3u;
++bool wd_is_torso_hair_family(uint32_t h)
++{
++    uint32_t cur = h;
++    for (int depth = 0; cur && depth < 4; ++depth) {
++        if (cur == WD_TORSO_HAIR_ROOT)
++            return true;
++        const auto it = g_wd_parent.find(cur);
++        if (it == g_wd_parent.end())
++            break;
++        cur = it->second;
++    }
++    return false;
++}
++// True if `h` is an abstract parent/container archetype in COutfitManager (+0x08 child count > 0), not a concrete leaf.
++bool wd_is_parent_archetype(uint32_t h)
++{
++    const auto it = g_wd_children.find(h);
++    return it != g_wd_children.end() && it->second > 0;
++}
+ // the catalog piece a worn game piece belongs to (nullptr: none, or not read yet)
+ const wd::Piece* wd_piece_of_item(uint32_t h)
+ {
+@@ -276,6 +305,18 @@ void wd_more_places()
+     add(0x9EE0C21Au, 27);  // duffels
+     add(0xF8BB65BEu, 28);  // body armour
+     add(0xCB9390D3u, 30);  // beltattachments, kept separate from bags
++    // Verified 1.0.2.1 body & pubic hair live slots (style slots separated from colour slots):
++    add(0x13CF4B00u, 44);  // armpit hair
++    add(0x904BB7CEu, 45);  // leg hair (Jason 0xc8c73da0)
++    add(0xA228CC57u, 46);  // female pubic hair (Lucia 0x1058a252)
++    add(0x8C8F5410u, 46);  // male pubic hair (Jason 0x76978833)
++    add(0x4123FD21u, 47);  // fine body hair
++    add(0x63F212BBu, 47);  // fine body hair (secondary live slot)
++    add(0xC551E613u, 48);  // chest hair colour (Jason 0xbb795106)
++    add(0x926F8865u, 48);  // leg/body hair colour (Jason 0x38c92bd2)
++    add(0x1A6F9D53u, 48);  // body hair colour
++    add(0x6F3150CEu, 48);  // body hair colour
++    add(0xCEAA17C8u, 49);  // pubic hair colour
+     // Additional named tattoo slots, verified by hashing their native names.
+     for (uint32_t slot : {
+              0xABB2213Bu, 0xFD51EE81u, 0x69057228u, 0x9AB1C4DEu, 0xF3A56B84u,  // arms
+@@ -343,6 +384,8 @@ void wd_places_build()
+ // the kind the Z-ROX appearance pages give a game piece (-1: none of the wardrobe's, or not on those pages)
+ int wd_kind_by_page(uint32_t h)
+ {
++    if (in(zt::PUBIC, h))
++        return 46;                                                // pubic hair styles (zt::PUBIC)
+     switch (appear_sub(h)) {
+     case 0: return 31;                                            // hair styles
+     case 1: return 32;                                            // hair colour
+@@ -352,7 +395,14 @@ int wd_kind_by_page(uint32_t h)
+     case 11: case 12: case 13: case 14: case 15: case 16: case 17: return 36;  // makeup
+     case 18: case 19: return 37;                                  // nails
+     case 20: case 21: case 22: case 23: return 38;                // tattoos
+-    case 26: return 41;                                           // chest hair
++    case 24: return 43;                                           // body hair styles
++    case 26: return 41;                                           // chest hair styles
++    case 28: return 44;                                           // armpit hair styles
++    case 30: return 45;                                           // leg hair styles
++    case 32: return 46;                                           // pubic hair styles
++    case 42: return 47;                                           // fine body hair styles
++    case 25: case 27: case 29: case 31: return 48;                // body / chest / armpit / leg hair colour
++    case 33: return 49;                                           // pubic hair colour
+     case 45: return 40;                                           // grills
+     default: return -1;
+     }
+@@ -371,6 +421,8 @@ int wd_kind_of(uint32_t h)
+     if (g_wd_mask_ids.count(h))
+         return 19;
+     if (const uint32_t sl = wd_slot(h)) {
++        if (sl == 0xA228CC57u && (wd_is_torso_hair_family(h) || appear_sub(h) == 24))
++            return 43;  // Lower-torso / happy-trail body hair overlays (root 0xC4F2A5A3) share slot 0xA228CC57 with female pubic hair
+         const auto it = g_wd_slot_kind.find(sl);
+         if (it != g_wd_slot_kind.end()) {
+             const int k = it->second;
+@@ -382,6 +434,13 @@ int wd_kind_of(uint32_t h)
+     }
+     return wd_kind_by_page(h);
+ }
++bool nk_wardrobe_cloth(uint32_t h, int* kind_out)
++{
++    const int k = wd_kind_of(h);
++    if (kind_out)
++        *kind_out = k;
++    return k >= 0 && wd_cloth(k);
++}
+ // A hair style the game's barbers and salons sell: a catalog Hairstyle, or the hair piece one becomes on a body (not
+ // its colour part). In the game's own outfit of a played character it is a choice made in the game (look_sub,
+ // plugin.cpp; the look's own pieces and Lucia's stock hair are told apart there). Lucia's own hair is not in the
+@@ -522,6 +581,8 @@ bool wd_in_kind(int k, uint32_t h)
+     // own category. Putting on a replacement still uses physical places.
+     if ((kind == 19 && k == 17) || (kind == 17 && k == 19))
+         return false;
++    if ((kind == 43 && k == 46) || (kind == 46 && k == 43))
++        return false;  // Lower-torso body hair (0xC4F2A5A3 family) and female pubic hair share slot 0xA228CC57
+     if (k < 0 || k >= static_cast<int>(g_wd_kind_slots.size()))
+         return false;
+     return wd_share_place(wd_places(h), g_wd_kind_slots[k]);
+@@ -740,6 +801,11 @@ std::vector<Item> wd_merge(const std::vector<Item>& cur, const WearSet& w0, bool
+     }
+     const bool full_on = !bare && w.any_on(wd_full_body), tb_on = !bare && w.any_on(wd_top_bottom);
+     const bool hat_on = !bare && w.has(17) && !w.kinds.at(17).empty(), helmet_on = !bare && w.has(18) && !w.kinds.at(18).empty();
++    // "Shaved Chest" (0x9092F625 in slot 0x775184B7) has a bare chest but Rockstar bundled both Jason's underarm hair
++    // and forearm hair into its 2 strand grooms; when Armpit Hair is explicitly None and Chest Hair is Default, evict it
++    // (picking Chest Hair = Shaved Chest explicitly or Armpit Hair = Default keeps it on).
++    constexpr uint32_t WD_SHAVED_CHEST = 0x9092F625u;
++    const bool armpit_none = w.has(44) && w.kinds.at(44).empty() && !w.partial(44);
+     std::vector<Item> out;
+     Item live_tint{};
+     out.reserve(cur.size() + picked.size() + 4);
+@@ -784,8 +850,10 @@ std::vector<Item> wd_merge(const std::vector<Item>& cur, const WearSet& w0, bool
+         for (auto it = w.kinds.begin(); !off && it != w.kinds.end(); ++it)
+             if (it->second.empty() && !w.partial(it->first) && !(bare && wd_cloth(it->first)) && wd_in_kind(it->first, i.h))
+                 off = true;  // that kind taken off
+-        if (!off && k >= 0 && !wd_stack(k) && w.has(k) && !w.kinds.at(k).empty() && !(bare && wd_cloth(k)))
+-            off = true;  // one piece of that kind: the set's
++        if (!off && armpit_none && !w.has(41) && i.h == WD_SHAVED_CHEST)
++            off = true;  // Armpit Hair = None strips Jason's underarm-hair strands on "Shaved Chest"
++        if (!off && k >= 0 && !wd_stack(k) && k != 48 && w.has(k) && !w.kinds.at(k).empty() && !(bare && wd_cloth(k)))
++            off = true;  // one piece of that kind: the set's (kind 48 uses per-slot eviction above so chest/leg hair colours stay independent)
+         if (!off && k >= 0 && ((blocked & wd_bit(k)) || (!stock && ((full_on && wd_top_bottom(k)) || (tb_on && wd_full_body(k)))) ||
+                                (hat_on && k == 18) || (helmet_on && k == 17)))
+             off = true;
+@@ -818,7 +886,7 @@ std::vector<Item> wd_merge(const std::vector<Item>& cur, const WearSet& w0, bool
+         if (!w.has(k) && !(bare && wd_cloth(k)) && !(helmet_on && k == 17) && !(hat_on && k == 18) &&
+             !(blocked & wd_bit(k)) && (stock || (!(full_on && (wd_top_bottom(k) || wd_full_body(k))) && !(tb_on && wd_full_body(k)))))
+             for (const auto& x : v)
+-                if ((!stale || x.h != stale) && !contains(out, x.h) && !child(x.h))
++                if ((!stale || x.h != stale) && !(armpit_none && !w.has(41) && x.h == WD_SHAVED_CHEST) && !contains(out, x.h) && !child(x.h))
+                     out.push_back(x);
+     // Copy face: last, over whatever the body wears (its own head, a whole look's, a shop's). Only once the face is
+     // checked and its owner is in memory - until then the body keeps the head it has (never a body without one).
+@@ -1024,7 +1092,7 @@ struct WdPage {
+     std::vector<int> kinds;
+ };
+ const WdPage WD_PAGES[] = {
+-    {"Hair and beard", "hair, beard, eyebrows and chest hair", {31, 32, 33, 34, 35, 41}},
++    {"Hair, beard & body hair", "hair, beard, eyebrows, body and pubic hair", {31, 32, 33, 34, 35, 41, 43, 44, 45, 46, 47, 48, 49}},
+     {"Makeup and nails", "makeup and nails", {36, 37}},
+     {"Tattoos", "tattoos", {38}},
+     {"Clothes", "clothes", {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 29, 10, 11, 12, 13, 14, 15, 16, 26, 27, 28, 30}},
+@@ -1035,5 +1103,5 @@ const char* const WD_SHORT[] = {"Tops", "Shirts", "Sweatshirts", "Hoodies", "Jac
+                                 "Pants", "Shorts", "Skirts", "Bikini", "Leggings", "Shoes", "Socks", "Hats", "Helmets", "Masks",
+                                 "Glasses", "Headphones", "Necklaces", "Watches", "Bracelets", "Rings", "Gloves", "Bags", "Armor", "Outfits",
+                                 "Other", "Hairstyle", "Hair colour", "Beard", "Beard colour", "Eyebrows", "Makeup", "Nails", "Tattoos", "Piercings",
+-                                "Grills", "Chest hair", "Other"};
++                                "Grills", "Chest hair", "Other", "Body hair", "Armpit hair", "Leg hair", "Pubic hair", "Fine body hair", "Body hair colour", "Pubic hair colour"};
+ static_assert(std::size(WD_SHORT) == std::size(wd::CATS), "a short name for every kind");
+diff --git a/source/src/wear_ui.inc b/source/src/wear_ui.inc
+index 8d9f52e..862044a 100644
+--- a/source/src/wear_ui.inc
++++ b/source/src/wear_ui.inc
+@@ -116,7 +116,7 @@ const char* const WD_ONE[] = {"top", "shirt", "sweatshirt", "hoodie", "jacket",
+                               "pants", "shorts", "skirt", "bikini bottom", "leggings", "shoes", "socks", "hat", "helmet", "mask",
+                               "glasses", "headphones", "necklace", "watch", "bracelet", "ring", "gloves", "bag", "armor", "outfit",
+                               "piece", "hair", "hair colour", "beard", "beard colour", "eyebrows", "makeup", "nails", "tattoo", "piercing",
+-                              "grills", "chest hair", "piece"};
++                              "grills", "chest hair", "piece", "torso/lower body hair", "armpit hair", "leg hair", "pubic hair", "fine body hair", "body hair colour", "pubic hair colour"};
+ static_assert(std::size(WD_ONE) == std::size(wd::CATS), "a name for one of every kind");
+ #include "wardrobe_more.inc"
+ #include "stock_rows.inc"
+@@ -164,7 +164,6 @@ void wd_extra_build()
+     note(std::begin(zt::HEADS), std::end(zt::HEADS));
+     note(std::begin(zt::BODY_UPPER), std::end(zt::BODY_UPPER));
+     note(std::begin(zt::BODY_LOWER), std::end(zt::BODY_LOWER));
+-    note(std::begin(zt::PUBIC), std::end(zt::PUBIC));
+     note(std::begin(zt::BARE_LAYERS), std::end(zt::BARE_LAYERS));
+     auto add = [&](uint32_t h, uint32_t v, uint64_t model, int kind, uint8_t sex, std::string label) {
+         WdExtra x;
+@@ -190,7 +189,7 @@ void wd_extra_build()
+         if (wd_find(p.h) || g_wd_item_piece.count(p.h) || g_wd_extra_of.count(p.h))
+             continue;  // the catalog's own, or a part of one of its pieces
+         const bool known = is_wearable(p.h) || appear_sub(p.h) >= 0;
+-        if (in(zt::CHILD_ITEMS, p.h) || in(zt::HEADS, p.h) || is_body_mesh(p.h) || in(zt::BARE_LAYERS, p.h) || in(zt::PUBIC, p.h) ||
++        if (in(zt::CHILD_ITEMS, p.h) || in(zt::HEADS, p.h) || is_body_mesh(p.h) || in(zt::BARE_LAYERS, p.h) ||
+             (!known && body_places.count(wd_slot(p.h)))) {
+             ++body;
+             continue;
+@@ -202,16 +201,20 @@ void wd_extra_build()
+         }
+         const std::string& name = g_people[static_cast<size_t>(it->second)].first;
+         const int sx = cc_sex(name, cc_tag(name));  // 1 woman, 2 man
+-        add(p.h, p.v, m, k, sx == 1 ? 2 : sx == 2 ? 1 : 0, g_people[static_cast<size_t>(it->second)].second + "'s " + WD_ONE[k]);
++        uint8_t psex = sx == 1 ? 2 : sx == 2 ? 1 : 0;
++        if (const uint8_t bh_sex = wd_body_hair_sex(p.h, wd_slot(p.h)))
++            psex = bh_sex;
++        add(p.h, p.v, m, k, psex, g_people[static_cast<size_t>(it->second)].second + "'s " + WD_ONE[k]);
+     }
+     const auto& lib = g_wd_library;
+     for (const auto& e : lib.accepted) {
+         if (g_wd_extra_of.count(e.h))
+             continue;
+-        g_wd_slot.try_emplace(e.h, e.slot);
++        if (e.slot)
++            g_wd_slot.try_emplace(e.h, e.slot);
+         if (e.kind == 19)
+             g_wd_mask_ids.insert(e.h);
+-        add(e.h, WD_BASE, 0, e.kind, 0, wd_library_label(e));
++        add(e.h, e.state, 0, e.kind, e.sex, wd_library_label(e));
+         WdExtra& x = g_wd_extra.back();
+         x.featured = e.featured;
+         if (e.featured)
+@@ -221,16 +224,18 @@ void wd_extra_build()
+     g_wd_extra_kind.assign(WD_N, {});
+     for (size_t i = 0; i < g_wd_extra.size(); ++i)
+         g_wd_extra_kind[static_cast<size_t>(g_wd_extra[i].kind)].push_back(static_cast<uint32_t>(i));
+-    for (auto& v : g_wd_extra_kind)
+-        std::stable_sort(v.begin(), v.end(), [](uint32_t a, uint32_t b) {
++    for (size_t k = 0; k < g_wd_extra_kind.size(); ++k) {
++        const bool native_first = (k == 41 || (k >= 43 && k <= 49));
++        std::stable_sort(g_wd_extra_kind[k].begin(), g_wd_extra_kind[k].end(), [native_first](uint32_t a, uint32_t b) {
+             const auto& x = g_wd_extra[a];
+             const auto& y = g_wd_extra[b];
+             if (x.featured != y.featured)
+                 return x.featured && (!y.featured || x.featured < y.featured);
+             if (bool(x.model) != bool(y.model))
+-                return x.model != 0;
++                return native_first ? (x.model == 0) : (x.model != 0);
+             return x.label < y.label;
+         });
++    }
+     std::string l;
+     for (int k = 0; k < WD_N; ++k)
+         if (!g_wd_extra_kind[static_cast<size_t>(k)].empty())
+@@ -589,6 +594,11 @@ bool wd_extra_visible(const WdExtra& x, int sex)
+         const int body = sex ? sex : wd_clothing_body();
+         return !g_pe.on && body && (g_wd_wear_any || wd_fits_sex(x.sex, body));
+     }
++    if ((x.kind == 41 || (x.kind >= 43 && x.kind <= 49)) && x.sex != 0) {
++        const int body = sex ? sex : wd_body_sex();
++        if (body && !wd_fits_sex(x.sex, body))
++            return false;
++    }
+     return x.kind == 19 || (x.kind == 32 && !g_pe.on) || wd_fits_sex(x.sex, sex);
+ }
+ std::vector<int> wd_page_kinds(int page, int sex)
+@@ -917,6 +927,8 @@ void wd_build(CcView& v, int page)
+         static const char* const what[] = {"random hair", "random makeup and nails", "random tattoos", "a random outfit", "random accessories"};
+         cc_row(v, 0, "Surprise me", A_SURPRISE_WD, page, page >= 0 && page < 5 ? what[page] : "");
+     }
++    if (page == 3 && !g_pe.on)
++        cc_row(v, 7, "No clothes (Naked)\x1f" "Off|On", A_NAKED, 0, un_manual_on() ? "01" : "10", un_manual_on());
+     g_wd_strip_kinds.clear();
+     if (kinds.size() > 1)  // shop-ui: the kinds are a strip under the tabs (Left/Right or a click); a picked kind has a mark
+         for (size_t c = 0; c < kinds.size(); ++c) {
+@@ -1226,7 +1238,7 @@ void wd_press(int act, int arg, int chip)
+             logf("mask pick: %s on %s, slot %08x, state %08x", plabel.c_str(), who.c_str(), wd_slot(p.h), p.v);
+         if (!w.has(k)) {
+             wd_note_was(w, k);
+-            auto worn = wd_stack(k) ? wd_worn_in(g_wd_seen, k) : std::vector<Item>{};
++            auto worn = (wd_stack(k) || k == 48) ? wd_worn_in(g_wd_seen, k) : std::vector<Item>{};
+             // The rack can still contain the last removal until readback.
+             if (k == 23 && wd_editing_wrist())
+                 std::erase_if(worn, wd_omit_wrist);
+@@ -1278,6 +1290,16 @@ void wd_press(int act, int arg, int chip)
+             if (!pl.empty())
+                 v.erase(std::remove_if(v.begin(), v.end(), [&](const Item& x) { return wd_share_place(wd_places(x.h), pl); }), v.end());
+             v.push_back(p);
++        } else if (k == 48) {
++            // Body Hair Color spans 4 distinct live slots (chest/leg/body hair colours); keep non-overlapping slots stacked.
++            if (it != v.end() && !wd_state_change(*it, p))
++                return;
++            const auto pl = wd_places(p.h);
++            if (!pl.empty())
++                v.erase(std::remove_if(v.begin(), v.end(), [&](const Item& x) { return wd_share_place(wd_places(x.h), pl); }), v.end());
++            else if (it != v.end())
++                v.erase(it);
++            v.push_back(p);
+         } else {
+             if (v.size() == 1 && v[0].h == p.h && !wd_state_change(v[0], p)) {
+                 if (replaced)
+@@ -3793,6 +3815,10 @@ struct WdReadback {
+ };
+ WdReadback g_wd_readback;
+ namespace garment { void tick(bool preserve); bool pending(); }
++bool nk_editor_world_busy()
++{
++    return g_cc.open || g_subj.on || g_wd_keep.st == 1 || (g_wd_keep_kick > 0 && g_now - g_wd_keep_kick < 0.6);
++}
+ void wd_keep_tick()
+ {
+     // Reopening releases the request, but a visit without edits can still
+@@ -3938,6 +3964,8 @@ void wd_keep_tick()
+     // editor closed on Jason's copy with Lucia played, and in that pass she was still taken for him - his look with his
+     // set laid over it, his body hair with them, was asked for and put on her a second later.
+     // A failed read can hide a cancelled preview. Time the next valid choice from scratch.
++    if (g_nk.st == NkState::Strip || g_nk.st == NkState::Restore || g_nk.pending_restore_world)
++        return;
+     if (!who_fresh()) {
+         fresh_since.clear();
+         static double said = -1e9;
+@@ -4172,7 +4200,7 @@ void wd_keep_tick()
+             continue;
+         }
+         auto& v = g_wear.kinds[p->cat];
+-        if (wd_stack(p->cat)) {
++        if (wd_stack(p->cat) || p->cat == 48) {
+             const auto pl = wd_places(i.h);
+             if (!pl.empty())
+                 v.erase(std::remove_if(v.begin(), v.end(), [&](const Item& x) { return wd_share_place(wd_places(x.h), pl); }), v.end());

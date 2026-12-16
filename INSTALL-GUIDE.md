@@ -1,0 +1,81 @@
+# Agent & Manual Installation Guide
+
+This document is written so an AI coding agent or human can install, update, verify, or uninstall this mod pack deterministically and safely.
+
+## 1. Machine-Readable Source of Truth
+
+Always read [`manifest.json`](manifest.json) first. It contains:
+- `pack_version` and `requires.vise_min_version` (`0.6.2`)
+- Every mod's `id`, `name`, `version`, `hotkeys`, `summary`, and `files[]` (`pack_rel`, `install_rel`, `sha256`, `preserve_if_exists`)
+- `preserve_paths_never_overwrite`: paths in the user's game folder that must **never** be modified or deleted.
+
+## 2. Preflight Checks Before Installing or Updating
+
+1. Locate the user's VODKA installation root `<InstallRoot>` (the folder containing `bin\vodka.exe`).
+2. Confirm `vodka.exe` is **not running** before copying files.
+3. Confirm VISE `v0.6.2+` is installed (`bin\xinput1_4.dll`, `bin\vise_core.dll`, `bin\plugins\vise-luau.asi`, `bin\profiles\1.0.2.1.json`, `bin\profiles\natives.1.0.2.1.json`). If VISE is older than `v0.6.2`, update VISE first from <https://github.com/letilav0/VISE/releases> (our compiled `.asi` plugins are built against VISE SDK `0.6.2`).
+4. Never overwrite any path listed in `manifest.json -> preserve_paths_never_overwrite`, including:
+   - `bin\vodka.exe`, `bin\streamline\`, `bin\D3D12\`, `bin\shader-replace\`, `bin\bindings.ini`
+   - `cache\`, `data\`, `dlss\`, `vise-mods\`
+   - Personal Modmee saved-character files (`bin\plugins\modmee_character*.txt`, `modmee_shape*.txt`, `modmee_world*.txt`, `modmee_original_*.txt`, `modmee_base_*.txt`, `modmee_pieces.txt`, `modmee_src_look.txt`)
+   - Third-party mods the user installed separately (e.g. `ExtendedShops`, `RunAnywhere`, `SimpleCamera`, `nofilter`, `KeptStyles.txt`)
+
+## 3. Recommended Install / Update Command
+
+```powershell
+# 1) Pull latest release
+git pull --ff-only
+
+# 2) Dry-run first to inspect what will change
+powershell -NoProfile -ExecutionPolicy Bypass -File .\Install-Or-Update.ps1 -InstallRoot "<InstallRoot>" -DryRun
+
+# 3) Apply (verifies every SHA-256, backs up replaced files, preserves existing .ini configs & disabled mods)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\Install-Or-Update.ps1 -InstallRoot "<InstallRoot>"
+```
+
+Optional flags:
+- `-Mods modmee,shower_cam_unlock` — install/update only specific mod IDs.
+- `-ForceConfigs` — overwrite existing `.ini` configs with pack defaults (normally omit this so user hotkey/tuning edits stay intact).
+
+## 4. What Each Mod Does & Where Its Files Go
+
+1. **`modmee` (Modmee Character Editor `v0.36.4+bugfix8`)**
+   - Files: `bin\plugins\modmee.asi`, `bin\plugins\modmee_core\modmee_core.dll`, static lookup files (`modmee_controls_default*.txt`, `modmee_people.txt`, `modmee_src_shape.txt`), and default `bin\plugins\modmee.ini` (`editor_key=F3`, `pad_open=RB+RIGHT`).
+   - Custom patches baked in (full `.patch` files under `patches\modmee\`):
+     - `0001`: Restores pre-open 3rd-person camera mode on editor close, blocks camera-cycle inputs while open, shortens post-close unhide fallback to `0.20s`.
+     - `0002`: Syncs unplayed protagonist world-copy body sliders safely and highlights the active Saved Characters slot.
+     - `0003`: Adds single-select Body/Armpit/Leg/Pubic/Fine body hair + per-slot hair colour categories, separates Jason's lower-torso hair from female pubic hair, filters abstract parent nodes, adds Wardrobe `No clothes (Naked)` with clean editor-to-world persistence and FP-arms protection.
+     - `0004`: Keeps custom body sliders & height active across safehouse sleep/pyjamas and shower transitions (fixing Lucia/Jason reverting to vanilla body in the apartment) and stops self-triggered activity re-dress loops.
+   - Save note: Always re-dress before creating a manual game save when using the runtime Naked toggle.
+
+2. **`no_cig_damage` (No Cigarette Damage)**
+   - File: `bin\scripts\no_cig_damage.luau`
+   - Refunds small self-damage HP ticks from smoking scenarios/item-use tasks; ignores combat, vehicle, fall, fire, and external-attacker damage.
+
+3. **`shower_cam_unlock` (Shower 360° Orbit Camera v4)**
+   - File: `bin\scripts\shower_cam_unlock.luau`
+   - Auto-activates during safehouse showers (or manually indoors with `F2` / `LB + D-Pad Down`). Smooth 360° orbit (`RS` orbit, `LB+RY` zoom, `LB+LY` height, `Home` / `LB+D-Pad Left` 180° character turn) with 5-ray wall-collision stopping (`0.22 m` wall padding, smooth re-extend) so it stops cleanly at bathroom walls instead of clipping through them.
+
+4. **`cutscene_photo_cam` (Cutscene Photo Mode Free Camera)**
+   - Files: `bin\plugins\CutscenePhotoCam.asi`, `bin\plugins\CutscenePhotoCam.ini`
+   - Unlocks full Photo Mode free/orbit camera movement & zoom during story cutscenes. Live toggle: **`End`**.
+
+5. **`innocent_bystander` (Innocent Bystander Police Blame Fix)**
+   - Files: `bin\plugins\InnocentBystander.asi`, `bin\plugins\InnocentBystander.ini`
+   - Stops police from pinning nearby ambient NPC violence on the player and tracks self-defense when an NPC attacks first; passes through all real player-initiated crimes and mission scripts. Live toggle: **`PageDown`**.
+
+6. **`snappy_menus` (Snappy / Fast Menus)**
+   - Files: `bin\plugins\SnappyMenus.asi`, `bin\plugins\SnappyMenus.ini`
+   - Speeds up cosmetic UI animations, HUD fades, menu D-pad/stick repeat speed, list scrolling, and short hold-to-confirm prompts while strictly excluding loading fades, asset streaming, camera blends, alert popups, long holds (>1.2s), world QTEs, cutscenes, and Photo Mode. Live toggle: **`ScrollLock`**.
+
+## 5. Verifying After Install
+
+After launching the game once, check `<InstallRoot>\bin\vise.log` and plugin logs (`CutscenePhotoCam.log`, `InnocentBystander.log`, `SnappyMenus.log`, `modmee.log`):
+- `vise.log` should show `failed=0` and all installed scripts loaded.
+- `modmee.log` should show `modmee core 0.36.4`.
+
+## 6. Disabling or Uninstalling Individual Mods
+
+- To disable a plugin temporarily: move `<Mod>.asi` from `bin\plugins\` into `bin\plugins\disabled\`.
+- To disable a Luau script temporarily: move `<Script>.luau` from `bin\scripts\` into `bin\scripts\disabled\`.
+- To roll back an update: restore files from `<InstallRoot>\mod-pack-backups\<timestamp>\`.

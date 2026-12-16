@@ -1,0 +1,249 @@
+{
+  "schema": "gta6-mod-pack.v1",
+  "pack_version": "2026.12.16",
+  "target_game_build": "1.0.2.1",
+  "requires": {
+    "runner": "skuza-oss/vodka",
+    "vise_min_version": "0.6.2",
+    "vise_url": "https://github.com/letilav0/VISE/releases",
+    "vise_required_plugins": [
+      "vise-luau.asi"
+    ]
+  },
+  "preserve_paths_never_overwrite": [
+    "bin/vodka.exe",
+    "bin/vodka-launcher.exe",
+    "bin/streamline/",
+    "bin/D3D12/",
+    "bin/shader-replace/",
+    "bin/bindings.ini",
+    "bin/xinput1_4.dll",
+    "bin/vise_core.dll",
+    "bin/vise.ini",
+    "bin/profiles/",
+    "cache/",
+    "data/",
+    "dlss/",
+    "vise-mods/",
+    "bin/plugins/modmee_character*.txt",
+    "bin/plugins/modmee_shape*.txt",
+    "bin/plugins/modmee_world*.txt",
+    "bin/plugins/modmee_original_*.txt",
+    "bin/plugins/modmee_base_*.txt",
+    "bin/plugins/modmee_pieces.txt",
+    "bin/plugins/modmee_src_look.txt",
+    "bin/plugins/ExtendedShops/data/KeptStyles.txt"
+  ],
+  "mods": [
+    {
+      "id": "modmee",
+      "name": "Modmee Character Editor (Patched)",
+      "type": "asi",
+      "version": "0.36.4+bugfix8",
+      "upstream": {
+        "repo": "https://github.com/Modmee/modmee-character-editor",
+        "tag": "v0.36.4",
+        "commit_sha": "f7a3d8f3bc529beb1f42541179a63edfbb47fa73",
+        "license": "GPL-3.0",
+        "patches_dir": "patches/modmee/"
+      },
+      "hotkeys": [
+        "F3",
+        "RB + D-Pad Right"
+      ],
+      "save_safe": true,
+      "summary": "Live character/body/hair/wardrobe editor with custom patches: full body/armpit/leg/pubic/fine hair categories + hair colours, Jason lower-torso vs. pubic hair split, Wardrobe 'No clothes (Naked)' support, Lucia/Jason custom body persistence through sleep/pyjamas & showers, 3rd-person camera restore, and F3 / RB+D-Pad Right hotkeys (off VODKA's F5-F10).",
+      "files": [
+        {
+          "kind": "binary",
+          "pack_rel": "pack/bin/plugins/modmee.asi",
+          "install_rel": "bin/plugins/modmee.asi",
+          "sha256": "b04855ac8cace4eee38771107a027ac33b309d5b72015d403f1332d516047fb9",
+          "size_bytes": 241664,
+          "preserve_if_exists": false
+        },
+        {
+          "kind": "binary",
+          "pack_rel": "pack/bin/plugins/modmee_core/modmee_core.dll",
+          "install_rel": "bin/plugins/modmee_core/modmee_core.dll",
+          "sha256": "cb4832750565a6eb49a11902bdcb580b01261b97cb7d6c776857d22b00fd9a74",
+          "size_bytes": 4661248,
+          "preserve_if_exists": false
+        },
+        {
+          "kind": "config",
+          "pack_rel": "pack/bin/plugins/modmee.ini",
+          "install_rel": "bin/plugins/modmee.ini",
+          "sha256": "3a636fec999e2d611637a577d97005ce1ad1a59f1bd47eeeed2a526ed213e17c",
+          "size_bytes": 821,
+          "preserve_if_exists": true
+        },
+        {
+          "kind": "data",
+          "pack_rel": "pack/bin/plugins/modmee_controls_default.txt",
+          "install_rel": "bin/plugins/modmee_controls_default.txt",
+          "sha256": "363c1936955929e8e49ca54820d63c90343058eaadfa8a425e7379250b6be658",
+          "size_bytes": 7499,
+          "preserve_if_exists": false
+        },
+        {
+          "kind": "data",
+          "pack_rel": "pack/bin/plugins/modmee_controls_default_072b3ff4.txt",
+          "install_rel": "bin/plugins/modmee_controls_default_072b3ff4.txt",
+          "sha256": "d02d0f2169ed7e56b62b9d8b95787bc9c56b065e8f6651b3a9f97b6882d8f6bb",
+          "size_bytes": 10769,
+          "preserve_if_exists": false
+        },
+        {
+          "kind": "data",
+          "pack_rel": "pack/bin/plugins/modmee_people.txt",
+          "install_rel": "bin/plugins/modmee_people.txt",
+          "sha256": "94cdee211b7e818e36c644498dbb6722d2688d92ba1d24278f2cfb5d043167f5",
+          "size_bytes": 110595,
+          "preserve_if_exists": false
+        },
+        {
+          "kind": "data",
+          "pack_rel": "pack/bin/plugins/modmee_src_shape.txt",
+          "install_rel": "bin/plugins/modmee_src_shape.txt",
+          "sha256": "30c5da184fd715d69987f0dfbae6478014b768eb2e6a70a1624506b68835eac0",
+          "size_bytes": 3512,
+          "preserve_if_exists": false
+        }
+      ]
+    },
+    {
+      "id": "no_cig_damage",
+      "name": "No Cigarette Damage",
+      "type": "luau",
+      "version": "2.0.0",
+      "hotkeys": [],
+      "save_safe": true,
+      "summary": "Refunds small self-damage HP drain ticks from smoking without touching combat, vehicle, fall, fire, or external-attacker damage.",
+      "files": [
+        {
+          "kind": "script",
+          "pack_rel": "pack/bin/scripts/no_cig_damage.luau",
+          "install_rel": "bin/scripts/no_cig_damage.luau",
+          "sha256": "59cea23e32a1d85a18923a6baffe8c0be0edd1dcba37ab0382405dc57a52a475",
+          "size_bytes": 19686,
+          "preserve_if_exists": false
+        }
+      ]
+    },
+    {
+      "id": "shower_cam_unlock",
+      "name": "Shower 360 Orbit Camera (Wall Collision)",
+      "type": "luau",
+      "version": "4.0.0",
+      "hotkeys": [
+        "F2",
+        "Home",
+        "LB + D-Pad Down",
+        "LB + D-Pad Left"
+      ],
+      "save_safe": true,
+      "summary": "360-degree controller orbit camera in safehouse showers with 5-ray wall-collision stopping so the camera stops cleanly at bathroom walls instead of clipping through them (RS orbit, LB+RY zoom, LB+LY height, LB+D-Pad Left / Home 180-deg turn, LB+D-Pad Down / F2 manual indoor toggle).",
+      "files": [
+        {
+          "kind": "script",
+          "pack_rel": "pack/bin/scripts/shower_cam_unlock.luau",
+          "install_rel": "bin/scripts/shower_cam_unlock.luau",
+          "sha256": "3c6fd2d829bf3d277dbb51a41b280289cc0c26286bc523f8342cb444454532f2",
+          "size_bytes": 32842,
+          "preserve_if_exists": false
+        }
+      ]
+    },
+    {
+      "id": "cutscene_photo_cam",
+      "name": "Cutscene Photo Mode Free Camera",
+      "type": "asi",
+      "version": "1.0.0",
+      "source": "src/cutscene_photo_cam/CutscenePhotoCam.cpp",
+      "hotkeys": [
+        "End"
+      ],
+      "save_safe": true,
+      "summary": "Unlocks full Photo Mode free/orbit camera movement and zoom during story cutscenes and scripted scenes (runtime-only, zero DX12 hooks, live End toggle).",
+      "files": [
+        {
+          "kind": "binary",
+          "pack_rel": "pack/bin/plugins/CutscenePhotoCam.asi",
+          "install_rel": "bin/plugins/CutscenePhotoCam.asi",
+          "sha256": "d1a9ac483bbae127f41a2b0b2ee76658f233881b5bf9b1b9ac78bba9e2eab741",
+          "size_bytes": 200704,
+          "preserve_if_exists": false
+        },
+        {
+          "kind": "config",
+          "pack_rel": "pack/bin/plugins/CutscenePhotoCam.ini",
+          "install_rel": "bin/plugins/CutscenePhotoCam.ini",
+          "sha256": "83a64fbad3c2becdf96337d9d00d141ac2092b5fc684e28288434fc645bb19fc",
+          "size_bytes": 594,
+          "preserve_if_exists": true
+        }
+      ]
+    },
+    {
+      "id": "innocent_bystander",
+      "name": "Innocent Bystander Police Blame Fix",
+      "type": "asi",
+      "version": "1.0.0",
+      "source": "src/innocent_bystander/InnocentBystander.cpp",
+      "hotkeys": [
+        "PageDown"
+      ],
+      "save_safe": true,
+      "summary": "Prevents police from blaming you for ambient NPC violence nearby or retaliating in self-defense, while leaving real player-initiated crimes and mission scripts untouched (live PageDown toggle).",
+      "files": [
+        {
+          "kind": "binary",
+          "pack_rel": "pack/bin/plugins/InnocentBystander.asi",
+          "install_rel": "bin/plugins/InnocentBystander.asi",
+          "sha256": "e2a9674d2215632d5110f6b9ebd775fa6f6b305fd34676ac5672ceb66e056018",
+          "size_bytes": 233472,
+          "preserve_if_exists": false
+        },
+        {
+          "kind": "config",
+          "pack_rel": "pack/bin/plugins/InnocentBystander.ini",
+          "install_rel": "bin/plugins/InnocentBystander.ini",
+          "sha256": "495f34a0edba967da4c3e30b74135280797bf98f70b11cacb60397ef1f55712b",
+          "size_bytes": 755,
+          "preserve_if_exists": true
+        }
+      ]
+    },
+    {
+      "id": "snappy_menus",
+      "name": "Snappy / Fast Menus",
+      "type": "asi",
+      "version": "1.0.0",
+      "source": "src/snappy_menus/SnappyMenus.cpp",
+      "hotkeys": [
+        "ScrollLock"
+      ],
+      "save_safe": true,
+      "summary": "Speeds up cosmetic UI animations, HUD fades, menu D-pad/stick repeat speed, list scrolling, and short hold-to-confirm menu prompts while strictly excluding loading fades, streaming gates, camera blends, alert popups, world QTEs, cutscenes, and Photo Mode (live ScrollLock toggle).",
+      "files": [
+        {
+          "kind": "binary",
+          "pack_rel": "pack/bin/plugins/SnappyMenus.asi",
+          "install_rel": "bin/plugins/SnappyMenus.asi",
+          "sha256": "549f7bc2add5b68ca42c761144ea508c96546d3ce8b89b27eadeb0013efe1302",
+          "size_bytes": 233472,
+          "preserve_if_exists": false
+        },
+        {
+          "kind": "config",
+          "pack_rel": "pack/bin/plugins/SnappyMenus.ini",
+          "install_rel": "bin/plugins/SnappyMenus.ini",
+          "sha256": "c5e1c8cfb532207c3d44bb939b5b000d6c22d3546ab17cda085b056c8d0a7f2b",
+          "size_bytes": 930,
+          "preserve_if_exists": true
+        }
+      ]
+    }
+  ]
+}
