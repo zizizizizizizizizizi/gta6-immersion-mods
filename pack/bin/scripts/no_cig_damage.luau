@@ -3,12 +3,15 @@
 -- Target: GTA VI 1.0.2.1 on VISE v0.5.2 (100% runtime-only, save-safe, no hotkeys, no overlay).
 --
 -- Verified 1.0.2.1 native ABI signatures (from VISE profiles/natives.1.0.2.1.json & x64 stub disassembly):
+--   DLC::GET_IS_LOADING_SCREEN_ACTIVE              ->b
+--   STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS        ->b
+--   ANIMSCENE::_IS_CUTSCENE_PLAYING                ->b
 --   PLAYER::GET_PLAYER_INDEX                       ->i32
 --   PLAYER::IS_PLAYER_PLAYING                      i32->b
 --   PLAYER::PLAYER_PED_ID                          ->h
 --   ENTITY::DOES_ENTITY_EXIST                      h->b
 --   ENTITY::IS_ENTITY_DEAD                         h->b
---   PED::IS_PED_DEAD_OR_DYING                      h,b->b
+--   PED::IS_PED_DEAD_OR_DYING                      h->b            (binary-verified 1.0.2.1 @ 0x04BD0030: single Ped handle, no trailing bool)
 --   PED::IS_PED_FATALLY_INJURED                    h->b
 --   ENTITY::GET_ENTITY_HEALTH                      h->i32
 --   ENTITY::GET_ENTITY_MAX_HEALTH                  h->i32          (trailing BOOL unread in 1.0.2.1)
@@ -102,7 +105,8 @@ local function is_valid_handle(handle: any): boolean
 		return false
 	end
 	if vise.native and vise.native.handle_valid then
-		return vise.native.handle_valid(handle) == true
+		local ok, valid = pcall(vise.native.handle_valid, handle)
+		return ok and valid == true
 	end
 	-- Fallback if handle_valid helper is absent: treat all-zero raw bytes as invalid.
 	for i = 1, #handle do
@@ -155,7 +159,7 @@ local function is_ped_dead_or_invalid(ped: string): boolean
 		return true
 	end
 
-	local ok_dying, is_dying = safe_call("PED::IS_PED_DEAD_OR_DYING", "h,b->b", ped, false)
+	local ok_dying, is_dying = safe_call("PED::IS_PED_DEAD_OR_DYING", "h->b", ped)
 	if not ok_dying or is_dying then
 		return true
 	end
@@ -390,7 +394,25 @@ local function tick(dt: number)
 		elapsed_sec += dt
 	end
 
-	-- 1. Gate on active gameplay (skip loading screens, menus, transitions).
+	-- 1. Gate on active gameplay (skip loading screens, player switches, cutscenes, menus).
+	local ok_load, loading = safe_call("DLC::GET_IS_LOADING_SCREEN_ACTIVE", "->b")
+	if ok_load and loading then
+		reset_tracking()
+		return
+	end
+
+	local ok_sw, switching = safe_call("STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS", "->b")
+	if ok_sw and switching then
+		reset_tracking()
+		return
+	end
+
+	local ok_cut, in_cutscene = safe_call("ANIMSCENE::_IS_CUTSCENE_PLAYING", "->b")
+	if ok_cut and in_cutscene then
+		reset_tracking()
+		return
+	end
+
 	local ok_idx, player_idx = safe_call("PLAYER::GET_PLAYER_INDEX", "->i32")
 	if not ok_idx or not is_finite_number(player_idx) then
 		reset_tracking()

@@ -52,27 +52,27 @@ Optional flags:
    - File: `bin\scripts\no_cig_damage.luau`
    - Refunds small self-damage HP ticks from smoking scenarios/item-use tasks; ignores combat, vehicle, fall, fire, and external-attacker damage.
 
-3. **`shower_cam_unlock` (Shower 360° Orbit Camera v4)**
+3. **`shower_cam_unlock` (Shower 360° Orbit Camera v4.1)**
    - File: `bin\scripts\shower_cam_unlock.luau`
    - Auto-activates during safehouse showers (or manually indoors with `F2` / `LB + D-Pad Down`). Smooth 360° orbit (`RS` orbit, `LB+RY` zoom, `LB+LY` height, `Home` / `LB+D-Pad Left` 180° character turn) with 5-ray wall-collision stopping (`0.22 m` wall padding, smooth re-extend) so it stops cleanly at bathroom walls instead of clipping through them.
 
-4. **`cutscene_photo_cam` (Cutscene Photo Mode Free Camera v2.0.0)**
+4. **`cutscene_photo_cam` (Cutscene Photo Mode Free Camera v2.2.0)**
    - Files: `bin\plugins\CutscenePhotoCam.asi`, `bin\plugins\CutscenePhotoCam.ini`
    - 3 hooks strictly gated to cutscenes/cinematics: preserves the exact active cinematic camera position, orientation, and FOV on Photo Mode entry (zero jump/zoom), rotates in-place around the camera itself (no distant character-pivot orbit), and flies camera-relative (`Left Stick + LT/RT` or `WASD + Q/E`) within a 60m radius. Leaves normal on-foot Photo Mode untouched. Live toggle: **`End`**.
 
-5. **`innocent_bystander` (Innocent Bystander Police Blame Fix)**
+5. **`innocent_bystander` (Innocent Bystander Police Blame Fix v1.1.0)**
    - Files: `bin\plugins\InnocentBystander.asi`, `bin\plugins\InnocentBystander.ini`
    - Stops police from pinning nearby ambient NPC violence on the player and tracks self-defense when an NPC attacks first; passes through all real player-initiated crimes and mission scripts. Live toggle: **`PageDown`**.
 
-6. **`snappy_menus` (Snappy / Fast Menus v2.1.0)**
+6. **`snappy_menus` (Snappy / Fast Menus v2.3.0)**
    - Files: `bin\plugins\SnappyMenus.asi`, `bin\plugins\SnappyMenus.ini` *(pass `-ForceConfigs` when upgrading so new v2.1 defaults apply!)*.
    - 10 UI & shop-camera hooks with fixed 1 ms menu blur, all 9 Pause sub-screens covered, 8 full-frame Scaleform fast-forward steps, instant shop camera snaps, fast scrolling, and short menu holds — strictly excluding loading/streaming fades, cutscenes, Photo Mode, ATM screens, player switches, alert popups, world QTEs, and long holds. Live toggle: **`ScrollLock`**.
 
-7. **`better_atm` (Better ATM v2.0.0)**
+7. **`better_atm` (Better ATM v2.1.0)**
    - Files: `bin\plugins\BetterAtm.asi`, `bin\plugins\BetterAtm.ini`
    - 5 hooks targeting GTA VI's real ATM screen (`0x81B00DFB`) and ViewModel / UIEVENTS system: auto-opens a zero-DX12-hook preset bar at ATMs (`$500`, `$1,000`, `$5,000`, `$10,000`, `Max`, `Custom`; controller `D-Pad`/`LB`/`RB`/`LT`/`RT`/`A`/`B` and keyboard `Arrows`/`Tab`/`-`/`+`/`1-5`/`Enter`/`Esc`), executes authentic Cash ↔ Bank inventory transfers, and quantizes the vanilla ATM stepper to configurable `$100`/`$500` minimum steps (never `$1`) with a calm linear ramp. Manual toggle: **`Backslash (\)`** or **`RB + D-Pad Up`** (LB not held).
 
-8. **`partner_hurry` (Partner Hurry Into Car v1.0.0)**
+8. **`partner_hurry` (Partner Hurry Into Car v1.1.0)**
    - File: `bin\scripts\partner_hurry.luau`
    - Runtime-only, freeroam-only script: if you were jogging/sprinting up to a car (within ~2.25s), your partner (Jason/Lucia) and group companions full-sprint to the car and climb in 1.4× faster; walking casually stays 100% vanilla. Strictly off during missions, cutscenes, loading, and player switches.
 

@@ -75,6 +75,7 @@ local elapsed_sec = 0.0
 local next_error_log_sec = 0.0
 
 local last_hurry_approach_sec = -999.0
+local tracked_player_ped: string? = nil
 local tracked_player_veh: string? = nil
 local hurry_active = false
 local hurry_vehicle: string? = nil
@@ -156,6 +157,7 @@ local function clear_transient_state()
 	hurry_active = false
 	hurry_vehicle = nil
 	hurry_started_sec = 0.0
+	tracked_player_ped = nil
 	tracked_player_veh = nil
 	last_hurry_approach_sec = -999.0
 end
@@ -376,6 +378,16 @@ local function tick(dt: number)
 		return
 	end
 
+	-- Protagonist-switch / save-reload / respawn hygiene (Rule 4): clear hurry session &
+	-- approach momentum whenever the player ped handle changes.
+	if tracked_player_ped ~= (player_ped :: string) then
+		if tracked_player_ped ~= nil then
+			reset_hurry_session(true)
+			last_hurry_approach_sec = -999.0
+		end
+		tracked_player_ped = player_ped :: string
+	end
+
 	-- 3. Resolve whether the player is entering or seated in a vehicle.
 	local target_veh, player_entering = resolve_player_target_vehicle(player_ped :: string)
 
@@ -458,58 +470,66 @@ local function tick(dt: number)
 	local any_still_boarding = false
 
 	for _, comp in companions do
-		local ok_sit_this, seated_in_veh = safe_call("PED::IS_PED_SITTING_IN_VEHICLE", "h,h->b", comp, veh)
-		local ok_sit_any, seated_any = safe_call("PED::IS_PED_SITTING_IN_ANY_VEHICLE", "h->b", comp)
-		if (ok_sit_this and seated_in_veh) or (ok_sit_any and seated_any) then
+		local ok_cex, comp_exists = safe_call("ENTITY::DOES_ENTITY_EXIST", "h->b", comp)
+		if not ok_cex or not comp_exists then
 			if boosted_peds[comp] then
-				clear_ped_overrides(comp)
+				boosted_peds[comp] = nil
+				last_task_issue_sec[comp] = nil
 			end
-		elseif is_companion_eligible(comp, vx :: number, vy :: number, vz :: number) then
-			local already_entering_target = false
-			local ok_c_ent, c_entering = safe_call("PED::IS_PED_GETTING_INTO_A_VEHICLE", "h->b", comp)
-			if ok_c_ent and c_entering then
-				local ok_cv, c_veh = safe_call("PED::GET_VEHICLE_PED_IS_ENTERING", "h,b->h", comp, false)
-				if ok_cv and c_veh == veh then
-					already_entering_target = true
+		else
+			local ok_sit_this, seated_in_veh = safe_call("PED::IS_PED_SITTING_IN_VEHICLE", "h,h->b", comp, veh)
+			local ok_sit_any, seated_any = safe_call("PED::IS_PED_SITTING_IN_ANY_VEHICLE", "h->b", comp)
+			if (ok_sit_this and seated_in_veh) or (ok_sit_any and seated_any) then
+				if boosted_peds[comp] then
+					clear_ped_overrides(comp)
 				end
-			end
+			elseif is_companion_eligible(comp, vx :: number, vy :: number, vz :: number) then
+				local already_entering_target = false
+				local ok_c_ent, c_entering = safe_call("PED::IS_PED_GETTING_INTO_A_VEHICLE", "h->b", comp)
+				if ok_c_ent and c_entering then
+					local ok_cv, c_veh = safe_call("PED::GET_VEHICLE_PED_IS_ENTERING", "h,b->h", comp, false)
+					if ok_cv and c_veh == veh then
+						already_entering_target = true
+					end
+				end
 
-			local can_hurry = already_entering_target
-			if not already_entering_target then
-				local seat = pick_free_passenger_seat(veh, claimed_seats)
-				if seat ~= nil then
-					can_hurry = true
-					local last_issue = last_task_issue_sec[comp]
-					if last_issue == nil or (elapsed_sec - last_issue) >= TASK_REISSUE_COOLDOWN_SEC then
-						if safe_call(
-							"TASK::TASK_ENTER_VEHICLE",
-							"h,h,i32,i32,f32,i32->",
-							comp,
-							veh,
-							ENTER_TIMEOUT_MS,
-							seat,
-							SPRINT_BLEND_RATIO,
-							ENTER_FLAG_RESUME
-						) then
-							last_task_issue_sec[comp] = elapsed_sec
+				local can_hurry = already_entering_target
+				if not already_entering_target then
+					local seat = pick_free_passenger_seat(veh, claimed_seats)
+					if seat ~= nil then
+						can_hurry = true
+						local last_issue = last_task_issue_sec[comp]
+						if last_issue == nil or (elapsed_sec - last_issue) >= TASK_REISSUE_COOLDOWN_SEC then
+							if safe_call(
+								"TASK::TASK_ENTER_VEHICLE",
+								"h,h,i32,i32,f32,i32->",
+								comp,
+								veh,
+								ENTER_TIMEOUT_MS,
+								seat,
+								SPRINT_BLEND_RATIO,
+								ENTER_FLAG_RESUME
+							) then
+								last_task_issue_sec[comp] = elapsed_sec
+							end
 						end
 					end
 				end
-			end
 
-			if can_hurry then
-				safe_call("PED::SET_PED_MIN_MOVE_BLEND_RATIO", "h,f32->", comp, SPRINT_BLEND_RATIO)
-				safe_call("TASK::SET_PED_DESIRED_MOVE_BLEND_RATIO", "h,f32->", comp, SPRINT_BLEND_RATIO)
-				safe_call("PED::SET_PED_MOVE_RATE_OVERRIDE", "h,f32->", comp, CLIMB_IN_MOVE_RATE)
-				boosted_peds[comp] = true
-				active_boost_set[comp] = true
-				any_still_boarding = true
-			elseif boosted_peds[comp] then
-				clear_ped_overrides(comp)
-			end
-		else
-			if boosted_peds[comp] then
-				clear_ped_overrides(comp)
+				if can_hurry then
+					safe_call("PED::SET_PED_MIN_MOVE_BLEND_RATIO", "h,f32->", comp, SPRINT_BLEND_RATIO)
+					safe_call("TASK::SET_PED_DESIRED_MOVE_BLEND_RATIO", "h,f32->", comp, SPRINT_BLEND_RATIO)
+					safe_call("PED::SET_PED_MOVE_RATE_OVERRIDE", "h,f32->", comp, CLIMB_IN_MOVE_RATE)
+					boosted_peds[comp] = true
+					active_boost_set[comp] = true
+					any_still_boarding = true
+				elseif boosted_peds[comp] then
+					clear_ped_overrides(comp)
+				end
+			else
+				if boosted_peds[comp] then
+					clear_ped_overrides(comp)
+				end
 			end
 		end
 	end

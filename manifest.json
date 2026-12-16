@@ -1,6 +1,6 @@
 {
   "schema": "gta6-mod-pack.v1",
-  "pack_version": "2026.12.16.3",
+  "pack_version": "2026.12.17",
   "target_game_build": "1.0.2.1",
   "requires": {
     "runner": "skuza-oss/vodka",
@@ -116,7 +116,7 @@
       "id": "no_cig_damage",
       "name": "No Cigarette Damage",
       "type": "luau",
-      "version": "2.0.0",
+      "version": "2.1.0",
       "hotkeys": [],
       "save_safe": true,
       "summary": "Refunds small self-damage HP drain ticks from smoking without touching combat, vehicle, fall, fire, or external-attacker damage.",
@@ -125,8 +125,8 @@
           "kind": "script",
           "pack_rel": "pack/bin/scripts/no_cig_damage.luau",
           "install_rel": "bin/scripts/no_cig_damage.luau",
-          "sha256": "59cea23e32a1d85a18923a6baffe8c0be0edd1dcba37ab0382405dc57a52a475",
-          "size_bytes": 19686,
+          "sha256": "a3504c515c81b518c11f8e7f315da126104c558c7a797c6a8975cf31cba70ba9",
+          "size_bytes": 20424,
           "preserve_if_exists": false
         }
       ]
@@ -135,7 +135,7 @@
       "id": "shower_cam_unlock",
       "name": "Shower 360 Orbit Camera (Wall Collision)",
       "type": "luau",
-      "version": "4.0.0",
+      "version": "4.1.0",
       "hotkeys": [
         "F2",
         "Home",
@@ -149,8 +149,8 @@
           "kind": "script",
           "pack_rel": "pack/bin/scripts/shower_cam_unlock.luau",
           "install_rel": "bin/scripts/shower_cam_unlock.luau",
-          "sha256": "3c6fd2d829bf3d277dbb51a41b280289cc0c26286bc523f8342cb444454532f2",
-          "size_bytes": 32842,
+          "sha256": "810e3aabefb520dc75d771f71f832b703f69dc57a5f3974aa67292d5744437bf",
+          "size_bytes": 33199,
           "preserve_if_exists": false
         }
       ]
@@ -159,7 +159,7 @@
       "id": "cutscene_photo_cam",
       "name": "Cutscene Photo Mode Free Camera",
       "type": "asi",
-      "version": "2.0.0",
+      "version": "2.2.0",
       "source": "src/cutscene_photo_cam/CutscenePhotoCam.cpp",
       "hotkeys": [
         "End"
@@ -171,16 +171,16 @@
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/CutscenePhotoCam.asi",
           "install_rel": "bin/plugins/CutscenePhotoCam.asi",
-          "sha256": "cd4ade2df19623c80d9a1f484eb6f39015e81c906f7a7b2b33944d2d1c6078e1",
-          "size_bytes": 251392,
+          "sha256": "9192ddc94bd7ced4696aee7d8fff6333b9da5a8c397eaed72e073f5e425e40d8",
+          "size_bytes": 255488,
           "preserve_if_exists": false
         },
         {
           "kind": "config",
           "pack_rel": "pack/bin/plugins/CutscenePhotoCam.ini",
           "install_rel": "bin/plugins/CutscenePhotoCam.ini",
-          "sha256": "8746429cfcbdd491cc424644e57ec60520e805c8c854e1958cd0bd638e689589",
-          "size_bytes": 1090,
+          "sha256": "26ea037cff72e826d865a8a38d5de813de53a7bb53a804d39ec9452b14cacfd9",
+          "size_bytes": 1211,
           "preserve_if_exists": true
         }
       ]
@@ -189,7 +189,7 @@
       "id": "innocent_bystander",
       "name": "Innocent Bystander Police Blame Fix",
       "type": "asi",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "source": "src/innocent_bystander/InnocentBystander.cpp",
       "hotkeys": [
         "PageDown"
@@ -201,8 +201,8 @@
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/InnocentBystander.asi",
           "install_rel": "bin/plugins/InnocentBystander.asi",
-          "sha256": "e2a9674d2215632d5110f6b9ebd775fa6f6b305fd34676ac5672ceb66e056018",
-          "size_bytes": 233472,
+          "sha256": "dfc59f6d288e9f4445bd0d82e91eb12dd335453084c9dc8e8862829b3677ba1f",
+          "size_bytes": 233984,
           "preserve_if_exists": false
         },
         {
@@ -219,28 +219,28 @@
       "id": "snappy_menus",
       "name": "Snappy / Fast Menus",
       "type": "asi",
-      "version": "2.1.0",
+      "version": "2.3.0",
       "source": "src/snappy_menus/SnappyMenus.cpp",
       "hotkeys": [
         "ScrollLock"
       ],
       "save_safe": true,
-      "summary": "Makes Pause menu open (all 9 Pause sub-screens), Pause<->Map switches, shop category transitions, 1ms instant menu blur, Scaleform fast-forward (8 full frames/step), list scrolling, and short hold prompts snap genuinely instant while strictly excluding loading/streaming fades, cutscenes, Photo Mode, ATM screens, player switches, alert popups, world QTEs, and long/destructive holds (live ScrollLock toggle).",
+      "summary": "Strictly menu-bucket-only (zero freeroam gameplay HUD mutations \u2014 fixes stuck awareness indicators): makes Pause open (all 9 sub-screens), Pause<->Map switches, shop category transitions, 1ms menu blur, Scaleform fast-forward (8 full frames/step), menu repeat tuning, scrolling, and short hold prompts snap instant while leaving freeroam HUD, loading screens, cutscenes, Photo Mode, ATMs, and long holds 100% vanilla.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/SnappyMenus.asi",
           "install_rel": "bin/plugins/SnappyMenus.asi",
-          "sha256": "ab4a8fb8a4f7db5300d2690ca6c1c87fc807fed47731ac8cc752d6c6d6afb637",
-          "size_bytes": 241152,
+          "sha256": "71e84d74f1a310244cac28f9effae1ae05cfc81997096d90dceffb9b271bf01f",
+          "size_bytes": 241664,
           "preserve_if_exists": false
         },
         {
           "kind": "config",
           "pack_rel": "pack/bin/plugins/SnappyMenus.ini",
           "install_rel": "bin/plugins/SnappyMenus.ini",
-          "sha256": "2d72b0195c6bd104a2f0b09bdf4065679ee81e8790b869c13f1d62493d22e4ca",
-          "size_bytes": 1389,
+          "sha256": "d40286302fbdc2afa021b82cbcc58cb48bc5371be005552e5b7a52442792ee3f",
+          "size_bytes": 1526,
           "preserve_if_exists": true
         }
       ]
@@ -249,7 +249,7 @@
       "id": "better_atm",
       "name": "Better ATM (Real-ATM Presets & Calm Stepper)",
       "type": "asi",
-      "version": "2.0.0",
+      "version": "2.1.0",
       "source": "src/better_atm/BetterAtm.cpp",
       "hotkeys": [
         "Backslash (\\)",
@@ -262,8 +262,8 @@
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/BetterAtm.asi",
           "install_rel": "bin/plugins/BetterAtm.asi",
-          "sha256": "ebfed842630a148ae16007ba769c19c1156a5f945933fe6b2e7184bfdfed5c1e",
-          "size_bytes": 241152,
+          "sha256": "d34c045b30150894adc56462f57ea71d860090812b5890160553167457817f3c",
+          "size_bytes": 245248,
           "preserve_if_exists": false
         },
         {
@@ -280,7 +280,7 @@
       "id": "partner_hurry",
       "name": "Partner Hurry Into Car",
       "type": "luau",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "hotkeys": [],
       "save_safe": true,
       "summary": "In freeroam, when you jog or sprint up to/into a car (within ~2.25s), your partner (Jason/Lucia) and group companions immediately full-sprint to the vehicle and climb in 1.4x faster. Casual walking stays 100% vanilla. Strictly gated OFF during missions, cutscenes, loading, and player switches.",
@@ -289,8 +289,8 @@
           "kind": "script",
           "pack_rel": "pack/bin/scripts/partner_hurry.luau",
           "install_rel": "bin/scripts/partner_hurry.luau",
-          "sha256": "4ee206fdc30d4ee7eb2cb85b923df09ee335c89c98f055780b1c5ee46d6a5923",
-          "size_bytes": 19287,
+          "sha256": "474bbd675672188b424987aaf79318448c2b5d159c137effafa1afac0b53a795",
+          "size_bytes": 20003,
           "preserve_if_exists": false
         }
       ]

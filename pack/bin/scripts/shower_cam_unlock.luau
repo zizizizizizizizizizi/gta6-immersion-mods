@@ -13,13 +13,14 @@
 --
 -- Controls while 360-degree orbit camera is active:
 --   Right Stick (RX / RY):     Orbit 360 degrees horizontally & tilt vertically (-42 to +58 deg)
---   LB + Right Stick (RY):     Zoom closer / farther (0.75 m .. 2.50 m)  [Keyboard: PageUp / PageDown]
+--   LB + Right Stick (RY):     Zoom closer / farther (0.75 m .. 2.50 m)  [Keyboard: ] / [ (RBRACKET / LBRACKET)]
 --   LB + Left Stick (LY):      Raise / lower focus height (legs .. head)
 --   LB + D-Pad Left (or Home): Rotate character 180 degrees (ENTITY::SET_ENTITY_HEADING)
 --   LB + D-Pad Down (or F2):   Toggle orbit camera ON / OFF
 --
 -- Verified 1.0.2.1 native ABI signatures (from VISE profiles/natives.1.0.2.1.json & x64 stub disassembly):
 --   DLC::GET_IS_LOADING_SCREEN_ACTIVE              ->b
+--   STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS        ->b
 --   ANIMSCENE::_IS_CUTSCENE_PLAYING                ->b
 --   PLAYER::GET_PLAYER_INDEX                       ->i32
 --   PLAYER::IS_PLAYER_PLAYING                      i32->b
@@ -178,7 +179,8 @@ local function is_valid_handle(handle: any): boolean
 		return false
 	end
 	if vise.native and vise.native.handle_valid then
-		return vise.native.handle_valid(handle) == true
+		local ok, valid = pcall(vise.native.handle_valid, handle)
+		return ok and valid == true
 	end
 	for i = 1, #handle do
 		if string.byte(handle, i) ~= 0 then
@@ -655,11 +657,11 @@ local function update_active_orbit(ped: string, step_dt: number)
 		end
 	end
 
-	-- Keyboard zoom fallback while active.
-	if safe_key_down("PAGEUP") then
+	-- Keyboard zoom fallback while active (] zooms in, [ zooms out; avoids RunAnywhere PageUp & InnocentBystander PageDown).
+	if safe_key_down("RBRACKET") then
 		local base = if last_wall_blocked and orbit_dist > effective_dist then effective_dist else orbit_dist
 		orbit_dist = clamp(base - ZOOM_M_PER_SEC * step_dt, MIN_ORBIT_DIST, MAX_ORBIT_DIST)
-	elseif safe_key_down("PAGEDOWN") then
+	elseif safe_key_down("LBRACKET") then
 		local next_dist = clamp(orbit_dist + ZOOM_M_PER_SEC * step_dt, MIN_ORBIT_DIST, MAX_ORBIT_DIST)
 		if last_wall_blocked then
 			next_dist = math.min(next_dist, math.max(orbit_dist, effective_dist + 0.10))
@@ -712,6 +714,12 @@ local function tick(dt: number)
 	local ok_load, loading = safe_call("DLC::GET_IS_LOADING_SCREEN_ACTIVE", "->b")
 	if not ok_load or loading then
 		reset_state("loading", true)
+		return
+	end
+
+	local ok_sw, switching = safe_call("STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS", "->b")
+	if ok_sw and switching then
+		reset_state("player_switch", true)
 		return
 	end
 

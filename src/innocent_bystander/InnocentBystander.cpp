@@ -41,7 +41,7 @@
 namespace {
 
 constexpr const char* kPluginName    = "InnocentBystander";
-constexpr const char* kPluginVersion = "1.0.0";
+constexpr const char* kPluginVersion = "1.1.0";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 // Verified GTA VI 1.0.2.1 (game_scarlett_master.exe) PE identity.
@@ -100,10 +100,12 @@ constexpr std::array<uint8_t, 16> kSigResolveEntityHandle = {
 
 // Verified 1.0.2.1 native hashes (profiles/natives.1.0.2.1.json).
 constexpr uint64_t kNatIsLoadingScreenActive    = 0x6F9A64F38E2B40A7ull; // DLC::GET_IS_LOADING_SCREEN_ACTIVE ()->b
+constexpr uint64_t kNatIsPlayerSwitchInProgress = 0xAD6886E212DF34E0ull; // STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS ()->b
 constexpr uint64_t kNatGetPlayerIndex           = 0x26A8372BB81C7A4Full; // PLAYER::GET_PLAYER_INDEX ()->i32
 constexpr uint64_t kNatIsPlayerPlaying          = 0x93551A734004CA67ull; // PLAYER::IS_PLAYER_PLAYING (i32)->b
 constexpr uint64_t kNatPlayerPedId              = 0x6471F11FF69D8A77ull; // PLAYER::PLAYER_PED_ID ()->h
 constexpr uint64_t kNatDoesEntityExist          = 0xD1F0E9882BD42914ull; // ENTITY::DOES_ENTITY_EXIST (h)->b
+constexpr uint64_t kNatGetEntityHealth          = 0x158C3F087DC97878ull; // ENTITY::GET_ENTITY_HEALTH (h)->i32
 constexpr uint64_t kNatIsPedShooting            = 0x32F80E5ECB9E97D7ull; // PED::IS_PED_SHOOTING (h)->b
 constexpr uint64_t kNatIsPlayerFreeAiming       = 0xB41E31626C906982ull; // PLAYER::IS_PLAYER_FREE_AIMING (i32)->b
 constexpr uint64_t kNatIsPedInMeleeCombat       = 0xE152AEA6B1DF64D3ull; // PED::IS_PED_IN_MELEE_COMBAT (h)->b
@@ -176,6 +178,11 @@ struct PlayerStateSnapshot {
 };
 
 PlayerStateSnapshot g_PlayerState{};
+
+// Script-tick-only transition & hit-edge tracking (prevents stale ring buffers & sticky damagers).
+vise::NativeHandle g_tracked_player_ped{};
+vise::NativeHandle g_prev_damager_handle{};
+int32_t            g_prev_player_hp = -1;
 
 // Hotkey polling state (synchronized via atomic exchange on poll timestamp).
 std::atomic<uint64_t> g_last_key_poll_ms{0u};
@@ -467,15 +474,18 @@ void poll_toggle_hotkey()
 
 void* resolve_ped_pool_handle(uint32_t handle)
 {
-    if (handle == kInvalidPoolHandle || g_image_base == 0)
+    const uint32_t index = handle & kInvalidPoolHandle;
+    if (handle == kInvalidPoolHandle || index == kInvalidPoolHandle || g_image_base == 0)
         return nullptr;
     const auto* pool = *reinterpret_cast<const uint8_t* const*>(g_image_base + kRvaPedPoolPtr);
     if (!pool)
         return nullptr;
 
-    const uint32_t index = handle & kInvalidPoolHandle;
     const auto* flags_table = *reinterpret_cast<const uint32_t* const*>(pool + 0x28u);
     if (!flags_table)
+        return nullptr;
+    const uint64_t flag_addr = reinterpret_cast<uint64_t>(flags_table) + static_cast<uint64_t>(index) * sizeof(uint32_t);
+    if (!is_readable_range(flag_addr, sizeof(uint32_t)))
         return nullptr;
 
     const uint32_t slot_flags  = flags_table[index];
@@ -509,6 +519,9 @@ void* resolve_entity_pool_handle(uint32_t handle)
     const auto* flags_table = *reinterpret_cast<const uint32_t* const*>(pool + 0x28u);
     if (!flags_table)
         return nullptr;
+    const uint64_t flag_addr = reinterpret_cast<uint64_t>(flags_table) + static_cast<uint64_t>(index) * sizeof(uint32_t);
+    if (!is_readable_range(flag_addr, sizeof(uint32_t)))
+        return nullptr;
 
     const uint32_t slot_flags  = flags_table[index];
     const uint32_t slot_gen    = (slot_flags >> 17u) & 0x3FFu;
@@ -528,7 +541,24 @@ void* resolve_entity_pool_handle(uint32_t handle)
     return base_arr + static_cast<size_t>(index) * static_cast<size_t>(stride);
 }
 
-// ---- Self-defense attacker ring buffer --------------------------------------------------------
+// ---- Self-defense attacker ring buffer & transition reset -------------------------------------
+
+void reset_player_state()
+{
+    g_PlayerState.initialized.store(false, std::memory_order_release);
+    g_PlayerState.in_mission.store(false, std::memory_order_relaxed);
+    g_PlayerState.in_cutscene.store(false, std::memory_order_relaxed);
+    g_PlayerState.wanted_level.store(0, std::memory_order_relaxed);
+    g_PlayerState.last_offense_ms.store(0u, std::memory_order_relaxed);
+    g_PlayerState.attacker_next_slot.store(0u, std::memory_order_relaxed);
+    for (auto& slot : g_PlayerState.attackers) {
+        slot.last_hit_ms.store(0u, std::memory_order_release);
+        slot.entity_ptr.store(0u, std::memory_order_relaxed);
+    }
+    g_tracked_player_ped  = {};
+    g_prev_damager_handle = {};
+    g_prev_player_hp      = -1;
+}
 
 void record_attacker(void* entity_ptr, uint64_t now_ms)
 {
@@ -738,34 +768,55 @@ void VISE_CALL on_script_tick(void* /*user*/, double /*dt_seconds*/)
 
     bool loading = false;
     if (call_native_bool0(kNatIsLoadingScreenActive, loading) && loading) {
-        g_PlayerState.initialized.store(false, std::memory_order_release);
+        reset_player_state();
+        return;
+    }
+
+    bool switching = false;
+    if (call_native_bool0(kNatIsPlayerSwitchInProgress, switching) && switching) {
+        reset_player_state();
         return;
     }
 
     int32_t player_idx = 0;
-    if (!call_native_i32_0(kNatGetPlayerIndex, player_idx))
+    if (!call_native_i32_0(kNatGetPlayerIndex, player_idx)) {
+        reset_player_state();
         return;
+    }
 
     bool playing = false;
     if (!call_native_bool_i32(kNatIsPlayerPlaying, player_idx, playing) || !playing) {
-        g_PlayerState.initialized.store(false, std::memory_order_release);
+        reset_player_state();
         return;
     }
 
     vise::NativeHandle ped{};
-    if (!call_native_handle0(kNatPlayerPedId, ped) || !ped.valid())
+    if (!call_native_handle0(kNatPlayerPedId, ped) || !ped.valid()) {
+        reset_player_state();
         return;
+    }
 
     bool exists = false;
-    if (!call_native_bool_h(kNatDoesEntityExist, ped, exists) || !exists)
+    if (!call_native_bool_h(kNatDoesEntityExist, ped, exists) || !exists) {
+        reset_player_state();
         return;
+    }
+
+    // Protagonist switch / respawn / save-reload detection (Rule 4): flush ring buffer & offense
+    // timer whenever the active player ped handle changes so recycled pool pointers never match.
+    if (ped != g_tracked_player_ped) {
+        reset_player_state();
+        g_tracked_player_ped = ped;
+    }
 
     bool in_mission  = false;
     bool in_cutscene = false;
     int32_t wanted   = 0;
+    int32_t cur_hp   = -1;
     call_native_bool0(kNatHasMissionInventory, in_mission);
     call_native_bool0(kNatIsCutscenePlaying, in_cutscene);
     call_native_i32_h(kNatGetPlayerWantedLevel, ped, wanted);
+    const bool have_hp = call_native_i32_h(kNatGetEntityHealth, ped, cur_hp);
 
     g_PlayerState.in_mission.store(in_mission, std::memory_order_relaxed);
     g_PlayerState.in_cutscene.store(in_cutscene, std::memory_order_relaxed);
@@ -774,18 +825,30 @@ void VISE_CALL on_script_tick(void* /*user*/, double /*dt_seconds*/)
     const uint64_t now_ms = GetTickCount64();
 
     // Track last entity that damaged the player for self-defense allowance.
+    // GET_LAST_ENTITY_TO_DAMAGE_ENTITY stays sticky forever after a hit, so ONLY record/refresh
+    // on a NEW damager handle OR a fresh HP drop (otherwise SelfDefenseWindowSec never expires!).
     if (g_cfg.allow_self_defense.load(std::memory_order_relaxed) && g_resolve_entity_ptr) {
         vise::NativeHandle damager{};
         if (call_native_handle_h(kNatGetLastEntityToDamage, ped, damager) && damager.valid() && damager != ped) {
-            bool dmg_exists = false;
-            if (call_native_bool_h(kNatDoesEntityExist, damager, dmg_exists) && dmg_exists) {
-                void* dmg_ptr = g_resolve_entity_ptr(&damager);
-                void* player_ptr = g_find_player_ped();
-                if (dmg_ptr && dmg_ptr != player_ptr) {
-                    record_attacker(dmg_ptr, now_ms);
+            const bool hp_dropped  = have_hp && g_prev_player_hp >= 0 && cur_hp < g_prev_player_hp;
+            const bool new_damager = (damager != g_prev_damager_handle);
+            if (new_damager || hp_dropped) {
+                bool dmg_exists = false;
+                if (call_native_bool_h(kNatDoesEntityExist, damager, dmg_exists) && dmg_exists) {
+                    void* dmg_ptr = g_resolve_entity_ptr(&damager);
+                    void* player_ptr = g_find_player_ped();
+                    if (dmg_ptr && dmg_ptr != player_ptr) {
+                        record_attacker(dmg_ptr, now_ms);
+                    }
                 }
             }
+            g_prev_damager_handle = damager;
+        } else {
+            g_prev_damager_handle = {};
         }
+    }
+    if (have_hp) {
+        g_prev_player_hp = cur_hp;
     }
 
     // Track genuine player offenses.
@@ -997,6 +1060,7 @@ void rollback_registrations()
         g_host.unregister_hook(g_hook_submit);
         g_hook_submit = {};
     }
+    reset_player_state();
     g_orig_submit_crime  = nullptr;
     g_orig_blame_ped     = nullptr;
     g_orig_inv_check     = nullptr;

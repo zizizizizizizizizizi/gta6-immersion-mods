@@ -1,21 +1,23 @@
-// SnappyMenus.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (v2.1.0)
+// SnappyMenus.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (v2.2.0)
 //
 // Makes Pause menu open & item/tile reveal, Pause -> Map transition, tab switches,
 // and gun-mod/weapon/clothing shop category & submenu switches genuinely instant (1-2 frames),
-// while strictly excluding loading/streaming screens, screen fades, player switch, cutscenes,
+// while remaining strictly ZERO-TOUCH during freeroam gameplay (no menu/map/shop open) and
+// excluding loading/streaming screens, screen fades, player switch, cutscenes,
 // Photo Mode, AlertScreens, long/destructive holds (> MaxSafeHoldMs), world QTEs,
-// ATM steppers (via live BetterAtm coordination), and g_GameTimer.
+// weapon/quick-select wheel (hud_quick_select), ATM steppers (via live BetterAtm coordination),
+// and g_GameTimer.
 //
 // Hooks (10/10 fail-closed on PE + exact 16-byte prologue verification):
-//   1. RetainedUI_Advance               (RVA 0x0526ACF0) — lifts dt cap + catches Pause/Map/Shop/QuickSelect
-//   2. HudFaderChannels                 (RVA 0x0546B7F0) — 1-frame HUD/menu fade completion
-//   3. UiTween_Advance                  (RVA 0x00591BF0) — CoreUI timeline/reveal tweens (with anti-strobe loop guard)
-//   4. ScaleformOrSM_Advance            (RVA 0x00590C90) — multi-step Scaleform advance past 1/fps clamp
-//   5. UiTimer_Start                    (RVA 0x022FD7B0) — surgical 1ms clamp on menu backdrop blur timer (0x078AEF20)
+//   1. RetainedUI_Advance               (RVA 0x0526ACF0) — menu-only UI dt acceleration (zero-touch in freeroam)
+//   2. HudFaderChannels                 (RVA 0x0546B7F0) — menu-only HUD fader speedup (OFF by default: SpeedUpHudFades=0)
+//   3. UiTween_Advance                  (RVA 0x00591BF0) — menu-only CoreUI timeline/reveal tweens (with anti-strobe loop guard)
+//   4. ScaleformOrSM_Advance            (RVA 0x00590C90) — menu-only multi-step Scaleform advance past 1/fps clamp
+//   5. UiTimer_Start                    (RVA 0x022FD7B0) — menu-only 1ms clamp on menu backdrop blur timer (*0x078AEF20)
 //   6. SET_CAM_ACTIVE_WITH_INTERP_Impl  (RVA 0x03CDEAA0) — instant shop camera transitions (strictly shop_menu only)
 //   7. RENDER_SCRIPT_CAMS_Impl          (RVA 0x05B7EB50) — instant shop script-cam ease (strictly shop_menu only)
 //   8. UiInputRepeatTuning              (RVA 0x05845170) — snappy menu repeat cadence, paused when ATM UI is active
-//   9. UiScrollApply                    (RVA 0x02A2A260) — brisk UI list scrolling
+//   9. UiScrollApply                    (RVA 0x02A2A260) — menu-only brisk UI list scrolling
 //  10. PromptHoldTick                   (RVA 0x022D7FE0) — faster short menu/shop holds (<= MaxSafeHoldMs)
 //
 // Zero DX12 swapchain hooks, zero overlay UI, 100% runtime-only (zero save writes),
@@ -50,7 +52,7 @@
 namespace {
 
 constexpr const char* kPluginName    = "SnappyMenus";
-constexpr const char* kPluginVersion = "2.1.0";
+constexpr const char* kPluginVersion = "2.3.0";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 // Verified GTA VI 1.0.2.1 (game_scarlett_master.exe) PE identity.
@@ -82,16 +84,17 @@ constexpr uint64_t kRvaPhotoModeFlags           = 0x0A02CF1Cull; // bit 5 (0x20)
 constexpr uint64_t kRvaUiScreenBlurTimer        = 0x078AEF20ull; // global pointer (void**) to 300ms backdrop blur/dim timer struct
 
 // Verified caller RVA ranges (1.0.2.1).
-constexpr uint64_t kCallerHudFadeStart          = 0x022B2B80ull;
-constexpr uint64_t kCallerHudFadeEnd            = 0x022B2C75ull;
+// Note: 0x022B2B80..0x022B2C75 are the always-on freeroam gameplay HUD RetainedUI/Scaleform
+// advance passes (bucket a3=1) and must NEVER be accelerated unconditionally.
 constexpr uint64_t kCallerUiScrollStart         = 0x02A2A1C0ull;
 constexpr uint64_t kCallerUiScrollEnd           = 0x02A2A25Aull;
 
 // Verified HUD screen hashes (1.0.2.1, authoritative Table 1 @ RVA 0x061B2990, 44 entries).
+// Note: hud_quick_select (0x2C790E9C, weapon/item wheel) is intentionally EXCLUDED because it
+// opens during live freeroam combat/stealth alongside enemy/police awareness indicators.
 constexpr uint32_t kHashPauseMenu               = 0x01C46AD2u; // joaat("pause_menu") — T1[1]
 constexpr uint32_t kHashMapScreen               = 0x8646B488u; // joaat("map") — T1[2]
 constexpr uint32_t kHashShopMenu                = 0x4CE02008u; // joaat("shop_menu") — T1[20] (unified across Weapon/Gun-Mod, Clothing, Barber, Wardrobe, Tattoo)
-constexpr uint32_t kHashQuickSelect             = 0x2C790E9Cu; // joaat("hud_quick_select") — T1[0]
 // Verified Pause sub-screens (Table 1):
 constexpr uint32_t kHashSettingsMenu            = 0x72417E17u; // joaat("settings_menu") — T1[9]
 constexpr uint32_t kHashProgress                = 0x40F57733u; // joaat("progress") — T1[25]
@@ -238,7 +241,7 @@ struct Config {
     std::atomic<float>    ui_anim_scale{20.0f};
     std::atomic<float>    hud_fade_scale{20.0f};
     std::atomic<float>    max_ui_dt_sec{2.0f};
-    std::atomic<bool>     speed_up_hud_fades{true};
+    std::atomic<bool>     speed_up_hud_fades{false};
     std::atomic<float>    ui_tween_scale{60.0f};
     std::atomic<uint32_t> loop_tween_max_frames{12u};
     std::atomic<uint32_t> scaleform_fast_forward_steps{8u};
@@ -467,7 +470,7 @@ void load_config(const std::wstring& ini_path)
     const float    ui_anim_scale  = read_ini_float(ini_path, L"Animation", L"UiAnimScale", 20.0f, 1.0f, 100.0f);
     const float    hud_fade_scale = read_ini_float(ini_path, L"Animation", L"HudFadeScale", 20.0f, 1.0f, 100.0f);
     const float    max_ui_dt      = read_ini_float(ini_path, L"Animation", L"MaxUiDtSec", 2.0f, 0.03f, 5.0f);
-    const bool     speed_fades    = GetPrivateProfileIntW(L"Animation", L"SpeedUpHudFades", 1, ini_path.c_str()) != 0;
+    const bool     speed_fades    = GetPrivateProfileIntW(L"Animation", L"SpeedUpHudFades", 0, ini_path.c_str()) != 0;
     const float    tween_scale    = read_ini_float(ini_path, L"Animation", L"UiTweenScale", 60.0f, 1.0f, 120.0f);
     const uint32_t loop_max_f     = read_ini_u32(ini_path, L"Animation", L"LoopTweenMaxFrames", 12u, 2u, 60u);
     const uint32_t sf_steps       = read_ini_u32(ini_path, L"Animation", L"ScaleformFastForwardSteps", 8u, 1u, 24u);
@@ -514,7 +517,7 @@ void load_config(const std::wstring& ini_path)
     g_cfg.max_safe_hold_ms.store(max_safe_hold, std::memory_order_relaxed);
 
     log_line(VISE_LOG_INFO, true,
-             "config: Enabled=%d ToggleKey=%s(0x%02X) Anim=%.1fx Fade=%.1fx(all=%d) MaxDt=%.2f Tween=%.1fx(loop<=%u) SFSteps=%u Blur=%d ShopCam=%.2f(max=%ums) Rep=%.2f/%.2f(min=%u/%ums) Scroll=%.2fx Hold=%.2f(min=%u maxSafe=%ums) Debug=%d",
+             "config: Enabled=%d ToggleKey=%s(0x%02X) Anim=%.1fx Fade=%.1fx(menuOnly=%d) MaxDt=%.2f Tween=%.1fx(loop<=%u) SFSteps=%u Blur=%d ShopCam=%.2f(max=%ums) Rep=%.2f/%.2f(min=%u/%ums) Scroll=%.2fx Hold=%.2f(min=%u maxSafe=%ums) Debug=%d",
              enabled ? 1 : 0, key_label.c_str(), vk,
              static_cast<double>(ui_anim_scale), static_cast<double>(hud_fade_scale), speed_fades ? 1 : 0,
              static_cast<double>(max_ui_dt),
@@ -592,20 +595,29 @@ bool verify_signature(const char* name, uint64_t rva, std::span<const uint8_t> e
 // ---- BetterAtm coordination & live repeat-table sync ------------------------------------------
 
 bool is_hud_screen_visible(uint32_t screen_hash);
+bool is_hard_excluded();
+bool is_menu_screen_active();
+void clear_transient_caches();
 
 bool poll_atm_active()
 {
-    auto* fn = reinterpret_cast<BetterAtmActiveFn>(g_atm_active_fn.load(std::memory_order_acquire));
-    if (!fn) {
-        const uint64_t now = GetTickCount64();
-        uint64_t prev = g_last_atm_probe_ms.load(std::memory_order_relaxed);
-        if (now - prev >= 1000u && g_last_atm_probe_ms.compare_exchange_strong(prev, now, std::memory_order_relaxed)) {
-            if (HMODULE mod = GetModuleHandleW(L"BetterAtm.asi")) {
-                if (FARPROC proc = GetProcAddress(mod, "BetterAtm_IsAtmUiActive")) {
+    HMODULE atm_mod = GetModuleHandleW(L"BetterAtm.asi");
+    BetterAtmActiveFn fn = nullptr;
+    if (!atm_mod) {
+        // BetterAtm not loaded (or unloaded during shutdown): clear cached pointers safely.
+        g_atm_active_fn.store(nullptr, std::memory_order_release);
+        g_atm_repeat_fn.store(nullptr, std::memory_order_release);
+    } else {
+        fn = reinterpret_cast<BetterAtmActiveFn>(g_atm_active_fn.load(std::memory_order_acquire));
+        if (!fn) {
+            const uint64_t now = GetTickCount64();
+            uint64_t prev = g_last_atm_probe_ms.load(std::memory_order_relaxed);
+            if (now - prev >= 1000u && g_last_atm_probe_ms.compare_exchange_strong(prev, now, std::memory_order_relaxed)) {
+                if (FARPROC proc = GetProcAddress(atm_mod, "BetterAtm_IsAtmUiActive")) {
                     fn = reinterpret_cast<BetterAtmActiveFn>(proc);
                     g_atm_active_fn.store(reinterpret_cast<void*>(fn), std::memory_order_release);
                 }
-                if (FARPROC rproc = GetProcAddress(mod, "BetterAtm_GetAtmRepeatMs")) {
+                if (FARPROC rproc = GetProcAddress(atm_mod, "BetterAtm_GetAtmRepeatMs")) {
                     g_atm_repeat_fn.store(reinterpret_cast<void*>(rproc), std::memory_order_release);
                 }
             }
@@ -625,9 +637,12 @@ void sync_ui_input_repeat_table()
     if (!mgr || orig_delay == 0u || orig_interval == 0u)
         return;
 
-    const bool atm_active = g_atm_ui_active.load(std::memory_order_relaxed);
-    const bool enabled    = g_cfg.enabled.load(std::memory_order_relaxed);
-    const uint8_t want_mode = atm_active ? 2u : (enabled ? 1u : 0u);
+    const bool atm_active  = g_atm_ui_active.load(std::memory_order_relaxed);
+    const bool enabled     = g_cfg.enabled.load(std::memory_order_relaxed);
+    // Strict narrow gating (Rule 1): snappy repeat applies ONLY while a safe menu/map/shop
+    // screen is active; freeroam, phone, Photo Mode, and AlertScreens stay 100% vanilla (mode 0).
+    const bool menu_snappy = enabled && !atm_active && !is_hard_excluded() && is_menu_screen_active();
+    const uint8_t want_mode = atm_active ? 2u : (menu_snappy ? 1u : 0u);
     if (want_mode == g_repeat_applied_mode.load(std::memory_order_relaxed))
         return;
 
@@ -650,10 +665,12 @@ void sync_ui_input_repeat_table()
     } else if (want_mode == 2u) {
         uint32_t d = orig_delay;
         uint32_t i = orig_interval;
-        if (auto* rfn = reinterpret_cast<BetterAtmRepeatMsFn>(g_atm_repeat_fn.load(std::memory_order_acquire))) {
-            rfn(&d, &i);
-            d = std::clamp(d, 100u, 1000u);
-            i = std::clamp(i, 60u, 600u);
+        if (GetModuleHandleW(L"BetterAtm.asi") != nullptr) {
+            if (auto* rfn = reinterpret_cast<BetterAtmRepeatMsFn>(g_atm_repeat_fn.load(std::memory_order_acquire))) {
+                rfn(&d, &i);
+                d = std::clamp(d, 100u, 1000u);
+                i = std::clamp(i, 60u, 600u);
+            }
         }
         t[0] = d;
         t[2] = d;
@@ -697,6 +714,9 @@ void poll_toggle_hotkey()
     if (down && !was_down) {
         const bool next = !g_cfg.enabled.load(std::memory_order_relaxed);
         g_cfg.enabled.store(next, std::memory_order_relaxed);
+        if (!next) {
+            clear_transient_caches();
+        }
         sync_ui_input_repeat_table();
         log_line(VISE_LOG_INFO, true, "live toggle -> %s", next ? "ENABLED" : "DISABLED");
     }
@@ -775,7 +795,7 @@ bool is_hud_screen_visible(uint32_t screen_hash)
         return false;
     const void* entries = *reinterpret_cast<const void* const*>(hud_mgr + kOffHudMgrEntries);
     const uint16_t count = *reinterpret_cast<const uint16_t*>(hud_mgr + kOffHudMgrCount);
-    if (!entries || count == 0u)
+    if (!entries || count == 0u || count > 2048u)
         return false;
     return g_hud_screen_visible(entries, count, screen_hash) != 0u;
 }
@@ -820,13 +840,14 @@ bool is_menu_or_shop_visible()
            is_hud_screen_visible(kHashSocialMenu);
 }
 
-// All verified safe menu/map/shop/Pause sub-screens (states 1=opening, 2=visible, 3=closing).
+// All verified safe menu/map/shop/Pause sub-screens (state >= 2, suppressed == 0).
+// Strictly excludes freeroam HUD overlays such as hud_quick_select (weapon/item wheel) so live
+// gameplay HUD elements (including enemy/cop awareness indicators) are never accelerated.
 bool is_menu_screen_active()
 {
     return is_hud_screen_active_or_transitioning(kHashPauseMenu) ||
            is_hud_screen_active_or_transitioning(kHashMapScreen) ||
            is_hud_screen_active_or_transitioning(kHashShopMenu) ||
-           is_hud_screen_active_or_transitioning(kHashQuickSelect) ||
            is_hud_screen_active_or_transitioning(kHashSettingsMenu) ||
            is_hud_screen_active_or_transitioning(kHashProgress) ||
            is_hud_screen_active_or_transitioning(kHashHelpMenu) ||
@@ -849,6 +870,19 @@ bool is_caller_in_range(uint64_t ret_addr, uint64_t rva_start, uint64_t rva_end)
         return false;
     const uint64_t rva = ret_addr - g_image_base;
     return rva >= rva_start && rva <= rva_end;
+}
+
+void clear_transient_caches()
+{
+    {
+        std::lock_guard<std::mutex> lock(g_tween_mutex);
+        g_tween_table = {};
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_hold_mutex);
+        g_hold_ring = {};
+        g_hold_next = 0u;
+    }
 }
 
 // ---- Script-tick observer (cutscene, Photo Mode, loading/fade, ATM coordination) --------------
@@ -888,7 +922,10 @@ void VISE_CALL on_script_tick(void* /*user*/, double /*dt_seconds*/)
     check_bool_native(kNatIsScreenFadingOut);
     check_bool_native(kNatIsScreenFadingIn);
     check_bool_native(kNatIsPlayerSwitchInProgress);
-    g_in_loading_or_fade.store(loading_or_fade, std::memory_order_relaxed);
+    const bool prev_loading = g_in_loading_or_fade.exchange(loading_or_fade, std::memory_order_relaxed);
+    if (loading_or_fade && !prev_loading) {
+        clear_transient_caches();
+    }
 }
 
 // ---- Hook 1: RetainedUI_Advance (RVA 0x0526ACF0) ----------------------------------------------
@@ -904,18 +941,20 @@ void __fastcall detour_retained_ui_advance(void* mgr, float dt_sec, uint8_t a3, 
     poll_atm_active();
     sync_ui_input_repeat_table();
 
-    if (g_cfg.enabled.load(std::memory_order_relaxed) &&
+    // Strictly menu-only AND strictly bucket a3 == 2 (frontend/menu documents; binary-verified
+    // in 0x0526AD70: a3 == 1 is gameplay HUD bucket [0..[rbx+0x1414]) and must NEVER be scaled
+    // even while a live-world menu like shop_menu is open).
+    if (a3 == 2u &&
+        g_cfg.enabled.load(std::memory_order_relaxed) &&
         dt_sec > 0.0f && std::isfinite(dt_sec) &&
-        !is_hard_excluded()) {
-        const uint64_t ret_addr = reinterpret_cast<uint64_t>(_ReturnAddress());
-        const bool from_hud_fade = is_caller_in_range(ret_addr, kCallerHudFadeStart, kCallerHudFadeEnd);
-        if (from_hud_fade || is_menu_screen_active()) {
-            const float scale  = g_cfg.ui_anim_scale.load(std::memory_order_relaxed);
-            const float max_dt = g_cfg.max_ui_dt_sec.load(std::memory_order_relaxed);
-            if (scale > 1.0f && dt_sec < max_dt) {
-                dt_sec = std::min(dt_sec * scale, max_dt);
-                g_scaled_ui_frames.fetch_add(1u, std::memory_order_relaxed);
-            }
+        !is_hard_excluded() &&
+        !g_atm_ui_active.load(std::memory_order_relaxed) &&
+        is_menu_screen_active()) {
+        const float scale  = g_cfg.ui_anim_scale.load(std::memory_order_relaxed);
+        const float max_dt = g_cfg.max_ui_dt_sec.load(std::memory_order_relaxed);
+        if (scale > 1.0f && dt_sec < max_dt) {
+            dt_sec = std::min(dt_sec * scale, max_dt);
+            g_scaled_ui_frames.fetch_add(1u, std::memory_order_relaxed);
         }
     }
 
@@ -929,16 +968,19 @@ void __fastcall detour_hud_fader_channels(void* fader, float dt_sec)
     if (!g_orig_hud_fader_channels)
         return;
 
+    // Default SpeedUpHudFades=0 (OFF) and strictly menu-only even when enabled: never touch
+    // freeroam HUD fader channels so live awareness/fade-out transitions never wedge.
     if (g_cfg.enabled.load(std::memory_order_relaxed) &&
+        g_cfg.speed_up_hud_fades.load(std::memory_order_relaxed) &&
         dt_sec > 0.0f && std::isfinite(dt_sec) &&
-        !is_hard_excluded()) {
-        if (g_cfg.speed_up_hud_fades.load(std::memory_order_relaxed) || is_menu_screen_active()) {
-            const float scale  = g_cfg.hud_fade_scale.load(std::memory_order_relaxed);
-            const float max_dt = g_cfg.max_ui_dt_sec.load(std::memory_order_relaxed);
-            if (scale > 1.0f && dt_sec < max_dt) {
-                dt_sec = std::min(dt_sec * scale, max_dt);
-                g_scaled_fader_frames.fetch_add(1u, std::memory_order_relaxed);
-            }
+        !is_hard_excluded() &&
+        !g_atm_ui_active.load(std::memory_order_relaxed) &&
+        is_menu_screen_active()) {
+        const float scale  = g_cfg.hud_fade_scale.load(std::memory_order_relaxed);
+        const float max_dt = g_cfg.max_ui_dt_sec.load(std::memory_order_relaxed);
+        if (scale > 1.0f && dt_sec < max_dt) {
+            dt_sec = std::min(dt_sec * scale, max_dt);
+            g_scaled_fader_frames.fetch_add(1u, std::memory_order_relaxed);
         }
     }
 
@@ -1019,6 +1061,12 @@ void __fastcall detour_ui_tween_advance(void* tween_inst, float doc_rate, float 
 
 thread_local bool tl_in_scaleform_substep = false;
 
+struct ScaleformSubstepGuard {
+    bool& flag;
+    explicit ScaleformSubstepGuard(bool& f) : flag(f) { flag = true; }
+    ~ScaleformSubstepGuard() { flag = false; }
+};
+
 void __fastcall detour_scaleform_advance(void* obj, float dt_sec, uint8_t capture_display)
 {
     if (!g_orig_scaleform_advance)
@@ -1037,11 +1085,12 @@ void __fastcall detour_scaleform_advance(void* obj, float dt_sec, uint8_t captur
             // guarantees 1 full movie frame per sub-step (eliminating 0.5-frame under-stepping at 60 FPS
             // on 30 FPS Scaleform movies) while preserving Scaleform's per-frame script invariant.
             const float step_dt = std::max(dt_sec, 1.0f);
-            tl_in_scaleform_substep = true;
-            for (uint32_t i = 1u; i < steps; ++i) {
-                g_orig_scaleform_advance(obj, step_dt, 0u);
+            {
+                ScaleformSubstepGuard guard(tl_in_scaleform_substep);
+                for (uint32_t i = 1u; i < steps; ++i) {
+                    g_orig_scaleform_advance(obj, step_dt, 0u);
+                }
             }
-            tl_in_scaleform_substep = false;
             g_fast_scaleform_calls.fetch_add(1u, std::memory_order_relaxed);
         }
     }
@@ -1063,7 +1112,9 @@ void __fastcall detour_ui_timer_start(void* timer, int32_t duration_ms, int32_t 
         g_cfg.enabled.load(std::memory_order_relaxed) &&
         g_cfg.instant_blur_timer.load(std::memory_order_relaxed) &&
         duration_ms > 1 &&
-        !is_hard_excluded()) {
+        !is_hard_excluded() &&
+        !g_atm_ui_active.load(std::memory_order_relaxed) &&
+        is_menu_screen_active()) {
         const void* blur_timer = *reinterpret_cast<void* const*>(g_image_base + kRvaUiScreenBlurTimer);
         if (blur_timer != nullptr && timer == blur_timer) {
             duration_ms = 1; // positive non-zero avoids division by zero in UiTimer_Start
@@ -1087,6 +1138,7 @@ void __fastcall detour_set_cam_active_with_interp(int32_t cam_to, int32_t cam_fr
     if (g_cfg.enabled.load(std::memory_order_relaxed) &&
         duration_ms > 0 &&
         !is_hard_excluded() &&
+        !g_atm_ui_active.load(std::memory_order_relaxed) &&
         is_shop_menu_active()) {
         const float    scale  = g_cfg.shop_cam_blend_scale.load(std::memory_order_relaxed);
         const uint32_t max_ms = g_cfg.max_shop_cam_blend_ms.load(std::memory_order_relaxed);
@@ -1112,6 +1164,7 @@ void __fastcall detour_render_script_cams(uint8_t render, uint8_t ease, int32_t 
     if (g_cfg.enabled.load(std::memory_order_relaxed) &&
         ease != 0u && ease_time_ms > 0 &&
         !is_hard_excluded() &&
+        !g_atm_ui_active.load(std::memory_order_relaxed) &&
         is_shop_menu_active()) {
         const float    scale  = g_cfg.shop_cam_blend_scale.load(std::memory_order_relaxed);
         const uint32_t max_ms = g_cfg.max_shop_cam_blend_ms.load(std::memory_order_relaxed);
@@ -1151,36 +1204,16 @@ void __fastcall detour_ui_input_repeat_tuning(void* input_mgr)
     g_ui_input_mgr.store(input_mgr, std::memory_order_release);
     g_vanilla_repeat_delay_ms.store(orig_delay, std::memory_order_relaxed);
     g_vanilla_repeat_interval_ms.store(orig_interval, std::memory_order_relaxed);
-
-    if (!g_cfg.enabled.load(std::memory_order_relaxed) || g_atm_ui_active.load(std::memory_order_relaxed)) {
-        g_repeat_applied_mode.store(0u, std::memory_order_relaxed);
-        sync_ui_input_repeat_table();
-        return;
-    }
-
-    const float    delay_scale    = g_cfg.repeat_delay_scale.load(std::memory_order_relaxed);
-    const float    interval_scale = g_cfg.repeat_interval_scale.load(std::memory_order_relaxed);
-    const uint32_t min_delay      = g_cfg.min_repeat_delay_ms.load(std::memory_order_relaxed);
-    const uint32_t min_interval   = g_cfg.min_repeat_interval_ms.load(std::memory_order_relaxed);
-
-    const uint32_t new_delay = std::min(
-        orig_delay,
-        std::max(min_delay, static_cast<uint32_t>(std::lround(static_cast<double>(orig_delay) * delay_scale))));
-    const uint32_t new_interval = std::min(
-        orig_interval,
-        std::max(min_interval, static_cast<uint32_t>(std::lround(static_cast<double>(orig_interval) * interval_scale))));
-
-    t[0] = new_delay;
-    t[2] = new_delay;
-    t[1] = new_interval;
-    t[3] = new_interval;
-    g_repeat_applied_mode.store(1u, std::memory_order_relaxed);
+    // Reset applied mode to vanilla (0) and let sync_ui_input_repeat_table() apply snappy
+    // cadence ONLY when a menu/map/shop screen is active (Rule 1: zero freeroam mutation).
+    g_repeat_applied_mode.store(0u, std::memory_order_relaxed);
+    sync_ui_input_repeat_table();
 
     const uint64_t n = g_tuned_repeat_calls.fetch_add(1u, std::memory_order_relaxed) + 1u;
     if (g_cfg.debug_log.load(std::memory_order_relaxed) || n == 1u) {
         log_line(VISE_LOG_INFO, g_cfg.debug_log.load(std::memory_order_relaxed),
-                 "UiInputRepeatTuning #%llu: delay=%u->%ums interval=%u->%ums",
-                 static_cast<unsigned long long>(n), orig_delay, new_delay, orig_interval, new_interval);
+                 "UiInputRepeatTuning #%llu captured vanilla repeat: delay=%ums interval=%ums (menu-gated)",
+                 static_cast<unsigned long long>(n), orig_delay, orig_interval);
     }
 }
 
@@ -1191,7 +1224,11 @@ int32_t __fastcall detour_ui_scroll_apply(void* scroll_obj, const float* delta_x
     if (!g_orig_ui_scroll_apply)
         return 0;
 
-    if (delta_xy && g_cfg.enabled.load(std::memory_order_relaxed) && !is_hard_excluded()) {
+    if (delta_xy &&
+        g_cfg.enabled.load(std::memory_order_relaxed) &&
+        !is_hard_excluded() &&
+        !g_atm_ui_active.load(std::memory_order_relaxed) &&
+        is_menu_screen_active()) {
         const uint64_t ret_addr = reinterpret_cast<uint64_t>(_ReturnAddress());
         if (is_caller_in_range(ret_addr, kCallerUiScrollStart, kCallerUiScrollEnd)) {
             const float scale = g_cfg.scroll_speed_scale.load(std::memory_order_relaxed);
@@ -1277,6 +1314,7 @@ int32_t __fastcall detour_prompt_hold_tick(void* prompt, void* ctx)
         prompt != nullptr &&
         g_cfg.enabled.load(std::memory_order_relaxed) &&
         !is_hard_excluded() &&
+        !g_atm_ui_active.load(std::memory_order_relaxed) &&
         is_menu_or_shop_visible();
 
     uint32_t start_before = 0u;
@@ -1331,6 +1369,8 @@ void rollback_registrations()
             t[0] = d; t[2] = d; t[1] = i; t[3] = i;
         }
     }
+
+    clear_transient_caches();
 
     g_orig_retained_ui_advance = nullptr;
     g_orig_hud_fader_channels  = nullptr;
