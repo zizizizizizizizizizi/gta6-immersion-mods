@@ -1,4 +1,4 @@
-// SnappyMenus.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (v2.0.0)
+// SnappyMenus.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (v2.1.0)
 //
 // Makes Pause menu open & item/tile reveal, Pause -> Map transition, tab switches,
 // and gun-mod/weapon/clothing shop category & submenu switches genuinely instant (1-2 frames),
@@ -50,7 +50,7 @@
 namespace {
 
 constexpr const char* kPluginName    = "SnappyMenus";
-constexpr const char* kPluginVersion = "2.0.0";
+constexpr const char* kPluginVersion = "2.1.0";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 // Verified GTA VI 1.0.2.1 (game_scarlett_master.exe) PE identity.
@@ -79,7 +79,7 @@ constexpr uint64_t kRvaHudScreenDefaultGetItem  = 0x04DF8430ull;
 constexpr uint64_t kRvaHudMgrPtr                = 0x0999ABD8ull; // g_HudMgr*
 constexpr uint64_t kRvaAlertScreenMgrPtr        = 0x09E24DF8ull; // g_AlertScreenMgr* (+0x14 u32 active)
 constexpr uint64_t kRvaPhotoModeFlags           = 0x0A02CF1Cull; // bit 5 (0x20) = Photo Mode pause active
-constexpr uint64_t kRvaUiScreenBlurTimer        = 0x078AEF20ull; // global 300ms backdrop blur/dim timer struct
+constexpr uint64_t kRvaUiScreenBlurTimer        = 0x078AEF20ull; // global pointer (void**) to 300ms backdrop blur/dim timer struct
 
 // Verified caller RVA ranges (1.0.2.1).
 constexpr uint64_t kCallerHudFadeStart          = 0x022B2B80ull;
@@ -87,17 +87,30 @@ constexpr uint64_t kCallerHudFadeEnd            = 0x022B2C75ull;
 constexpr uint64_t kCallerUiScrollStart         = 0x02A2A1C0ull;
 constexpr uint64_t kCallerUiScrollEnd           = 0x02A2A25Aull;
 
-// Verified HUD screen hashes (1.0.2.1, JOAAT).
-constexpr uint32_t kHashPauseMenu               = 0x01C46AD2u; // joaat("pause_menu")
-constexpr uint32_t kHashMapScreen               = 0x8646B488u; // joaat("map")
-constexpr uint32_t kHashShopMenu                = 0x4CE02008u; // joaat("shop_menu")
-constexpr uint32_t kHashQuickSelect             = 0x2C790E9Cu; // joaat("hud_quick_select")
+// Verified HUD screen hashes (1.0.2.1, authoritative Table 1 @ RVA 0x061B2990, 44 entries).
+constexpr uint32_t kHashPauseMenu               = 0x01C46AD2u; // joaat("pause_menu") — T1[1]
+constexpr uint32_t kHashMapScreen               = 0x8646B488u; // joaat("map") — T1[2]
+constexpr uint32_t kHashShopMenu                = 0x4CE02008u; // joaat("shop_menu") — T1[20] (unified across Weapon/Gun-Mod, Clothing, Barber, Wardrobe, Tattoo)
+constexpr uint32_t kHashQuickSelect             = 0x2C790E9Cu; // joaat("hud_quick_select") — T1[0]
+// Verified Pause sub-screens (Table 1):
+constexpr uint32_t kHashSettingsMenu            = 0x72417E17u; // joaat("settings_menu") — T1[9]
+constexpr uint32_t kHashProgress                = 0x40F57733u; // joaat("progress") — T1[25]
+constexpr uint32_t kHashHelpMenu                = 0xD18A333Eu; // joaat("help_menu") — T1[7]
+constexpr uint32_t kHashBrief                   = 0xB41757A6u; // joaat("brief") — T1[30]
+constexpr uint32_t kHashSocialMenu              = 0x96907BFCu; // joaat("social_menu") — T1[19]
+constexpr uint32_t kHashSaveLoadMenu            = 0xB16658E1u; // joaat("saveload_menu") — T1[6] (anim/tween only; excluded from PromptHoldTick!)
+constexpr uint32_t kHashLobbyMenu               = 0x8BFDEBA1u; // joaat("lobby_menu") — T1[26]
+constexpr uint32_t kHashSocialClubFeed          = 0x7B28CD27u; // joaat("social_club_feed") — T1[4]
+constexpr uint32_t kHashTaskLog                 = 0xB7B05AC4u; // joaat("task_log") — T1[23]
+// Verified hard-excluded screens (Table 1 belt-and-suspenders guards):
+constexpr uint32_t kHashAtmScreen               = 0x81B00DFBu; // joaat("atm") — T1[29]
+constexpr uint32_t kHashPhotoModeScreen         = 0x440059D3u; // joaat("photo_mode") — T1[32]
 
 // Verified struct offsets (1.0.2.1).
 constexpr size_t   kOffHudMgrEntries            = 0x20u; // const HudScreenEntry* sorted 16B entries
 constexpr size_t   kOffHudMgrCount              = 0x28u; // uint16_t entry count
 constexpr size_t   kOffHudItemSuppressed        = 0x20u; // uint16_t non-zero when suppressed
-constexpr size_t   kOffHudItemState             = 0x22u; // uint8_t (0=closed, 1=opening, 2=visible, 3=closing)
+constexpr size_t   kOffHudItemState             = 0x22u; // uint8_t (0=uninit, 1=closed/idle, 2=visible [0x05229600], >=2=active/closing [0x04E236F0])
 constexpr size_t   kOffAlertScreenActive        = 0x14u; // uint32_t non-zero when AlertScreen active
 constexpr size_t   kOffRepeatTable              = 0x70u; // uint32_t[4] {delay, interval, delay, interval}
 constexpr size_t   kOffPromptStartMs            = 0x28u; // uint32_t startMs
@@ -228,7 +241,7 @@ struct Config {
     std::atomic<bool>     speed_up_hud_fades{true};
     std::atomic<float>    ui_tween_scale{60.0f};
     std::atomic<uint32_t> loop_tween_max_frames{12u};
-    std::atomic<uint32_t> scaleform_fast_forward_steps{4u};
+    std::atomic<uint32_t> scaleform_fast_forward_steps{8u};
     std::atomic<bool>     instant_blur_timer{true};
     // Shop camera blend speedup (strictly shop_menu only)
     std::atomic<float>    shop_cam_blend_scale{0.0f};
@@ -457,7 +470,7 @@ void load_config(const std::wstring& ini_path)
     const bool     speed_fades    = GetPrivateProfileIntW(L"Animation", L"SpeedUpHudFades", 1, ini_path.c_str()) != 0;
     const float    tween_scale    = read_ini_float(ini_path, L"Animation", L"UiTweenScale", 60.0f, 1.0f, 120.0f);
     const uint32_t loop_max_f     = read_ini_u32(ini_path, L"Animation", L"LoopTweenMaxFrames", 12u, 2u, 60u);
-    const uint32_t sf_steps       = read_ini_u32(ini_path, L"Animation", L"ScaleformFastForwardSteps", 4u, 1u, 12u);
+    const uint32_t sf_steps       = read_ini_u32(ini_path, L"Animation", L"ScaleformFastForwardSteps", 8u, 1u, 24u);
     const bool     inst_blur      = GetPrivateProfileIntW(L"Animation", L"InstantBlurTimer", 1, ini_path.c_str()) != 0;
     const float    shop_cam_sc    = read_ini_float(ini_path, L"ShopCamera", L"ShopCamBlendScale", 0.0f, 0.0f, 1.0f);
     const uint32_t max_shop_cam   = read_ini_u32(ini_path, L"ShopCamera", L"MaxShopCamBlendMs", 0u, 0u, 1000u);
@@ -578,6 +591,8 @@ bool verify_signature(const char* name, uint64_t rva, std::span<const uint8_t> e
 
 // ---- BetterAtm coordination & live repeat-table sync ------------------------------------------
 
+bool is_hud_screen_visible(uint32_t screen_hash);
+
 bool poll_atm_active()
 {
     auto* fn = reinterpret_cast<BetterAtmActiveFn>(g_atm_active_fn.load(std::memory_order_acquire));
@@ -596,7 +611,8 @@ bool poll_atm_active()
             }
         }
     }
-    const bool active = fn ? fn() : false;
+    // Always exclude GTA VI's native ATM screen (0x81B00DFB = joaat("atm")) when visible (state==2).
+    const bool active = (fn && fn()) || is_hud_screen_visible(kHashAtmScreen);
     g_atm_ui_active.store(active, std::memory_order_relaxed);
     return active;
 }
@@ -699,6 +715,8 @@ bool is_in_cutscene_or_photo_mode()
         if ((photo_flags & 0x20u) != 0u)
             return true;
     }
+    if (is_hud_screen_visible(kHashPhotoModeScreen))
+        return true;
     return false;
 }
 
@@ -762,8 +780,8 @@ bool is_hud_screen_visible(uint32_t screen_hash)
     return g_hud_screen_visible(entries, count, screen_hash) != 0u;
 }
 
-// Catches opening (state=1), visible (state=2), and closing (state=3) frames on frame 0
-// so open/close/tab transitions are instant from the very first frame.
+// Matches engine HudScreenStateGe2 (0x0006E640 -> 0x04E236F0: cmp cl, 2; setae al):
+// state >= 2 (visible/active/closing) with suppressed == 0. State 1 is registered-idle/closed!
 bool is_hud_screen_active_or_transitioning(uint32_t screen_hash)
 {
     if (is_hud_screen_visible(screen_hash))
@@ -785,22 +803,39 @@ bool is_hud_screen_active_or_transitioning(uint32_t screen_hash)
         return false;
     const uint16_t suppressed = *reinterpret_cast<const uint16_t*>(item + kOffHudItemSuppressed);
     const uint8_t  state      = *reinterpret_cast<const uint8_t*>(item + kOffHudItemState);
-    return suppressed == 0u && (state == 1u || state == 2u || state == 3u);
+    return suppressed == 0u && state >= 2u;
 }
 
+// Safe non-destructive menu screens where short PromptHoldTick holds (<= MaxSafeHoldMs) may be shortened.
+// Intentionally excludes saveload_menu (0xB16658E1) so save overwrite/delete holds stay 100% vanilla.
 bool is_menu_or_shop_visible()
 {
     return is_hud_screen_visible(kHashPauseMenu) ||
            is_hud_screen_visible(kHashMapScreen) ||
-           is_hud_screen_visible(kHashShopMenu);
+           is_hud_screen_visible(kHashShopMenu) ||
+           is_hud_screen_visible(kHashSettingsMenu) ||
+           is_hud_screen_visible(kHashProgress) ||
+           is_hud_screen_visible(kHashHelpMenu) ||
+           is_hud_screen_visible(kHashBrief) ||
+           is_hud_screen_visible(kHashSocialMenu);
 }
 
+// All verified safe menu/map/shop/Pause sub-screens (states 1=opening, 2=visible, 3=closing).
 bool is_menu_screen_active()
 {
     return is_hud_screen_active_or_transitioning(kHashPauseMenu) ||
            is_hud_screen_active_or_transitioning(kHashMapScreen) ||
            is_hud_screen_active_or_transitioning(kHashShopMenu) ||
-           is_hud_screen_active_or_transitioning(kHashQuickSelect);
+           is_hud_screen_active_or_transitioning(kHashQuickSelect) ||
+           is_hud_screen_active_or_transitioning(kHashSettingsMenu) ||
+           is_hud_screen_active_or_transitioning(kHashProgress) ||
+           is_hud_screen_active_or_transitioning(kHashHelpMenu) ||
+           is_hud_screen_active_or_transitioning(kHashBrief) ||
+           is_hud_screen_active_or_transitioning(kHashSocialMenu) ||
+           is_hud_screen_active_or_transitioning(kHashSaveLoadMenu) ||
+           is_hud_screen_active_or_transitioning(kHashLobbyMenu) ||
+           is_hud_screen_active_or_transitioning(kHashSocialClubFeed) ||
+           is_hud_screen_active_or_transitioning(kHashTaskLog);
 }
 
 bool is_shop_menu_active()
@@ -998,9 +1033,13 @@ void __fastcall detour_scaleform_advance(void* obj, float dt_sec, uint8_t captur
         is_menu_screen_active()) {
         const uint32_t steps = g_cfg.scaleform_fast_forward_steps.load(std::memory_order_relaxed);
         if (steps > 1u) {
+            // 0x00590C90 clamps dt_sec via vminss to exact 1.0f / movieFPS. Passing step_dt >= 1.0f
+            // guarantees 1 full movie frame per sub-step (eliminating 0.5-frame under-stepping at 60 FPS
+            // on 30 FPS Scaleform movies) while preserving Scaleform's per-frame script invariant.
+            const float step_dt = std::max(dt_sec, 1.0f);
             tl_in_scaleform_substep = true;
             for (uint32_t i = 1u; i < steps; ++i) {
-                g_orig_scaleform_advance(obj, dt_sec, 0u);
+                g_orig_scaleform_advance(obj, step_dt, 0u);
             }
             tl_in_scaleform_substep = false;
             g_fast_scaleform_calls.fetch_add(1u, std::memory_order_relaxed);
@@ -1011,7 +1050,8 @@ void __fastcall detour_scaleform_advance(void* obj, float dt_sec, uint8_t captur
 }
 
 // ---- Hook 5: UiTimer_Start (RVA 0x022FD7B0) ---------------------------------------------------
-// Surgically shortens ONLY the 300ms menu backdrop blur/dim timer at base + 0x078AEF20 to 1ms.
+// Surgically shortens ONLY the 300ms menu backdrop blur/dim timer (*[base + 0x078AEF20]) to 1ms.
+// NOTE: base + 0x078AEF20 stores a pointer (UiBlurTimer**) to the timer object!
 
 void __fastcall detour_ui_timer_start(void* timer, int32_t duration_ms, int32_t p2, uint8_t p3, uint8_t dir)
 {
@@ -1019,13 +1059,16 @@ void __fastcall detour_ui_timer_start(void* timer, int32_t duration_ms, int32_t 
         return;
 
     if (g_image_base != 0 &&
-        timer == reinterpret_cast<void*>(g_image_base + kRvaUiScreenBlurTimer) &&
+        timer != nullptr &&
         g_cfg.enabled.load(std::memory_order_relaxed) &&
         g_cfg.instant_blur_timer.load(std::memory_order_relaxed) &&
         duration_ms > 1 &&
         !is_hard_excluded()) {
-        duration_ms = 1; // positive non-zero avoids division by zero in UiTimer_Start
-        g_instant_blur_starts.fetch_add(1u, std::memory_order_relaxed);
+        const void* blur_timer = *reinterpret_cast<void* const*>(g_image_base + kRvaUiScreenBlurTimer);
+        if (blur_timer != nullptr && timer == blur_timer) {
+            duration_ms = 1; // positive non-zero avoids division by zero in UiTimer_Start
+            g_instant_blur_starts.fetch_add(1u, std::memory_order_relaxed);
+        }
     }
 
     g_orig_ui_timer_start(timer, duration_ms, p2, p3, dir);
@@ -1381,7 +1424,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     if (!is_readable_range(g_image_base + kRvaHudMgrPtr, sizeof(void*)) ||
         !is_readable_range(g_image_base + kRvaAlertScreenMgrPtr, sizeof(void*)) ||
         !is_readable_range(g_image_base + kRvaPhotoModeFlags, sizeof(uint8_t)) ||
-        !is_readable_range(g_image_base + kRvaUiScreenBlurTimer, 0x20u)) {
+        !is_readable_range(g_image_base + kRvaUiScreenBlurTimer, sizeof(void*))) {
         log_line(VISE_LOG_WARN, true, "global HUD/alert/photo-mode/blur data RVAs unreadable — staying inert");
         rollback_registrations();
         return VISE_OK;

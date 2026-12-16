@@ -24,8 +24,8 @@ These mods and runtimes are maintained by their original authors and are **not**
 - **Tested version:** `v1.1.2` (use official `ExtendedShops-1.1.2.zip`, not the `.exe` installer)
 - **What it does:** Unlocks expanded clothing, NPC/locked styles, and barber/wardrobe shop items in-game.
 - **Recommended config (`bin/plugins/ExtendedShops.ini`):**
-  - `other_look_mods=1` (ensures smooth coexistence with Modmee Character Editor).
-  - For offline/quiet setups: `check_updates=0`, `auto_update=0`, `update_check_minutes=0`, `notifications=0`, `shop_notices=0`, `start_message=0`, `ready_message=0`, `remove_alert=0`, `setup_done=1`, and under `[Random]` set `pad_messages=0`.
+  - For clean Modmee coexistence with **zero** HUD cards/toasts on `v1.1.2`: set `other_look_mods=0`, `redress_after_load=0`, `body_fit=0`, and under `[Developer]` set `companion_look=0` (in `v1.1.2`, `other_look_mods=1` posts a HUD logo card that bypasses `notifications=0`).
+  - Also keep offline/quiet keys off: `check_updates=0`, `auto_update=0`, `update_check_minutes=0`, `notifications=0`, `shop_notices=0`, `start_message=0`, `ready_message=0`, `remove_alert=0`, `setup_done=1`, and under `[Random]` set `pad_messages=0`.
   - **Preserve on updates:** Always keep `bin/plugins/ExtendedShops/data/KeptStyles.txt` intact.
 
 ---

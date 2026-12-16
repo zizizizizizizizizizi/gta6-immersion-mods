@@ -1,6 +1,6 @@
 {
   "schema": "gta6-mod-pack.v1",
-  "pack_version": "2026.12.16.2",
+  "pack_version": "2026.12.16.3",
   "target_game_build": "1.0.2.1",
   "requires": {
     "runner": "skuza-oss/vodka",
@@ -159,28 +159,28 @@
       "id": "cutscene_photo_cam",
       "name": "Cutscene Photo Mode Free Camera",
       "type": "asi",
-      "version": "1.0.0",
+      "version": "2.0.0",
       "source": "src/cutscene_photo_cam/CutscenePhotoCam.cpp",
       "hotkeys": [
         "End"
       ],
       "save_safe": true,
-      "summary": "Unlocks full Photo Mode free/orbit camera movement and zoom during story cutscenes and scripted scenes (runtime-only, zero DX12 hooks, live End toggle).",
+      "summary": "Unlocks Photo Mode during story cutscenes, cinematics, and forced cameras while preserving the exact initial cinematic camera position, angle, and FOV (no zoom jump) and switching to natural camera-local free-cam movement (Left Stick + LT/RT or WASD + Q/E within a 60m radius, no distant character-pivot orbit). Normal gameplay Photo Mode untouched; live End toggle.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/CutscenePhotoCam.asi",
           "install_rel": "bin/plugins/CutscenePhotoCam.asi",
-          "sha256": "d1a9ac483bbae127f41a2b0b2ee76658f233881b5bf9b1b9ac78bba9e2eab741",
-          "size_bytes": 200704,
+          "sha256": "cd4ade2df19623c80d9a1f484eb6f39015e81c906f7a7b2b33944d2d1c6078e1",
+          "size_bytes": 251392,
           "preserve_if_exists": false
         },
         {
           "kind": "config",
           "pack_rel": "pack/bin/plugins/CutscenePhotoCam.ini",
           "install_rel": "bin/plugins/CutscenePhotoCam.ini",
-          "sha256": "83a64fbad3c2becdf96337d9d00d141ac2092b5fc684e28288434fc645bb19fc",
-          "size_bytes": 594,
+          "sha256": "8746429cfcbdd491cc424644e57ec60520e805c8c854e1958cd0bd638e689589",
+          "size_bytes": 1090,
           "preserve_if_exists": true
         }
       ]
@@ -219,28 +219,28 @@
       "id": "snappy_menus",
       "name": "Snappy / Fast Menus",
       "type": "asi",
-      "version": "2.0.0",
+      "version": "2.1.0",
       "source": "src/snappy_menus/SnappyMenus.cpp",
       "hotkeys": [
         "ScrollLock"
       ],
       "save_safe": true,
-      "summary": "Makes Pause menu open, Pause<->Map switches, weapon/gun-mod & clothing shop category transitions, menu blur, list scrolling, and short hold prompts snap near-instant (1-2 frames) via 10 UI/shop-camera hooks while strictly excluding loading/streaming fades, cutscenes, Photo Mode, player switches, alert popups, world QTEs, and long/destructive holds (live ScrollLock toggle; coordinates calmly with BetterAtm).",
+      "summary": "Makes Pause menu open (all 9 Pause sub-screens), Pause<->Map switches, shop category transitions, 1ms instant menu blur, Scaleform fast-forward (8 full frames/step), list scrolling, and short hold prompts snap genuinely instant while strictly excluding loading/streaming fades, cutscenes, Photo Mode, ATM screens, player switches, alert popups, world QTEs, and long/destructive holds (live ScrollLock toggle).",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/SnappyMenus.asi",
           "install_rel": "bin/plugins/SnappyMenus.asi",
-          "sha256": "0580d2b0aea0a09c44d9c2734ddcda36e6ebabdc370b6ee47d064c77a999e43f",
-          "size_bytes": 240640,
+          "sha256": "ab4a8fb8a4f7db5300d2690ca6c1c87fc807fed47731ac8cc752d6c6d6afb637",
+          "size_bytes": 241152,
           "preserve_if_exists": false
         },
         {
           "kind": "config",
           "pack_rel": "pack/bin/plugins/SnappyMenus.ini",
           "install_rel": "bin/plugins/SnappyMenus.ini",
-          "sha256": "ba3876ee86dd79269dd88a5be517c038fb2cf1e73a2d2028193b434f8b61c657",
-          "size_bytes": 1201,
+          "sha256": "2d72b0195c6bd104a2f0b09bdf4065679ee81e8790b869c13f1d62493d22e4ca",
+          "size_bytes": 1389,
           "preserve_if_exists": true
         }
       ]
@@ -249,29 +249,29 @@
       "id": "better_atm",
       "name": "Better ATM (Real-ATM Presets & Calm Stepper)",
       "type": "asi",
-      "version": "1.0.0",
+      "version": "2.0.0",
       "source": "src/better_atm/BetterAtm.cpp",
       "hotkeys": [
         "Backslash (\\)",
         "RB + D-Pad Up"
       ],
       "save_safe": true,
-      "summary": "Auto-opens a clean zero-DX12-hook real-ATM quick-preset bar ($500, $1,000, $5,000, $10,000, Max, Custom) when using an ATM (works on controller and keyboard), performs authentic Cash<->Bank transfers, and replaces the runaway $1->10,000+ stepper with a configurable $100/$500 minimum step and calm linear ramp.",
+      "summary": "Detects real GTA VI ATM screens & ViewModels (5 hooks) to auto-open a zero-DX12-hook real-ATM quick-preset bar ($500, $1,000, $5,000, $10,000, Max, Custom; controller + keyboard), executes authentic Cash<->Bank inventory transfers, and quantizes the vanilla ATM stepper to configurable $100/$500 minimum steps (never $1) with a calm linear ramp. Manual toggle: Backslash (\\) or RB + D-Pad Up.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/BetterAtm.asi",
           "install_rel": "bin/plugins/BetterAtm.asi",
-          "sha256": "e49a05ecbb60670b49b523628dec208c8441716bdd46e05ea4a44b1e0cf22e85",
-          "size_bytes": 224768,
+          "sha256": "ebfed842630a148ae16007ba769c19c1156a5f945933fe6b2e7184bfdfed5c1e",
+          "size_bytes": 241152,
           "preserve_if_exists": false
         },
         {
           "kind": "config",
           "pack_rel": "pack/bin/plugins/BetterAtm.ini",
           "install_rel": "bin/plugins/BetterAtm.ini",
-          "sha256": "19d525318ebafe933bacba8e407c1a625c7f503056dade9837d029ab029e964d",
-          "size_bytes": 1433,
+          "sha256": "7c292d99f8eee78309c315fa9468fd8d3099db4b2303e1329e855802e41a8468",
+          "size_bytes": 1733,
           "preserve_if_exists": true
         }
       ]

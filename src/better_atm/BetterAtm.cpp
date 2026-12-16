@@ -1,22 +1,31 @@
-// BetterAtm.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (v1.0.0)
+// BetterAtm.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (v2.0.0)
 //
 // Replaces the frustrating $1 / runaway-exponential vanilla ATM stepper with:
-//   1. Live vanilla ATM stepper taming via DataBinding_WriteIntImpl (RVA 0x01A5E1E0) +
-//      exported BetterAtm_IsAtmUiActive() / BetterAtm_GetAtmRepeatMs() coordination so
-//      SnappyMenus.asi applies a calm ATM repeat cadence whenever an ATM UI is active:
-//        - Configurable minimum discrete step (MinStepDollars = 100 or 500, never $1)
-//        - Calm, predictable 3-tier hold ramp instead of runaway exponential acceleration
+//   1. Real GTA VI Script-Object ViewModel + UIApp ATM Detection & In-Place Stepper Taming:
+//        - UIAPP_PushNav_Core   (RVA 0x02318FA0) + g_HudMgr scan (HudScreenObjVisible 0x05229570):
+//          detects ATM UIApp / HUD screen open/close (built-in JOAAT candidates + configurable
+//          AtmScreenHashes / AtmViewModelHashes + live ViewModel screen latching).
+//        - DB_RegisterObj       (RVA 0x059D4340): tracks GC-managed ViewModel objects registered
+//          by game scripts and correlates live Cash & Bank balances inside the ViewModel.
+//        - UI_NotifyField       (RVA 0x01517F10) + UI_NotifyFieldHash (RVA 0x044D1200):
+//          hooks GTA VI's actual UIEVENTS field-change path (instead of unused legacy RDR2
+//          flat-hash DataBinding alone), verifies GC heap bounds ([0x0ABCE178]), and quantizes
+//          vanilla ATM stepper amounts IN PLACE before notifying the UI so BOTH the display AND
+//          the script's commit variable use MinStepDollars ($100/$500, never $1) with a calm
+//          3-tier linear hold ramp.
+//        - DataBinding_WriteIntImpl (RVA 0x01A5E1E0): retained as clean legacy fallback.
+//        - Exports BetterAtm_IsAtmUiActive() / BetterAtm_GetAtmRepeatMs() so SnappyMenus.asi
+//          automatically switches UI repeat cadence to calm ATM timing (260/140 ms) for the
+//          entire ATM session with zero hook collision.
 //   2. Real-ATM style quick-preset bar ($500, $1,000, $5,000, $10,000, Max, plus calm Custom
 //      stepper) rendered in a crisp borderless WS_EX_LAYERED GDI DIB window (ZERO DX12
 //      swapchain hooks, zero NVIDIA Streamline/DLSS/Reflex interference):
-//        - Auto-opens when an ATM session is detected, or toggles anytime with
-//          collision-free Backslash (\) or controller RB + D-Pad Up (LB not held).
-//        - Full controller (D-Pad L/R, LB/RB, LT/RT, A, B) and keyboard (Left/Right, Tab,
-//          -/+, 1-5 quick keys, Enter, Esc) navigation.
+//        - Auto-opens when an ATM session is detected (respects manual dismissal per visit),
+//          or toggles anytime with Backslash (\) or controller RB + D-Pad Up (LB not held).
 //        - Executes Deposit (Cash -> Bank) and Withdraw (Bank -> Cash) on the main game thread
 //          using the game's 100% authentic inventory move pipeline:
 //            GetPlayerInv (0x02EDE700) + GetCurrencyQty (0x00B1EF00) + GetSlotDef (0x03338D40)
-//            + FindCurrencyStacks (0x02EC22C0) + Inventory_MoveItem (0x02ED6290)
+//            + FindCurrencyStacks (0x02EC22C0) + Inventory_MoveItem_Impl (0x02ED6290)
 //          moving currency_cash (0x7C407083) between Cash (0x96F2DE61) and Bank (0x545AA73A).
 //
 // Zero DX12 hooks, 100% save-safe (uses real inventory transactions only), clean shutdown.
@@ -46,11 +55,12 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 namespace {
 
 constexpr const char* kPluginName    = "BetterAtm";
-constexpr const char* kPluginVersion = "1.0.0";
+constexpr const char* kPluginVersion = "2.0.0";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 // Verified GTA VI 1.0.2.1 (game_scarlett_master.exe) PE identity.
@@ -58,18 +68,29 @@ constexpr uint32_t kExpectedCoffTimestamp = 0x6AF783D4u;
 constexpr uint64_t kExpectedImageSize     = 184995840ull; // 0x0B06D000
 
 // Verified hook & engine helper RVAs (1.0.2.1).
-constexpr uint64_t kRvaDataBindingWriteInt      = 0x01A5E1E0ull;
+constexpr uint64_t kRvaUiAppPushNavCore         = 0x02318FA0ull; // UIAPP_PushNav_Core (req+0x00 = nav_hash)
+constexpr uint64_t kRvaDbRegisterObj            = 0x059D4340ull; // DATABINDING::_REGISTER_OBJECT impl
+constexpr uint64_t kRvaUiNotifyField            = 0x01517F10ull; // UIEVENTS::_EVENTS_UI_NOTIFY_FIELD_CHANGED impl
+constexpr uint64_t kRvaUiNotifyFieldHash        = 0x044D1200ull; // UIEVENTS::_EVENTS_UI_NOTIFY_FIELD_CHANGED_BY_HASH impl
+constexpr uint64_t kRvaDataBindingWriteInt      = 0x01A5E1E0ull; // Legacy flat-hash DATABINDING::_DATABINDING_WRITE_DATA_INT impl
 constexpr uint64_t kRvaGetPlayerInv             = 0x02EDE700ull;
 constexpr uint64_t kRvaGetCurrencyQty           = 0x00B1EF00ull;
 constexpr uint64_t kRvaGetSlotDef               = 0x03338D40ull;
 constexpr uint64_t kRvaFindCurrencyStacks       = 0x02EC22C0ull;
 constexpr uint64_t kRvaInventoryMoveItemImpl    = 0x02ED6290ull;
+constexpr uint64_t kRvaGameFree                 = 0x04D9C130ull;
 constexpr uint64_t kRvaMoveRequestVtable        = 0x066246A0ull;
 constexpr uint64_t kRvaInvalidTxIdGlobal        = 0x0AB3CD80ull;
 constexpr uint64_t kRvaHudScreenVisible         = 0x000E87B0ull;
+constexpr uint64_t kRvaHudScreenObjVisible      = 0x05229570ull;
 constexpr uint64_t kRvaHudMgrPtr                = 0x0999ABD8ull;
 constexpr uint64_t kRvaAlertScreenMgrPtr        = 0x09E24DF8ull;
 constexpr uint64_t kRvaPhotoModeFlags           = 0x0A02CF1Cull;
+
+// Verified Script GC Heap globals (GC_FindObj 0x0133BDA0).
+constexpr uint64_t kRvaGcHeapBase               = 0x0ABCE178ull; // uint64_t gc_start
+constexpr uint64_t kRvaGcHeapPages              = 0x0ABCE180ull; // uint64_t pages (<< 16)
+constexpr uint64_t kRvaGcHeapExtra              = 0x0ABCE198ull; // uint64_t extra bytes
 
 // Verified currency & inventory slot hashes (1.0.2.1).
 constexpr uint32_t kHashCurrencyCash            = 0x7C407083u; // joaat("currency_cash")
@@ -77,10 +98,14 @@ constexpr uint32_t kHashSlotCash                = 0x96F2DE61u; // Wallet / Cash 
 constexpr uint32_t kHashSlotBank                = 0x545AA73Au; // Bank Account
 constexpr uint32_t kHashMoveReasonDefault       = 0xDFADCFB3u; // Standard inventory move reason
 
-// Verified HUD screen hashes (1.0.2.1).
-constexpr uint32_t kHashPauseMenu               = 0x01C46AD2u;
-constexpr uint32_t kHashMapScreen               = 0x8646B488u;
-constexpr uint32_t kHashShopMenu                = 0x4CE02008u;
+// Verified HUD screen hashes (1.0.2.1, authoritative Table 1 @ RVA 0x061B2990).
+constexpr uint32_t kHashAtmScreen               = 0x81B00DFBu; // joaat("atm") — T1[29]
+constexpr uint32_t kHashPhotoModeScreen         = 0x440059D3u; // joaat("photo_mode") — T1[32]
+constexpr uint32_t kHashPauseMenu               = 0x01C46AD2u; // joaat("pause_menu") — T1[1]
+constexpr uint32_t kHashMapScreen               = 0x8646B488u; // joaat("map") — T1[2]
+constexpr uint32_t kHashShopMenu                = 0x4CE02008u; // joaat("shop_menu") — T1[20]
+constexpr uint32_t kHashQuickSelect             = 0x2C790E9Cu; // joaat("hud_quick_select") — T1[0]
+constexpr uint32_t kHashCredits                 = 0xA053BDA2u; // joaat("credits")
 
 // Verified struct offsets (1.0.2.1).
 constexpr size_t   kOffHudMgrEntries            = 0x20u;
@@ -95,7 +120,23 @@ constexpr uint64_t kNatIsInitLoadingActive      = 0x24BA3073F323F757ull;
 constexpr uint64_t kNatIsScreenFadedOut         = 0x20D007B80AB8D37Full;
 constexpr uint64_t kNatIsPlayerSwitchInProgress = 0xAD6886E212DF34E0ull;
 
-// Exact 16-byte prologues verified against 1.0.2.1 game_scarlett_master.exe.
+// Exact prologues verified against 1.0.2.1 game_scarlett_master.exe.
+constexpr std::array<uint8_t, 16> kSigUiAppPushNavCore = {
+    0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x8B,
+    0x39, 0x48, 0x89, 0xCE, 0x89, 0xF9, 0xE8, 0xBD
+};
+constexpr std::array<uint8_t, 16> kSigDbRegisterObj = {
+    0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48,
+    0x83, 0xEC, 0x70, 0x89, 0x4C, 0x24, 0x2C, 0x85
+};
+constexpr std::array<uint8_t, 16> kSigUiNotifyField = {
+    0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48,
+    0x89, 0xCE, 0xE8, 0x21, 0xFB, 0x26, 0xFF, 0x48
+};
+constexpr std::array<uint8_t, 16> kSigUiNotifyFieldHash = {
+    0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89,
+    0xD6, 0x89, 0xCF, 0xE8, 0x30, 0x68, 0x2B, 0xFC
+};
 constexpr std::array<uint8_t, 16> kSigDataBindingWriteInt = {
     0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53,
     0x48, 0x83, 0xEC, 0x68, 0x4C, 0x8B, 0x3D, 0x7D
@@ -120,12 +161,26 @@ constexpr std::array<uint8_t, 16> kSigInventoryMoveItemImpl = {
     0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC,
     0x78, 0x48, 0x89, 0xD6, 0x48, 0x8D, 0x54, 0x24
 };
+constexpr std::array<uint8_t, 5> kSigGameFree = {
+    0xE9, 0x1B, 0x00, 0x00, 0x00
+};
 constexpr std::array<uint8_t, 16> kSigHudScreenVisible = {
     0x56, 0x66, 0x85, 0xD2, 0x74, 0x57, 0x0F, 0xB7,
     0xD2, 0x48, 0x89, 0xC8, 0x49, 0x89, 0xD1, 0x4D
 };
+constexpr std::array<uint8_t, 16> kSigHudScreenObjVisible = {
+    0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x01, 0x48,
+    0x8D, 0x15, 0xB2, 0xEE, 0xBC, 0xFF, 0x48, 0x8B
+};
 
-// Verified 0x38-byte stack entry written by FindCurrencyStacks (0x02EC22C0 / 0x02EC2CA0).
+struct HudScreenEntry {
+    uint32_t hash;
+    uint32_t pad;
+    void*    screen;
+};
+static_assert(sizeof(HudScreenEntry) == 16u);
+
+// Verified 0x38-byte stack entry written by FindCurrencyStacks (0x02EC22C0).
 struct alignas(8) CurrencyStackEntry {
     uint8_t  parent_guid[16];
     uint8_t  item_guid[16];
@@ -138,28 +193,29 @@ static_assert(sizeof(CurrencyStackEntry) == 0x38u);
 
 // Inline 4-slot small-vector expected by FindCurrencyStacks (0x02EC22C0).
 struct alignas(8) CurrencyStackVec {
-    uint32_t           capacity = 4u;
-    uint32_t           count    = 0u;
-    CurrencyStackEntry* data    = nullptr;
-    CurrencyStackEntry inline_buf[4]{};
+    uint32_t            capacity = 4u;
+    uint32_t            count    = 0u;
+    CurrencyStackEntry* data     = nullptr;
+    CurrencyStackEntry  inline_buf[4]{};
 };
 
-// Verified 0x48-byte MoveItemRequest passed to Inventory_MoveItem (0x02ED6290).
+// Verified 0x48-byte MoveItemRequest passed to Inventory_MoveItem_Impl (0x02ED6290).
+// Audit vs 0x03EA6630 (_INVENTORY_MOVE_INVENTORY_ITEM) & 0x02ED6FB0: +0x40 is 0.
 struct alignas(8) MoveItemRequest {
-    uint64_t vtable;            // +0x00: base + 0x066246A0
-    uint64_t unk08;             // +0x08: 0
-    uint32_t reason_hash;       // +0x10: 0xDFADCFB3
-    uint8_t  flag14;            // +0x14: 0
-    uint8_t  pad15[3];          // +0x15
-    uint8_t  src_guid[16];      // +0x18
+    uint64_t vtable;             // +0x00: base + 0x066246A0
+    uint64_t unk08;              // +0x08: 0
+    uint32_t reason_hash;        // +0x10: 0xDFADCFB3
+    uint8_t  flag14;             // +0x14: 0 (C++ callers) / 1 (script native)
+    uint8_t  pad15[3];           // +0x15
+    uint8_t  src_guid[16];       // +0x18
     uint8_t  dst_parent_guid[16];// +0x28
-    int64_t  quantity;          // +0x38
-    uint32_t item_id_hash;      // +0x40: 0x7C407083
-    uint32_t dst_slot_hash;     // +0x44: 0x545AA73A (Bank) or 0x96F2DE61 (Cash)
+    int64_t  quantity;           // +0x38
+    uint32_t reserved40;         // +0x40: 0 (verified unused in MoveItemTx, zeroed by 0x03EA6630)
+    uint32_t dst_slot_hash;      // +0x44: 0x545AA73A (Bank) or 0x96F2DE61 (Cash)
 };
 static_assert(sizeof(MoveItemRequest) == 0x48u);
 
-// Minimal XInput structs to avoid extra SDK import dependencies (works dynamically via loaded xinput DLL).
+// Minimal XInput structs (resolved dynamically via loaded xinput DLL).
 struct XInputGamepad {
     uint16_t wButtons;
     uint8_t  bLeftTrigger;
@@ -174,7 +230,6 @@ struct XInputState {
     XInputGamepad Gamepad;
 };
 constexpr uint16_t kPadDpadUp    = 0x0001u;
-constexpr uint16_t kPadDpadDown  = 0x0002u;
 constexpr uint16_t kPadDpadLeft  = 0x0004u;
 constexpr uint16_t kPadDpadRight = 0x0008u;
 constexpr uint16_t kPadLB        = 0x0100u;
@@ -183,6 +238,10 @@ constexpr uint16_t kPadA         = 0x1000u;
 constexpr uint16_t kPadB         = 0x2000u;
 
 using XInputGetStateFn      = uint32_t(WINAPI*)(uint32_t dwUserIndex, XInputState* pState);
+using UiAppPushNavCoreFn    = uint8_t(__fastcall*)(const void* req);
+using DbRegisterObjFn       = void(__fastcall*)(uint32_t vm_name_hash, void** pp_script_obj);
+using UiNotifyFieldFn       = void(__fastcall*)(void* field_ptr);
+using UiNotifyFieldHashFn   = void(__fastcall*)(uint32_t field_hash, void* obj_ptr);
 using DataBindingWriteIntFn = void(__fastcall*)(uint32_t entry_hash, int32_t value);
 using GetPlayerInvFn        = void*(__fastcall*)();
 using GetCurrencyQtyFn      = int64_t(__fastcall*)(void* inv, uint32_t item_hash, uint32_t slot_hash);
@@ -190,29 +249,77 @@ using GetSlotDefFn          = void*(__fastcall*)(uint32_t slot_hash);
 using FindCurrencyStacksFn  = uint8_t(__fastcall*)(void* inv, uint32_t item_hash, int64_t want_amount,
                                                    CurrencyStackVec* out_vec, void* slot_def, void* opt_ctx);
 using InventoryMoveItemFn   = void(__fastcall*)(void* inv, uint32_t* out_tx_id, const MoveItemRequest* req, uint8_t flags);
+using GameFreeFn            = void(__fastcall*)(void* ptr);
 using HudScreenVisibleFn    = uint8_t(__fastcall*)(const void* entries, uint16_t count, uint32_t screen_hash);
+using HudScreenObjVisibleFn = uint8_t(__fastcall*)(const void* screen_obj);
+
+constexpr uint32_t joaat_const(std::string_view s)
+{
+    uint32_t h = 0u;
+    for (char c : s) {
+        const unsigned char b = (c >= 'A' && c <= 'Z')
+            ? static_cast<unsigned char>(c - 'A' + 'a')
+            : static_cast<unsigned char>(c);
+        h += b;
+        h += (h << 10u);
+        h ^= (h >> 6u);
+    }
+    h += (h << 3u);
+    h ^= (h >> 11u);
+    h += (h << 15u);
+    return h;
+}
+
+// Built-in JOAAT ATM screen / UIApp / ViewModel name candidates (supplemented by live
+// Cash+Bank ViewModel correlation and configurable INI AtmScreenHashes / AtmViewModelHashes).
+constexpr std::array<uint32_t, 16> kBuiltinAtmHashes = {
+    joaat_const("atm"),
+    joaat_const("atm_menu"),
+    joaat_const("ui_atm"),
+    joaat_const("hud_atm"),
+    joaat_const("atm_screen"),
+    joaat_const("atm_ui"),
+    joaat_const("bank_atm"),
+    joaat_const("banking_atm"),
+    joaat_const("bank"),
+    joaat_const("bank_menu"),
+    joaat_const("banking"),
+    joaat_const("banking_menu"),
+    joaat_const("atm_viewmodel"),
+    joaat_const("atm_vm"),
+    joaat_const("bank_viewmodel"),
+    joaat_const("maze_bank"),
+};
 
 vise::Host    g_host{};
+vise_handle_t g_hook_push_nav{};
+vise_handle_t g_hook_db_reg_obj{};
+vise_handle_t g_hook_ui_notify_field{};
+vise_handle_t g_hook_ui_notify_field_hash{};
 vise_handle_t g_hook_db_write_int{};
 vise_handle_t g_tick_handle{};
 
-DataBindingWriteIntFn g_orig_db_write_int     = nullptr;
-GetPlayerInvFn        g_get_player_inv        = nullptr;
-GetCurrencyQtyFn      g_get_currency_qty      = nullptr;
-GetSlotDefFn          g_get_slot_def          = nullptr;
-FindCurrencyStacksFn  g_find_currency_stacks  = nullptr;
-InventoryMoveItemFn   g_inventory_move_item   = nullptr;
-HudScreenVisibleFn    g_hud_screen_visible    = nullptr;
-XInputGetStateFn      g_xinput_get_state      = nullptr;
+UiAppPushNavCoreFn    g_orig_push_nav              = nullptr;
+DbRegisterObjFn       g_orig_db_reg_obj            = nullptr;
+UiNotifyFieldFn       g_orig_ui_notify_field       = nullptr;
+UiNotifyFieldHashFn   g_orig_ui_notify_field_hash  = nullptr;
+DataBindingWriteIntFn g_orig_db_write_int          = nullptr;
+GetPlayerInvFn        g_get_player_inv             = nullptr;
+GetCurrencyQtyFn      g_get_currency_qty           = nullptr;
+GetSlotDefFn          g_get_slot_def               = nullptr;
+FindCurrencyStacksFn  g_find_currency_stacks       = nullptr;
+InventoryMoveItemFn   g_inventory_move_item        = nullptr;
+GameFreeFn            g_game_free                  = nullptr;
+HudScreenVisibleFn    g_hud_screen_visible         = nullptr;
+HudScreenObjVisibleFn g_hud_screen_obj_visible     = nullptr;
+XInputGetStateFn      g_xinput_get_state           = nullptr;
 
 uint64_t g_image_base = 0;
 uint64_t g_image_size = 0;
 
-constexpr std::array<int64_t, 5> kDefaultPresets = { 500, 1000, 5000, 10000, -1 }; // -1 == MAX
-
 struct Config {
     std::atomic<bool>     enabled{true};
-    std::atomic<int>      toggle_vk{VK_OEM_5}; // Backslash (\) — zero clash with F1-F12/Home/End/PgUp/PgDn/ScrollLock/Pause
+    std::atomic<int>      toggle_vk{VK_OEM_5}; // Backslash (\)
     std::atomic<bool>     pad_combo_enabled{true}; // RB + D-Pad Up (LB not held)
     std::atomic<bool>     auto_open_at_atm{true};
     std::atomic<bool>     tame_vanilla_stepper{true};
@@ -235,6 +342,11 @@ struct Config {
 
 Config g_cfg{};
 
+// Optional user-configured ATM hashes from INI ([Detection] AtmScreenHashes / AtmViewModelHashes).
+std::mutex            g_hash_mutex;
+std::vector<uint32_t> g_extra_atm_screen_hashes;
+std::vector<uint32_t> g_extra_atm_vm_hashes;
+
 // Live gameplay / ATM state.
 std::atomic<bool>     g_in_cutscene{false};
 std::atomic<bool>     g_in_photo_mode{false};
@@ -245,8 +357,13 @@ std::atomic<bool>     g_balances_valid{false};
 
 // ATM session state (exported via BetterAtm_IsAtmUiActive for SnappyMenus coordination).
 std::atomic<bool>     g_overlay_visible{false};
+std::atomic<bool>     g_overlay_was_auto_opened{false};
+std::atomic<bool>     g_user_dismissed_atm_bar{false};
 std::atomic<bool>     g_vanilla_atm_detected{false};
 std::atomic<uint64_t> g_last_atm_activity_ms{0u};
+std::atomic<uint32_t> g_latched_atm_screen_hash{0u};
+std::atomic<uint32_t> g_last_nav_hash{0u};
+std::atomic<uint64_t> g_last_nav_ms{0u};
 
 // Cached parent GUIDs for Cash & Bank slots (so depositing/withdrawing into a $0 slot works cleanly).
 std::mutex g_guid_mutex;
@@ -255,21 +372,44 @@ uint8_t    g_cash_parent_guid[16]{};
 bool       g_has_bank_parent = false;
 uint8_t    g_bank_parent_guid[16]{};
 
-// Vanilla DataBinding ATM stepper tracker.
+// Tracked registered GC-managed ViewModels (DB_RegisterObj 0x059D4340).
+struct TrackedVm {
+    uint32_t vm_hash    = 0u;
+    void*    obj_ptr    = nullptr;
+    uint64_t reg_ms     = 0u;
+    bool     is_atm     = false;
+    bool     logged     = false;
+};
+constexpr size_t kVmRingSize = 32u;
+std::mutex                           g_vm_mutex;
+std::array<TrackedVm, kVmRingSize>   g_vm_ring{};
+size_t                               g_vm_next = 0u;
+void*                                g_active_atm_vm_obj  = nullptr;
+uint32_t                             g_active_atm_vm_hash = 0u;
+
+// Tracked visible non-standard HUD screens in g_HudMgr (for session lifecycle & discovery logs).
+std::mutex            g_screen_mutex;
+std::vector<uint32_t> g_prev_visible_screens;
+std::vector<uint32_t> g_logged_seen_screens;
+std::vector<uint32_t> g_logged_seen_navs;
+
+// Vanilla ATM Stepper tracker (shared across UI_NotifyField GC pointers & legacy DataBinding hashes).
 struct StepperTrack {
-    uint32_t hash            = 0u;
-    int32_t  last_raw        = 0;
-    int32_t  last_out        = 0;
-    uint64_t last_ms         = 0u;
-    uint64_t hold_start_ms   = 0u;
-    int      last_dir        = 0;
+    uint64_t key              = 0u; // field_ptr address or (1ULL<<63)|entry_hash
+    int32_t  last_raw         = 0;
+    int32_t  last_out         = 0;
+    uint64_t last_ms          = 0u;
+    uint64_t hold_start_ms    = 0u;
+    int      last_dir         = 0;
     uint32_t consecutive_hits = 0u;
 };
-constexpr size_t kStepperTrackSlots = 16u;
-std::mutex                                     g_stepper_mutex;
-std::array<StepperTrack, kStepperTrackSlots>   g_stepper_slots{};
-uint64_t                                       g_last_balance_db_match_ms = 0u;
-uint32_t                                       g_active_stepper_hash      = 0u;
+constexpr size_t kStepperTrackSlots = 24u;
+std::mutex                                    g_stepper_mutex;
+std::array<StepperTrack, kStepperTrackSlots>  g_stepper_slots{};
+uint64_t                                      g_last_balance_db_match_ms = 0u;
+uint64_t                                      g_last_gc_balance_addr     = 0u;
+uint64_t                                      g_last_gc_balance_ms       = 0u;
+uint64_t                                      g_active_stepper_key       = 0u;
 
 // Pending transaction queued from UI/controller -> executed safely on main game thread!
 struct PendingTx {
@@ -307,6 +447,7 @@ bool     g_prev_kb_num[5]   = {};
 uint64_t g_custom_hold_start_ms = 0u;
 uint64_t g_custom_last_step_ms  = 0u;
 int      g_custom_hold_dir      = 0;
+uint64_t g_last_vm_scan_ms      = 0u;
 
 // Overlay thread & HWND.
 std::atomic<bool> g_stop_overlay{false};
@@ -317,6 +458,7 @@ std::thread       g_overlay_thread;
 std::atomic<uint64_t> g_tx_deposits{0u};
 std::atomic<uint64_t> g_tx_withdrawals{0u};
 std::atomic<uint64_t> g_stepper_quantized{0u};
+std::atomic<uint64_t> g_atm_sessions_detected{0u};
 
 std::mutex g_log_mutex;
 FILE*      g_log_file = nullptr;
@@ -432,6 +574,35 @@ int parse_vk_name(std::string_view raw, std::string& canonical_out)
     return VK_OEM_5;
 }
 
+std::vector<uint32_t> parse_hash_list(const std::wstring& ini_path, const wchar_t* section, const wchar_t* key)
+{
+    wchar_t buf[512] = {};
+    GetPrivateProfileStringW(section, key, L"", buf, static_cast<DWORD>(std::size(buf)), ini_path.c_str());
+    char utf8[512] = {};
+    WideCharToMultiByte(CP_UTF8, 0, buf, -1, utf8, static_cast<int>(sizeof(utf8) - 1), nullptr, nullptr);
+
+    std::vector<uint32_t> out;
+    std::string_view sv(utf8);
+    while (!sv.empty()) {
+        const size_t sep = sv.find_first_of(",; ");
+        std::string_view tok = (sep == std::string_view::npos) ? sv : sv.substr(0, sep);
+        sv = (sep == std::string_view::npos) ? std::string_view{} : sv.substr(sep + 1);
+        const std::string t = trim_upper(tok);
+        if (t.empty())
+            continue;
+        if (t.size() > 2 && t[0] == '0' && t[1] == 'X') {
+            char* endp = nullptr;
+            const unsigned long h = std::strtoul(t.c_str() + 2, &endp, 16);
+            if (endp && *endp == '\0' && h != 0u) {
+                out.push_back(static_cast<uint32_t>(h));
+            }
+        } else {
+            out.push_back(joaat_const(tok));
+        }
+    }
+    return out;
+}
+
 int32_t read_ini_i32(const std::wstring& ini_path, const wchar_t* section,
                      const wchar_t* key, int32_t def_val, int32_t min_val, int32_t max_val)
 {
@@ -460,6 +631,14 @@ void load_config(const std::wstring& ini_path)
     const int64_t  p1             = read_ini_i32(ini_path, L"Presets", L"Preset2", 1000, 50, 1000000);
     const int64_t  p2             = read_ini_i32(ini_path, L"Presets", L"Preset3", 5000, 50, 1000000);
     const int64_t  p3             = read_ini_i32(ini_path, L"Presets", L"Preset4", 10000, 50, 1000000);
+
+    auto extra_screens = parse_hash_list(ini_path, L"Detection", L"AtmScreenHashes");
+    auto extra_vms     = parse_hash_list(ini_path, L"Detection", L"AtmViewModelHashes");
+    {
+        std::lock_guard<std::mutex> lock(g_hash_mutex);
+        g_extra_atm_screen_hashes = std::move(extra_screens);
+        g_extra_atm_vm_hashes     = std::move(extra_vms);
+    }
 
     wchar_t key_w[64] = {};
     GetPrivateProfileStringW(L"General", L"ToggleKey", L"BACKSLASH", key_w, static_cast<DWORD>(std::size(key_w)), ini_path.c_str());
@@ -502,7 +681,7 @@ void load_config(const std::wstring& ini_path)
              debug_log ? 1 : 0);
 }
 
-// ---- Memory & signature verification ----------------------------------------------------------
+// ---- Memory, GC heap & signature verification -------------------------------------------------
 
 bool is_readable_range(uint64_t addr, size_t len)
 {
@@ -539,6 +718,32 @@ bool is_readable_range(uint64_t addr, size_t len)
     return true;
 }
 
+bool get_gc_heap_bounds(uint64_t& out_start, uint64_t& out_end)
+{
+    if (g_image_base == 0)
+        return false;
+    const uint64_t start = *reinterpret_cast<const uint64_t*>(g_image_base + kRvaGcHeapBase);
+    const uint64_t pages = *reinterpret_cast<const uint64_t*>(g_image_base + kRvaGcHeapPages);
+    const uint64_t extra = *reinterpret_cast<const uint64_t*>(g_image_base + kRvaGcHeapExtra);
+    if (start < 0x10000ull || (pages == 0u && extra == 0u))
+        return false;
+    const uint64_t end = start + (pages << 16u) + extra;
+    if (end <= start)
+        return false;
+    out_start = start;
+    out_end   = end;
+    return true;
+}
+
+bool is_in_gc_heap(const void* ptr, size_t len)
+{
+    const uint64_t addr = reinterpret_cast<uint64_t>(ptr);
+    uint64_t gs = 0u, ge = 0u;
+    if (!get_gc_heap_bounds(gs, ge))
+        return false;
+    return addr >= gs && addr + len <= ge && addr + len > addr;
+}
+
 bool verify_signature(const char* name, uint64_t rva, std::span<const uint8_t> expected)
 {
     if (rva >= g_image_size || expected.size() > g_image_size - rva) {
@@ -566,7 +771,7 @@ bool verify_signature(const char* name, uint64_t rva, std::span<const uint8_t> e
     return true;
 }
 
-// ---- Game state & HUD checks ------------------------------------------------------------------
+// ---- Game state, HUD screen scan & ATM session lifecycle --------------------------------------
 
 bool is_hud_screen_visible(uint32_t screen_hash)
 {
@@ -582,6 +787,13 @@ bool is_hud_screen_visible(uint32_t screen_hash)
     return g_hud_screen_visible(entries, count, screen_hash) != 0u;
 }
 
+// Uses the game's exact HudScreenVisible (0x000E87B0 -> state==2, suppressed==0, channel active).
+// State 1 is registered-idle/closed (verified at 0x05229600 & 0x04E236F0) and must NEVER match!
+bool is_atm_hud_screen_active()
+{
+    return is_hud_screen_visible(kHashAtmScreen);
+}
+
 bool is_alert_screen_active()
 {
     if (g_image_base == 0)
@@ -592,7 +804,9 @@ bool is_alert_screen_active()
     return *reinterpret_cast<const uint32_t*>(alert_mgr + kOffAlertScreenActive) != 0u;
 }
 
-bool is_blocked_state()
+// Hard blocks where ATM UI / bar must NEVER be active.
+// Intentionally does NOT block on shop_menu (0x4CE02008) in case ATM shares a shop/kiosk HUD screen.
+bool is_hard_blocked_state()
 {
     if (g_in_cutscene.load(std::memory_order_relaxed) ||
         g_in_photo_mode.load(std::memory_order_relaxed) ||
@@ -607,7 +821,151 @@ bool is_blocked_state()
     }
     return is_hud_screen_visible(kHashPauseMenu) ||
            is_hud_screen_visible(kHashMapScreen) ||
-           is_hud_screen_visible(kHashShopMenu);
+           is_hud_screen_visible(kHashPhotoModeScreen) ||
+           is_hud_screen_visible(kHashCredits);
+}
+
+bool is_known_atm_hash(uint32_t hash, bool check_vm_list)
+{
+    if (hash == 0u)
+        return false;
+    for (uint32_t h : kBuiltinAtmHashes) {
+        if (h == hash)
+            return true;
+    }
+    std::lock_guard<std::mutex> lock(g_hash_mutex);
+    const auto& vec = check_vm_list ? g_extra_atm_vm_hashes : g_extra_atm_screen_hashes;
+    for (uint32_t h : vec) {
+        if (h == hash)
+            return true;
+    }
+    return false;
+}
+
+bool is_standard_non_atm_screen(uint32_t h)
+{
+    return h == kHashPauseMenu || h == kHashMapScreen || h == kHashQuickSelect || h == kHashCredits;
+}
+
+std::vector<uint32_t> enumerate_visible_hud_screens()
+{
+    std::vector<uint32_t> out;
+    if (!g_hud_screen_obj_visible || g_image_base == 0)
+        return out;
+    const auto* hud_mgr = *reinterpret_cast<const uint8_t* const*>(g_image_base + kRvaHudMgrPtr);
+    if (!hud_mgr)
+        return out;
+    const auto* entries = *reinterpret_cast<const HudScreenEntry* const*>(hud_mgr + kOffHudMgrEntries);
+    const uint16_t count = *reinterpret_cast<const uint16_t*>(hud_mgr + kOffHudMgrCount);
+    if (!entries || count == 0u || count > 2048u)
+        return out;
+    for (uint16_t i = 0; i < count; ++i) {
+        if (entries[i].screen && g_hud_screen_obj_visible(entries[i].screen) != 0u) {
+            out.push_back(entries[i].hash);
+        }
+    }
+    return out;
+}
+
+void trigger_atm_session_detected(const char* source, uint32_t screen_or_vm_hash)
+{
+    const uint64_t now = GetTickCount64();
+    g_last_atm_activity_ms.store(now, std::memory_order_relaxed);
+    const bool was_active = g_vanilla_atm_detected.exchange(true, std::memory_order_relaxed);
+
+    // If a non-Pause/non-Map/non-QuickSelect HUD screen is visible right now, latch it
+    // so we know the exact frame the player exits the ATM!
+    if (g_latched_atm_screen_hash.load(std::memory_order_relaxed) == 0u) {
+        auto vis = enumerate_visible_hud_screens();
+        for (uint32_t sh : vis) {
+            if (!is_standard_non_atm_screen(sh)) {
+                g_latched_atm_screen_hash.store(sh, std::memory_order_relaxed);
+                break;
+            }
+        }
+    }
+
+    if (!was_active) {
+        const uint64_t sess = g_atm_sessions_detected.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        log_line(VISE_LOG_INFO, g_cfg.debug_log.load(std::memory_order_relaxed),
+                 "ATM session #%llu detected via %s (hash=0x%08X latchedScreen=0x%08X lastNav=0x%08X cash=$%lld bank=$%lld)",
+                 static_cast<unsigned long long>(sess),
+                 source,
+                 screen_or_vm_hash,
+                 g_latched_atm_screen_hash.load(std::memory_order_relaxed),
+                 g_last_nav_hash.load(std::memory_order_relaxed),
+                 static_cast<long long>(g_cash_balance.load(std::memory_order_relaxed)),
+                 static_cast<long long>(g_bank_balance.load(std::memory_order_relaxed)));
+    }
+
+    if (g_cfg.auto_open_at_atm.load(std::memory_order_relaxed) &&
+        !g_user_dismissed_atm_bar.load(std::memory_order_relaxed) &&
+        !g_overlay_visible.load(std::memory_order_relaxed)) {
+        g_overlay_was_auto_opened.store(true, std::memory_order_relaxed);
+        g_overlay_visible.store(true, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lock(g_ui_mutex);
+        g_ui.dirty = true;
+    }
+}
+
+void end_atm_session(const char* reason)
+{
+    if (!g_vanilla_atm_detected.exchange(false, std::memory_order_relaxed))
+        return;
+
+    const uint32_t old_screen = g_latched_atm_screen_hash.exchange(0u, std::memory_order_relaxed);
+    g_user_dismissed_atm_bar.store(false, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(g_vm_mutex);
+        g_active_atm_vm_obj  = nullptr;
+        g_active_atm_vm_hash = 0u;
+    }
+
+    if (g_overlay_was_auto_opened.exchange(false, std::memory_order_relaxed)) {
+        g_overlay_visible.store(false, std::memory_order_relaxed);
+    }
+
+    log_line(VISE_LOG_INFO, g_cfg.debug_log.load(std::memory_order_relaxed),
+             "ATM session ended (%s, screen=0x%08X)", reason, old_screen);
+}
+
+// Inspects a GC script ViewModel object [obj .. obj+scan_bytes) for live Cash & Bank balances.
+struct BalanceMatch {
+    bool has_cash = false;
+    bool has_bank = false;
+};
+
+BalanceMatch scan_gc_region_for_balances(uint64_t start_addr, size_t scan_bytes, int64_t cash, int64_t bank)
+{
+    BalanceMatch m{};
+    uint64_t gs = 0u, ge = 0u;
+    if (!get_gc_heap_bounds(gs, ge))
+        return m;
+    if (start_addr < gs)
+        start_addr = gs;
+    const uint64_t end_addr = std::min(start_addr + scan_bytes, ge);
+    if (end_addr <= start_addr + 8u)
+        return m;
+
+    // Align to 4 bytes and scan int32 / int64 values matching non-zero Cash or Bank balance.
+    const uint64_t aligned = (start_addr + 3u) & ~3ull;
+    for (uint64_t p = aligned; p + 4u <= end_addr; p += 4u) {
+        const int32_t v32 = *reinterpret_cast<const int32_t*>(p);
+        if (cash > 0 && static_cast<int64_t>(v32) == cash)
+            m.has_cash = true;
+        if (bank > 0 && static_cast<int64_t>(v32) == bank)
+            m.has_bank = true;
+        if ((p & 7u) == 0u && p + 8u <= end_addr) {
+            const int64_t v64 = *reinterpret_cast<const int64_t*>(p);
+            if (cash > 0 && v64 == cash)
+                m.has_cash = true;
+            if (bank > 0 && v64 == bank)
+                m.has_bank = true;
+        }
+        if (m.has_cash && m.has_bank)
+            break;
+    }
+    return m;
 }
 
 HWND find_game_window()
@@ -644,6 +1002,15 @@ void resolve_xinput()
 
 // ---- Authentic Inventory Balance & Transfer Engine (Main Thread Only!) ------------------------
 
+void free_stack_vec(CurrencyStackVec& vec)
+{
+    if (vec.data != nullptr && vec.data != vec.inline_buf && g_game_free != nullptr) {
+        g_game_free(vec.data);
+    }
+    vec.data  = vec.inline_buf;
+    vec.count = 0u;
+}
+
 void refresh_balances_and_parents_main_thread()
 {
     if (!g_get_player_inv || !g_get_currency_qty)
@@ -659,7 +1026,13 @@ void refresh_balances_and_parents_main_thread()
     const int64_t bank = g_get_currency_qty(inv, kHashCurrencyCash, kHashSlotBank);
     const int64_t prev_cash = g_cash_balance.exchange(cash, std::memory_order_relaxed);
     const int64_t prev_bank = g_bank_balance.exchange(bank, std::memory_order_relaxed);
-    g_balances_valid.store(true, std::memory_order_relaxed);
+    const bool was_valid = g_balances_valid.exchange(true, std::memory_order_relaxed);
+
+    if (!was_valid) {
+        log_line(VISE_LOG_INFO, g_cfg.debug_log.load(std::memory_order_relaxed),
+                 "initial player inventory resolved: inv=0x%p Cash=$%lld Bank=$%lld",
+                 inv, static_cast<long long>(cash), static_cast<long long>(bank));
+    }
 
     if (cash != prev_cash || bank != prev_bank) {
         std::lock_guard<std::mutex> lock(g_ui_mutex);
@@ -694,6 +1067,7 @@ void refresh_balances_and_parents_main_thread()
                     g_has_bank_parent = true;
                 }
             }
+            free_stack_vec(vec);
         };
         if (need_cash) cache_parent(kHashSlotCash, true);
         if (need_bank) cache_parent(kHashSlotBank, false);
@@ -735,7 +1109,7 @@ bool execute_atm_transfer_main_thread(bool deposit, int64_t requested_amount)
         return false;
     }
 
-    if (is_blocked_state()) {
+    if (is_hard_blocked_state()) {
         set_ui_status("Unavailable right now", true);
         return false;
     }
@@ -755,7 +1129,7 @@ bool execute_atm_transfer_main_thread(bool deposit, int64_t requested_amount)
         return false;
     }
 
-    int64_t amount = (requested_amount < 0) ? avail : std::min(requested_amount, avail);
+    const int64_t amount = (requested_amount < 0) ? avail : std::min(requested_amount, avail);
     if (amount <= 0) {
         set_ui_status("Invalid amount", true);
         return false;
@@ -775,12 +1149,12 @@ bool execute_atm_transfer_main_thread(bool deposit, int64_t requested_amount)
 
     if (g_find_currency_stacks(inv, kHashCurrencyCash, amount, &src_vec, src_def, nullptr) == 0u ||
         src_vec.count == 0u || !src_vec.data) {
+        free_stack_vec(src_vec);
         set_ui_status("No transferable currency stack found", true);
         return false;
     }
 
-    // Resolve destination container GUID: prefer live destination slot parent, fallback to cached
-    // destination parent, and finally source parent container GUID (shared player inventory root).
+    // Resolve destination container GUID: live destination slot parent -> cached -> source parent root.
     uint8_t dst_parent[16]{};
     bool have_dst_parent = false;
     {
@@ -793,6 +1167,7 @@ bool execute_atm_transfer_main_thread(bool deposit, int64_t requested_amount)
             std::memcpy(dst_parent, dst_vec.data[0].parent_guid, 16u);
             have_dst_parent = true;
         }
+        free_stack_vec(dst_vec);
     }
     if (!have_dst_parent) {
         std::lock_guard<std::mutex> lock(g_guid_mutex);
@@ -824,16 +1199,22 @@ bool execute_atm_transfer_main_thread(bool deposit, int64_t requested_amount)
         std::memcpy(req.src_guid, e.item_guid, 16u);
         std::memcpy(req.dst_parent_guid, dst_parent, 16u);
         req.quantity      = e.take_amount;
-        req.item_id_hash  = kHashCurrencyCash;
+        req.reserved40    = 0u; // matches _INVENTORY_MOVE_INVENTORY_ITEM (0x03EA6630)
         req.dst_slot_hash = dst_slot;
 
         uint32_t out_tx = invalid_tx;
         g_inventory_move_item(inv, &out_tx, &req, 2u);
+        if (out_tx == invalid_tx) {
+            // Fallback to exact script-native flags (flag14=1, flags=0) if immediate mode rejected.
+            req.flag14 = 1u;
+            g_inventory_move_item(inv, &out_tx, &req, 0u);
+        }
         if (out_tx != invalid_tx) {
             moved_total += e.take_amount;
         }
     }
 
+    free_stack_vec(src_vec);
     refresh_balances_and_parents_main_thread();
 
     if (moved_total > 0) {
@@ -844,7 +1225,7 @@ bool execute_atm_transfer_main_thread(bool deposit, int64_t requested_amount)
             g_tx_withdrawals.fetch_add(1u, std::memory_order_relaxed);
             set_ui_status("Withdrew " + format_dollars(moved_total) + " -> Cash", false);
         }
-        log_line(VISE_LOG_INFO, g_cfg.debug_log.load(std::memory_order_relaxed),
+        log_line(VISE_LOG_INFO, true,
                  "%s %s succeeded (Cash=%s Bank=%s)",
                  deposit ? "Deposit" : "Withdraw",
                  format_dollars(moved_total).c_str(),
@@ -859,9 +1240,7 @@ bool execute_atm_transfer_main_thread(bool deposit, int64_t requested_amount)
     return false;
 }
 
-// ---- Hook 1: DataBinding_WriteIntImpl (RVA 0x01A5E1E0) ----------------------------------------
-// Detects live vanilla ATM balance/stepper updates and replaces $1 / runaway exponential
-// stepping with configurable MinStepDollars + calm linear 3-tier hold ramp.
+// ---- Shared Calm Stepper Quantizer ------------------------------------------------------------
 
 int32_t compute_calm_step_dollars(uint64_t hold_ms)
 {
@@ -874,6 +1253,335 @@ int32_t compute_calm_step_dollars(uint64_t hold_ms)
     return g_cfg.min_step_dollars.load(std::memory_order_relaxed);
 }
 
+// Evaluates a candidate stepper value update for `track_key`. Returns true if `value_io` was
+// quantized (caller should write `value_io` back to the ViewModel field / DataBinding arg).
+bool process_stepper_candidate(uint64_t track_key, int32_t& value_io, int64_t max_bal,
+                               const char* source_tag, uint32_t log_hash)
+{
+    if (max_bal <= 0 || value_io < 0 || static_cast<int64_t>(value_io) > max_bal)
+        return false;
+
+    const uint64_t now = GetTickCount64();
+    std::lock_guard<std::mutex> lock(g_stepper_mutex);
+
+    StepperTrack* slot = nullptr;
+    StepperTrack* oldest = &g_stepper_slots[0];
+    for (auto& s : g_stepper_slots) {
+        if (s.key == track_key) {
+            slot = &s;
+            break;
+        }
+        if (s.key == 0u || s.last_ms < oldest->last_ms) {
+            oldest = &s;
+        }
+    }
+
+    if (!slot) {
+        *oldest = StepperTrack{ track_key, value_io, value_io, now, 0u, 0, 0u };
+        return false;
+    }
+
+    // Notice: if we mutated the field in place on the previous tick, the game script may add +1
+    // on top of our last_out (value_io - slot->last_out == ±1) OR overwrite from its own raw counter
+    // (value_io - slot->last_raw == ±1..50). Check BOTH!
+    const int32_t delta_out = value_io - slot->last_out;
+    const int32_t delta_raw = value_io - slot->last_raw;
+    const int32_t delta = (delta_out != 0 && std::abs(delta_out) <= std::abs(delta_raw))
+        ? delta_out : delta_raw;
+    const uint64_t dt_ms = now - slot->last_ms;
+    const int dir = (delta > 0) ? 1 : ((delta < 0) ? -1 : 0);
+
+    const bool looks_like_stepper =
+        dir != 0 &&
+        dt_ms <= 750u &&
+        (std::abs(delta) <= 50 ||
+         track_key == g_active_stepper_key ||
+         (slot->consecutive_hits >= 2u && dir == slot->last_dir));
+
+    if (!looks_like_stepper) {
+        slot->last_raw = value_io;
+        slot->last_out = value_io;
+        slot->last_ms  = now;
+        slot->last_dir = 0;
+        slot->consecutive_hits = 0u;
+        return false;
+    }
+
+    if (slot->last_dir != dir || dt_ms > 500u) {
+        slot->hold_start_ms = now;
+        slot->consecutive_hits = 1u;
+    } else {
+        ++slot->consecutive_hits;
+    }
+    slot->last_dir = dir;
+    slot->last_ms  = now;
+    slot->last_raw = value_io;
+
+    // Quantize immediately on the 1st small step if ATM is already detected, or on the 2nd consecutive hit.
+    const bool atm_already = g_vanilla_atm_detected.load(std::memory_order_relaxed);
+    if (!atm_already && slot->consecutive_hits < 2u && track_key != g_active_stepper_key) {
+        slot->last_out = value_io;
+        return false;
+    }
+
+    g_active_stepper_key = track_key;
+    const int32_t step = compute_calm_step_dollars(now - slot->hold_start_ms);
+    int64_t next_val = static_cast<int64_t>(slot->last_out) + static_cast<int64_t>(dir) * step;
+    if (next_val > 0 && next_val < max_bal && step > 0) {
+        next_val = (next_val / step) * step;
+        if (next_val == slot->last_out) {
+            next_val += static_cast<int64_t>(dir) * step;
+        }
+    }
+    next_val = std::clamp<int64_t>(next_val, 0, max_bal);
+    const int32_t prev_raw = value_io;
+    slot->last_out = static_cast<int32_t>(next_val);
+    value_io = slot->last_out;
+
+    const uint64_t qn = g_stepper_quantized.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    if (qn == 1u || g_cfg.debug_log.load(std::memory_order_relaxed)) {
+        log_line(VISE_LOG_INFO, g_cfg.debug_log.load(std::memory_order_relaxed),
+                 "stepper quantized #%llu via %s (key=0x%llX hash=0x%08X): raw=$%d -> calm=$%d (step=$%d)",
+                 static_cast<unsigned long long>(qn), source_tag,
+                 static_cast<unsigned long long>(track_key), log_hash,
+                 prev_raw, value_io, step);
+    }
+
+    trigger_atm_session_detected(source_tag, log_hash);
+    return true;
+}
+
+// ---- Hook 1: UIAPP_PushNav_Core (RVA 0x02318FA0) ----------------------------------------------
+
+uint8_t __fastcall detour_push_nav(const void* req)
+{
+    uint32_t nav_hash = 0u;
+    if (req && is_readable_range(reinterpret_cast<uint64_t>(req), sizeof(uint32_t))) {
+        nav_hash = *reinterpret_cast<const uint32_t*>(req);
+    }
+
+    const uint8_t res = g_orig_push_nav ? g_orig_push_nav(req) : 0u;
+
+    if (nav_hash != 0u && g_cfg.enabled.load(std::memory_order_relaxed) && !is_hard_blocked_state()) {
+        const uint64_t now = GetTickCount64();
+        g_last_nav_hash.store(nav_hash, std::memory_order_relaxed);
+        g_last_nav_ms.store(now, std::memory_order_relaxed);
+
+        if (is_known_atm_hash(nav_hash, false)) {
+            trigger_atm_session_detected("UIAPP_PushNav_Core", nav_hash);
+        } else if (!is_standard_non_atm_screen(nav_hash) && g_cfg.debug_log.load(std::memory_order_relaxed)) {
+            bool log_it = false;
+            {
+                std::lock_guard<std::mutex> lock(g_screen_mutex);
+                if (std::find(g_logged_seen_navs.begin(), g_logged_seen_navs.end(), nav_hash) == g_logged_seen_navs.end() &&
+                    g_logged_seen_navs.size() < 64u) {
+                    g_logged_seen_navs.push_back(nav_hash);
+                    log_it = true;
+                }
+            }
+            if (log_it) {
+                log_line(VISE_LOG_DEBUG, false, "observed UIApp nav_hash=0x%08X (res=%u)", nav_hash, res);
+            }
+        }
+    }
+
+    return res;
+}
+
+// ---- Hook 2: DB_RegisterObj (RVA 0x059D4340) --------------------------------------------------
+
+void __fastcall detour_db_register_obj(uint32_t vm_name_hash, void** pp_script_obj)
+{
+    if (g_orig_db_reg_obj) {
+        g_orig_db_reg_obj(vm_name_hash, pp_script_obj);
+    }
+
+    if (!g_cfg.enabled.load(std::memory_order_relaxed) || !pp_script_obj || is_hard_blocked_state())
+        return;
+
+    void* obj = *pp_script_obj;
+    if (!obj || !is_in_gc_heap(obj, 0x20u))
+        return;
+
+    const uint64_t now = GetTickCount64();
+    bool matched_atm = is_known_atm_hash(vm_name_hash, true);
+
+    if (!matched_atm && g_balances_valid.load(std::memory_order_relaxed)) {
+        const int64_t cash = g_cash_balance.load(std::memory_order_relaxed);
+        const int64_t bank = g_bank_balance.load(std::memory_order_relaxed);
+        const BalanceMatch bm = scan_gc_region_for_balances(reinterpret_cast<uint64_t>(obj), 0x200u, cash, bank);
+        if (bm.has_cash && bm.has_bank && cash > 0 && bank > 0 && cash != bank) {
+            matched_atm = true;
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_vm_mutex);
+        bool updated = false;
+        for (auto& e : g_vm_ring) {
+            if (e.obj_ptr == obj) {
+                e.vm_hash = vm_name_hash;
+                e.reg_ms  = now;
+                if (matched_atm) e.is_atm = true;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated) {
+            g_vm_ring[g_vm_next] = TrackedVm{ vm_name_hash, obj, now, matched_atm, false };
+            g_vm_next = (g_vm_next + 1u) % kVmRingSize;
+        }
+        if (matched_atm) {
+            g_active_atm_vm_obj  = obj;
+            g_active_atm_vm_hash = vm_name_hash;
+        }
+    }
+
+    if (matched_atm) {
+        trigger_atm_session_detected("DB_RegisterObj", vm_name_hash);
+    } else if (g_cfg.debug_log.load(std::memory_order_relaxed)) {
+        log_line(VISE_LOG_DEBUG, false, "DB_RegisterObj vm_hash=0x%08X obj=0x%p", vm_name_hash, obj);
+    }
+}
+
+// ---- Hook 3: UI_NotifyField (RVA 0x01517F10) --------------------------------------------------
+// Real GTA VI script ViewModel field-change path! Quantizes ATM stepper fields IN PLACE before
+// forwarding to the engine so both the UI display and the script's commit value stay calm.
+
+void __fastcall detour_ui_notify_field(void* field_ptr)
+{
+    if (!g_orig_ui_notify_field)
+        return;
+
+    if (field_ptr != nullptr &&
+        g_cfg.enabled.load(std::memory_order_relaxed) &&
+        g_cfg.tame_vanilla_stepper.load(std::memory_order_relaxed) &&
+        g_balances_valid.load(std::memory_order_relaxed) &&
+        !is_hard_blocked_state() &&
+        is_in_gc_heap(field_ptr, sizeof(int32_t))) {
+        const uint64_t field_addr = reinterpret_cast<uint64_t>(field_ptr);
+        const int64_t  cash       = g_cash_balance.load(std::memory_order_relaxed);
+        const int64_t  bank       = g_bank_balance.load(std::memory_order_relaxed);
+        const int64_t  max_bal    = std::max(cash, bank);
+        const uint64_t now        = GetTickCount64();
+
+        int32_t cur_val = *reinterpret_cast<const int32_t*>(field_ptr);
+
+        // If GTA VI's verified ATM HUD screen (0x81B00DFB = joaat("atm")) is open right now,
+        // arm immediately without waiting for a separate balance heartbeat!
+        bool in_atm_vm = is_atm_hud_screen_active();
+        uint32_t vm_hash = in_atm_vm ? kHashAtmScreen : 0u;
+        if (!in_atm_vm) {
+            std::lock_guard<std::mutex> lock(g_vm_mutex);
+            if (g_active_atm_vm_obj != nullptr) {
+                const uint64_t base = reinterpret_cast<uint64_t>(g_active_atm_vm_obj);
+                if (field_addr >= base && field_addr < base + 0x400u) {
+                    in_atm_vm = true;
+                    vm_hash   = g_active_atm_vm_hash;
+                }
+            }
+            if (!in_atm_vm) {
+                for (const auto& e : g_vm_ring) {
+                    if (e.is_atm && e.obj_ptr != nullptr) {
+                        const uint64_t base = reinterpret_cast<uint64_t>(e.obj_ptr);
+                        if (field_addr >= base && field_addr < base + 0x400u) {
+                            in_atm_vm = true;
+                            vm_hash   = e.vm_hash;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Balance heartbeat inside the script GC heap: if a ViewModel notifies Cash or Bank
+        // balance, record that GC neighborhood so sibling amount-stepper fields arm immediately!
+        if (cur_val > 0 && (static_cast<int64_t>(cur_val) == cash || static_cast<int64_t>(cur_val) == bank)) {
+            std::lock_guard<std::mutex> lock(g_stepper_mutex);
+            const bool near_prev = (g_last_gc_balance_addr != 0u &&
+                                    (field_addr > g_last_gc_balance_addr
+                                         ? (field_addr - g_last_gc_balance_addr)
+                                         : (g_last_gc_balance_addr - field_addr)) <= 0x200u &&
+                                    now - g_last_gc_balance_ms <= 5000u);
+            const bool other_match = near_prev && field_addr != g_last_gc_balance_addr &&
+                                     cash > 0 && bank > 0 && cash != bank;
+            g_last_gc_balance_addr = field_addr;
+            g_last_gc_balance_ms   = now;
+            if (other_match) {
+                in_atm_vm = true;
+            }
+        }
+
+        bool near_gc_balance = in_atm_vm;
+        if (!near_gc_balance) {
+            uint64_t bal_addr = 0u, bal_ms = 0u;
+            {
+                std::lock_guard<std::mutex> lock(g_stepper_mutex);
+                bal_addr = g_last_gc_balance_addr;
+                bal_ms   = g_last_gc_balance_ms;
+            }
+            if (bal_addr != 0u && now - bal_ms <= 15000u) {
+                const uint64_t diff = (field_addr > bal_addr) ? (field_addr - bal_addr) : (bal_addr - field_addr);
+                if (diff <= 0x200u) {
+                    near_gc_balance = true;
+                }
+            }
+        }
+
+        // Peer-field fallback: if a non-standard HUD screen is open (e.g. ATM opened before we saw
+        // a balance notify), scan [-0x180 .. +0x180] around field_ptr for Cash & Bank balances.
+        if (!near_gc_balance && max_bal > 0 && cur_val >= 0 && static_cast<int64_t>(cur_val) <= max_bal) {
+            const uint64_t scan_lo = (field_addr > 0x180u) ? (field_addr - 0x180u) : 0u;
+            const BalanceMatch bm = scan_gc_region_for_balances(scan_lo, 0x300u, cash, bank);
+            if ((bm.has_cash && bm.has_bank && cash != bank) ||
+                (g_vanilla_atm_detected.load(std::memory_order_relaxed) && (bm.has_cash || bm.has_bank))) {
+                near_gc_balance = true;
+            }
+        }
+
+        if (near_gc_balance && max_bal > 0 && cur_val >= 0 && static_cast<int64_t>(cur_val) <= max_bal) {
+            int32_t quantized = cur_val;
+            if (process_stepper_candidate(field_addr, quantized, max_bal, "UI_NotifyField", vm_hash)) {
+                // Write quantized dollar amount IN PLACE into the script ViewModel field!
+                *reinterpret_cast<int32_t*>(field_ptr) = quantized;
+            }
+        }
+    }
+
+    g_orig_ui_notify_field(field_ptr);
+}
+
+// ---- Hook 4: UI_NotifyFieldHash (RVA 0x044D1200) ----------------------------------------------
+
+void __fastcall detour_ui_notify_field_hash(uint32_t field_hash, void* obj_ptr)
+{
+    if (obj_ptr != nullptr &&
+        g_cfg.enabled.load(std::memory_order_relaxed) &&
+        g_balances_valid.load(std::memory_order_relaxed) &&
+        !is_hard_blocked_state() &&
+        is_in_gc_heap(obj_ptr, 0x20u)) {
+        const int64_t cash = g_cash_balance.load(std::memory_order_relaxed);
+        const int64_t bank = g_bank_balance.load(std::memory_order_relaxed);
+        if (cash > 0 && bank > 0 && cash != bank) {
+            const BalanceMatch bm = scan_gc_region_for_balances(reinterpret_cast<uint64_t>(obj_ptr), 0x200u, cash, bank);
+            if (bm.has_cash && bm.has_bank) {
+                {
+                    std::lock_guard<std::mutex> lock(g_vm_mutex);
+                    g_active_atm_vm_obj  = obj_ptr;
+                    g_active_atm_vm_hash = field_hash;
+                }
+                trigger_atm_session_detected("UI_NotifyFieldHash", field_hash);
+            }
+        }
+    }
+
+    if (g_orig_ui_notify_field_hash) {
+        g_orig_ui_notify_field_hash(field_hash, obj_ptr);
+    }
+}
+
+// ---- Hook 5: DataBinding_WriteIntImpl (RVA 0x01A5E1E0) — Legacy Fallback ----------------------
+
 void __fastcall detour_db_write_int(uint32_t entry_hash, int32_t value)
 {
     if (!g_orig_db_write_int)
@@ -882,100 +1590,136 @@ void __fastcall detour_db_write_int(uint32_t entry_hash, int32_t value)
     if (g_cfg.enabled.load(std::memory_order_relaxed) &&
         g_cfg.tame_vanilla_stepper.load(std::memory_order_relaxed) &&
         g_balances_valid.load(std::memory_order_relaxed) &&
-        !is_blocked_state()) {
+        !is_hard_blocked_state()) {
         const int64_t cash = g_cash_balance.load(std::memory_order_relaxed);
         const int64_t bank = g_bank_balance.load(std::memory_order_relaxed);
         const int64_t max_bal = std::max(cash, bank);
         const uint64_t now = GetTickCount64();
 
-        std::lock_guard<std::mutex> lock(g_stepper_mutex);
-
-        // Balance heartbeat: ATM scripts write current Cash or Bank balance to UI databindings.
-        if (value > 0 && (static_cast<int64_t>(value) == cash || static_cast<int64_t>(value) == bank)) {
-            g_last_balance_db_match_ms = now;
+        bool armed = g_vanilla_atm_detected.load(std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lock(g_stepper_mutex);
+            if (value > 0 && (static_cast<int64_t>(value) == cash || static_cast<int64_t>(value) == bank)) {
+                g_last_balance_db_match_ms = now;
+            }
+            if (now - g_last_balance_db_match_ms <= 15000u) {
+                armed = true;
+            }
         }
 
-        // Only consider stepping entries while recent balance databinding activity exists
-        // (prevents ever touching unrelated integer databindings).
-        if (max_bal > 0 && now - g_last_balance_db_match_ms <= 15000u &&
-            value >= 0 && static_cast<int64_t>(value) <= max_bal) {
-            StepperTrack* slot = nullptr;
-            StepperTrack* oldest = &g_stepper_slots[0];
-            for (auto& s : g_stepper_slots) {
-                if (s.hash == entry_hash) {
-                    slot = &s;
-                    break;
-                }
-                if (s.hash == 0u || s.last_ms < oldest->last_ms) {
-                    oldest = &s;
-                }
-            }
-            if (!slot) {
-                *oldest = StepperTrack{ entry_hash, value, value, now, 0u, 0, 0u };
-            } else {
-                const int32_t raw_delta = value - slot->last_raw;
-                const uint64_t dt_ms = now - slot->last_ms;
-                const int dir = (raw_delta > 0) ? 1 : ((raw_delta < 0) ? -1 : 0);
+        if (armed && max_bal > 0 && value >= 0 && static_cast<int64_t>(value) <= max_bal) {
+            const uint64_t key = (1ull << 63u) | static_cast<uint64_t>(entry_hash);
+            process_stepper_candidate(key, value, max_bal, "DataBinding_WriteInt", entry_hash);
+        }
+    }
 
-                // Recognize stepper pattern: small step (|delta| == 1..50) or repeat-held monotonic step.
-                const bool looks_like_stepper =
-                    dir != 0 &&
-                    dt_ms <= 650u &&
-                    (std::abs(raw_delta) <= 50 ||
-                     entry_hash == g_active_stepper_hash ||
-                     (slot->consecutive_hits >= 2u && dir == slot->last_dir));
+    g_orig_db_write_int(entry_hash, value);
+}
 
-                if (looks_like_stepper) {
-                    if (slot->last_dir != dir || dt_ms > 450u) {
-                        slot->hold_start_ms = now;
-                        slot->consecutive_hits = 1u;
-                    } else {
-                        ++slot->consecutive_hits;
+// ---- Periodic ViewModel & HUD Screen Polling (Main Thread) ------------------------------------
+
+void poll_atm_screens_and_vms_main_thread()
+{
+    if (!g_cfg.enabled.load(std::memory_order_relaxed))
+        return;
+
+    const uint64_t now = GetTickCount64();
+    if (now - g_last_vm_scan_ms < 100u)
+        return;
+    g_last_vm_scan_ms = now;
+
+    if (is_hard_blocked_state()) {
+        if (g_vanilla_atm_detected.load(std::memory_order_relaxed)) {
+            end_atm_session("hard_blocked_state");
+        }
+        return;
+    }
+
+    // 0. Direct frame-0 check on GTA VI's authoritative ATM HUD screen (T1[29]: 0x81B00DFB = joaat("atm")).
+    bool known_atm_screen_visible = is_atm_hud_screen_active();
+    bool any_non_standard_visible = known_atm_screen_visible;
+    uint32_t latched_screen = g_latched_atm_screen_hash.load(std::memory_order_relaxed);
+    bool latched_still_visible = false;
+    if (known_atm_screen_visible) {
+        g_latched_atm_screen_hash.store(kHashAtmScreen, std::memory_order_relaxed);
+        latched_screen = kHashAtmScreen;
+        latched_still_visible = true;
+        trigger_atm_session_detected("HudMgr_AtmScreen_0x81B00DFB", kHashAtmScreen);
+    }
+
+    const auto visible = enumerate_visible_hud_screens();
+
+    // 1. Check additional built-in / INI ATM screen hashes & log newly visible non-standard screens.
+    for (uint32_t sh : visible) {
+        if (sh == latched_screen && latched_screen != 0u) {
+            latched_still_visible = true;
+        }
+        if (is_known_atm_hash(sh, false)) {
+            known_atm_screen_visible = true;
+            g_latched_atm_screen_hash.store(sh, std::memory_order_relaxed);
+            latched_still_visible = true;
+            trigger_atm_session_detected("HudMgr_Screen", sh);
+        }
+        if (!is_standard_non_atm_screen(sh)) {
+            any_non_standard_visible = true;
+            if (g_cfg.debug_log.load(std::memory_order_relaxed)) {
+                bool log_it = false;
+                {
+                    std::lock_guard<std::mutex> lock(g_screen_mutex);
+                    if (std::find(g_logged_seen_screens.begin(), g_logged_seen_screens.end(), sh) == g_logged_seen_screens.end() &&
+                        g_logged_seen_screens.size() < 64u) {
+                        g_logged_seen_screens.push_back(sh);
+                        log_it = true;
                     }
-                    slot->last_dir = dir;
-                    slot->last_ms  = now;
-                    slot->last_raw = value;
-
-                    if (slot->consecutive_hits >= 2u || entry_hash == g_active_stepper_hash) {
-                        g_active_stepper_hash = entry_hash;
-                        g_vanilla_atm_detected.store(true, std::memory_order_relaxed);
-                        g_last_atm_activity_ms.store(now, std::memory_order_relaxed);
-
-                        const int32_t step = compute_calm_step_dollars(now - slot->hold_start_ms);
-                        int64_t next_val = static_cast<int64_t>(slot->last_out) + static_cast<int64_t>(dir) * step;
-                        // Snap to clean multiples of step unless hitting 0 or max_bal.
-                        if (next_val > 0 && next_val < max_bal && step > 0) {
-                            next_val = (next_val / step) * step;
-                            if (next_val == slot->last_out) {
-                                next_val += static_cast<int64_t>(dir) * step;
-                            }
-                        }
-                        next_val = std::clamp<int64_t>(next_val, 0, max_bal);
-                        slot->last_out = static_cast<int32_t>(next_val);
-                        value = slot->last_out;
-                        g_stepper_quantized.fetch_add(1u, std::memory_order_relaxed);
-
-                        if (g_cfg.auto_open_at_atm.load(std::memory_order_relaxed) &&
-                            !g_overlay_visible.load(std::memory_order_relaxed)) {
-                            g_overlay_visible.store(true, std::memory_order_relaxed);
-                            std::lock_guard<std::mutex> ulock(g_ui_mutex);
-                            g_ui.dirty = true;
-                        }
-                    } else {
-                        slot->last_out = value;
-                    }
-                } else {
-                    slot->last_raw = value;
-                    slot->last_out = value;
-                    slot->last_ms  = now;
-                    slot->last_dir = 0;
-                    slot->consecutive_hits = 0u;
+                }
+                if (log_it) {
+                    log_line(VISE_LOG_DEBUG, false, "observed visible HudMgr screen_hash=0x%08X", sh);
                 }
             }
         }
     }
 
-    g_orig_db_write_int(entry_hash, value);
+    // 2. If a non-standard screen is visible (or recent UIApp nav occurred), re-scan recently
+    //    registered ViewModels for Cash+Bank balances (scripts populate fields AFTER DB_RegisterObj!).
+    if (!known_atm_screen_visible && g_balances_valid.load(std::memory_order_relaxed) &&
+        (any_non_standard_visible || (now - g_last_nav_ms.load(std::memory_order_relaxed) <= 4000u))) {
+        const int64_t cash = g_cash_balance.load(std::memory_order_relaxed);
+        const int64_t bank = g_bank_balance.load(std::memory_order_relaxed);
+        if (cash > 0 && bank > 0 && cash != bank) {
+            uint32_t found_vm_hash = 0u;
+            {
+                std::lock_guard<std::mutex> lock(g_vm_mutex);
+                for (auto& e : g_vm_ring) {
+                    if (!e.obj_ptr || now - e.reg_ms > 300000u || !is_in_gc_heap(e.obj_ptr, 0x20u))
+                        continue;
+                    const BalanceMatch bm = scan_gc_region_for_balances(reinterpret_cast<uint64_t>(e.obj_ptr), 0x200u, cash, bank);
+                    if (bm.has_cash && bm.has_bank) {
+                        e.is_atm             = true;
+                        g_active_atm_vm_obj  = e.obj_ptr;
+                        g_active_atm_vm_hash = e.vm_hash;
+                        found_vm_hash        = e.vm_hash;
+                        break;
+                    }
+                }
+            }
+            if (found_vm_hash != 0u) {
+                trigger_atm_session_detected("ViewModel_CashBankMatch", found_vm_hash);
+            }
+        }
+    }
+
+    // 3. Maintain or cleanly end ATM session lifecycle.
+    if (g_vanilla_atm_detected.load(std::memory_order_relaxed)) {
+        if (latched_screen != 0u) {
+            if (latched_still_visible) {
+                g_last_atm_activity_ms.store(now, std::memory_order_relaxed);
+            } else {
+                end_atm_session("latched_screen_closed");
+            }
+        } else if (now - g_last_atm_activity_ms.load(std::memory_order_relaxed) > 6000u) {
+            end_atm_session("inactivity_timeout");
+        }
+    }
 }
 
 // ---- Controller & Keyboard Input Polling (Main Tick) ------------------------------------------
@@ -1012,15 +1756,13 @@ void poll_inputs_main_thread()
         return;
     }
 
-    const bool blocked = is_blocked_state();
-    if (blocked) {
+    if (is_hard_blocked_state()) {
         if (g_overlay_visible.load(std::memory_order_relaxed)) {
             g_overlay_visible.store(false, std::memory_order_relaxed);
         }
         return;
     }
 
-    // Read controller state dynamically if XInput is available.
     resolve_xinput();
     XInputState pad{};
     const bool has_pad = g_xinput_get_state && (g_xinput_get_state(0u, &pad) == 0u);
@@ -1028,7 +1770,7 @@ void poll_inputs_main_thread()
     const uint16_t pressed = static_cast<uint16_t>(btns & static_cast<uint16_t>(~g_prev_pad_buttons));
     g_prev_pad_buttons = btns;
 
-    // Toggle hotkey: Keyboard Backslash (\) OR Controller RB + D-Pad Up (LB NOT held).
+    // Manual toggle hotkey: Keyboard Backslash (\) OR Controller RB + D-Pad Up (LB NOT held).
     const int vk = g_cfg.toggle_vk.load(std::memory_order_relaxed);
     const bool kb_toggle_down = (vk > 0) && ((GetAsyncKeyState(vk) & 0x8000) != 0);
     const bool kb_toggle_edge = kb_toggle_down && !g_prev_kb_toggle;
@@ -1043,8 +1785,12 @@ void poll_inputs_main_thread()
     if (kb_toggle_edge || pad_toggle_edge) {
         const bool next = !g_overlay_visible.load(std::memory_order_relaxed);
         g_overlay_visible.store(next, std::memory_order_relaxed);
+        g_overlay_was_auto_opened.store(false, std::memory_order_relaxed);
         if (next) {
+            g_user_dismissed_atm_bar.store(false, std::memory_order_relaxed);
             refresh_balances_and_parents_main_thread();
+        } else if (g_vanilla_atm_detected.load(std::memory_order_relaxed)) {
+            g_user_dismissed_atm_bar.store(true, std::memory_order_relaxed);
         }
         std::lock_guard<std::mutex> lock(g_ui_mutex);
         g_ui.dirty = true;
@@ -1071,6 +1817,10 @@ void poll_inputs_main_thread()
 
     if (act_close) {
         g_overlay_visible.store(false, std::memory_order_relaxed);
+        g_overlay_was_auto_opened.store(false, std::memory_order_relaxed);
+        if (g_vanilla_atm_detected.load(std::memory_order_relaxed)) {
+            g_user_dismissed_atm_bar.store(true, std::memory_order_relaxed);
+        }
         return;
     }
 
@@ -1106,7 +1856,6 @@ void poll_inputs_main_thread()
         g_custom_hold_dir = 0;
     }
 
-    // Direct keyboard quick-preset shortcuts: 1=$500, 2=$1k, 3=$5k, 4=$10k, 5=Max.
     int direct_preset = -1;
     for (int i = 0; i < 5; ++i) {
         if (key_edge('1' + i, g_prev_kb_num[i])) {
@@ -1185,14 +1934,8 @@ void VISE_CALL on_script_tick(void* /*user*/, double /*dt_seconds*/)
     }
     g_in_loading.store(loading, std::memory_order_relaxed);
 
-    // Expire vanilla ATM detection after 3.5s of inactivity.
-    const uint64_t now = GetTickCount64();
-    if (g_vanilla_atm_detected.load(std::memory_order_relaxed) &&
-        now - g_last_atm_activity_ms.load(std::memory_order_relaxed) > 3500u) {
-        g_vanilla_atm_detected.store(false, std::memory_order_relaxed);
-    }
-
     refresh_balances_and_parents_main_thread();
+    poll_atm_screens_and_vms_main_thread();
     poll_inputs_main_thread();
 
     PendingTx tx{};
@@ -1263,7 +2006,6 @@ void render_overlay(HWND hwnd)
     HBITMAP dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
     HGDIOBJ old_bmp = SelectObject(mem_dc, dib);
 
-    // Clear transparent background.
     if (bits) {
         std::memset(bits, 0, static_cast<size_t>(kBarWidth * kBarHeight * 4));
     }
@@ -1278,10 +2020,8 @@ void render_overlay(HWND hwnd)
                                    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                    CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, "Segoe UI");
 
-    // Outer card.
     fill_rounded_rect(mem_dc, 2, 2, kBarWidth - 4, kBarHeight - 4, 16, RGB(18, 22, 30), RGB(72, 130, 175));
 
-    // Header bar: Title + Mode pill + Live Cash / Bank balances.
     RECT rc_title{ 18, 12, 165, 42 };
     HGDIOBJ old_f = SelectObject(mem_dc, font_title);
     SetTextColor(mem_dc, RGB(120, 220, 255));
@@ -1303,7 +2043,6 @@ void render_overlay(HWND hwnd)
     DrawTextA(mem_dc, bal_str.c_str(), -1, &rc_bal, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     SelectObject(mem_dc, old_f);
 
-    // 6 Preset Tiles: $500, $1,000, $5,000, $10,000, MAX, CUSTOM
     const std::array<std::string, 6> labels = {
         format_dollars(g_cfg.preset0.load(std::memory_order_relaxed)),
         format_dollars(g_cfg.preset1.load(std::memory_order_relaxed)),
@@ -1331,7 +2070,6 @@ void render_overlay(HWND hwnd)
         draw_text_centered(mem_dc, sublabels[i], rc_sub, sel ? RGB(215, 245, 255) : RGB(155, 170, 188), font_small);
     }
 
-    // Footer: Status toast or control hints.
     const uint64_t now = GetTickCount64();
     char footer[192] = {};
     COLORREF footer_col = RGB(175, 192, 210);
@@ -1346,7 +2084,6 @@ void render_overlay(HWND hwnd)
     RECT rc_foot{ 18, 126, kBarWidth - 18, 152 };
     draw_text_centered(mem_dc, footer, rc_foot, footer_col, font_small);
 
-    // Fix alpha channel on painted pixels (GDI leaves alpha byte = 0; set opaque 236 inside card).
     if (bits) {
         auto* px = static_cast<uint32_t*>(bits);
         const size_t total = static_cast<size_t>(kBarWidth * kBarHeight);
@@ -1357,7 +2094,6 @@ void render_overlay(HWND hwnd)
         }
     }
 
-    // Position bottom-center of game client window.
     int dst_x = 100;
     int dst_y = 100;
     if (HWND game = find_game_window()) {
@@ -1399,7 +2135,7 @@ LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 void overlay_thread_main()
 {
-    const wchar_t* kClassName = L"GTA6Mods_BetterAtmOverlay_v1";
+    const wchar_t* kClassName = L"GTA6Mods_BetterAtmOverlay_v2";
     WNDCLASSEXW wc{};
     wc.cbSize        = sizeof(wc);
     wc.lpfnWndProc   = &overlay_wnd_proc;
@@ -1474,20 +2210,33 @@ void rollback_registrations()
         g_host.unregister_tick(g_tick_handle);
         g_tick_handle = {};
     }
-    if (vise_handle_valid(g_hook_db_write_int)) {
-        g_host.unregister_hook(g_hook_db_write_int);
-        g_hook_db_write_int = {};
-    }
+    auto unhook = [](vise_handle_t& h) {
+        if (vise_handle_valid(h)) {
+            g_host.unregister_hook(h);
+            h = {};
+        }
+    };
+    unhook(g_hook_db_write_int);
+    unhook(g_hook_ui_notify_field_hash);
+    unhook(g_hook_ui_notify_field);
+    unhook(g_hook_db_reg_obj);
+    unhook(g_hook_push_nav);
 
-    g_orig_db_write_int    = nullptr;
-    g_get_player_inv       = nullptr;
-    g_get_currency_qty     = nullptr;
-    g_get_slot_def         = nullptr;
-    g_find_currency_stacks = nullptr;
-    g_inventory_move_item  = nullptr;
-    g_hud_screen_visible   = nullptr;
-    g_image_base           = 0;
-    g_image_size           = 0;
+    g_orig_push_nav             = nullptr;
+    g_orig_db_reg_obj           = nullptr;
+    g_orig_ui_notify_field      = nullptr;
+    g_orig_ui_notify_field_hash = nullptr;
+    g_orig_db_write_int         = nullptr;
+    g_get_player_inv            = nullptr;
+    g_get_currency_qty          = nullptr;
+    g_get_slot_def              = nullptr;
+    g_find_currency_stacks      = nullptr;
+    g_inventory_move_item       = nullptr;
+    g_game_free                 = nullptr;
+    g_hud_screen_visible        = nullptr;
+    g_hud_screen_obj_visible    = nullptr;
+    g_image_base                = 0;
+    g_image_size                = 0;
 }
 
 } // namespace
@@ -1497,7 +2246,8 @@ void rollback_registrations()
 extern "C" __declspec(dllexport) bool __cdecl BetterAtm_IsAtmUiActive()
 {
     return g_overlay_visible.load(std::memory_order_relaxed) ||
-           g_vanilla_atm_detected.load(std::memory_order_relaxed);
+           g_vanilla_atm_detected.load(std::memory_order_relaxed) ||
+           is_atm_hud_screen_active();
 }
 
 extern "C" __declspec(dllexport) void __cdecl BetterAtm_GetAtmRepeatMs(uint32_t* out_delay_ms, uint32_t* out_interval_ms)
@@ -1560,13 +2310,19 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     g_image_size = img.image_size;
 
     const bool sigs_ok =
+        verify_signature("UIAPP_PushNav_Core", kRvaUiAppPushNavCore, kSigUiAppPushNavCore) &&
+        verify_signature("DB_RegisterObj", kRvaDbRegisterObj, kSigDbRegisterObj) &&
+        verify_signature("UI_NotifyField", kRvaUiNotifyField, kSigUiNotifyField) &&
+        verify_signature("UI_NotifyFieldHash", kRvaUiNotifyFieldHash, kSigUiNotifyFieldHash) &&
         verify_signature("DataBinding_WriteIntImpl", kRvaDataBindingWriteInt, kSigDataBindingWriteInt) &&
         verify_signature("GetPlayerInv", kRvaGetPlayerInv, kSigGetPlayerInv) &&
         verify_signature("GetCurrencyQty", kRvaGetCurrencyQty, kSigGetCurrencyQty) &&
         verify_signature("GetSlotDef", kRvaGetSlotDef, kSigGetSlotDef) &&
         verify_signature("FindCurrencyStacks", kRvaFindCurrencyStacks, kSigFindCurrencyStacks) &&
         verify_signature("Inventory_MoveItem_Impl", kRvaInventoryMoveItemImpl, kSigInventoryMoveItemImpl) &&
-        verify_signature("HudScreenVisible", kRvaHudScreenVisible, kSigHudScreenVisible);
+        verify_signature("GameFree", kRvaGameFree, kSigGameFree) &&
+        verify_signature("HudScreenVisible", kRvaHudScreenVisible, kSigHudScreenVisible) &&
+        verify_signature("HudScreenObjVisible", kRvaHudScreenObjVisible, kSigHudScreenObjVisible);
     if (!sigs_ok) {
         rollback_registrations();
         return VISE_OK;
@@ -1576,31 +2332,48 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         !is_readable_range(g_image_base + kRvaInvalidTxIdGlobal, sizeof(uint32_t)) ||
         !is_readable_range(g_image_base + kRvaHudMgrPtr, sizeof(void*)) ||
         !is_readable_range(g_image_base + kRvaAlertScreenMgrPtr, sizeof(void*)) ||
-        !is_readable_range(g_image_base + kRvaPhotoModeFlags, sizeof(uint8_t))) {
-        log_line(VISE_LOG_WARN, true, "global inventory/HUD data RVAs unreadable — staying inert");
+        !is_readable_range(g_image_base + kRvaPhotoModeFlags, sizeof(uint8_t)) ||
+        !is_readable_range(g_image_base + kRvaGcHeapBase, sizeof(uint64_t)) ||
+        !is_readable_range(g_image_base + kRvaGcHeapPages, sizeof(uint64_t)) ||
+        !is_readable_range(g_image_base + kRvaGcHeapExtra, sizeof(uint64_t))) {
+        log_line(VISE_LOG_WARN, true, "global inventory/HUD/GC data RVAs unreadable — staying inert");
         rollback_registrations();
         return VISE_OK;
     }
 
-    g_get_player_inv       = reinterpret_cast<GetPlayerInvFn>(g_image_base + kRvaGetPlayerInv);
-    g_get_currency_qty     = reinterpret_cast<GetCurrencyQtyFn>(g_image_base + kRvaGetCurrencyQty);
-    g_get_slot_def         = reinterpret_cast<GetSlotDefFn>(g_image_base + kRvaGetSlotDef);
-    g_find_currency_stacks = reinterpret_cast<FindCurrencyStacksFn>(g_image_base + kRvaFindCurrencyStacks);
-    g_inventory_move_item  = reinterpret_cast<InventoryMoveItemFn>(g_image_base + kRvaInventoryMoveItemImpl);
-    g_hud_screen_visible   = reinterpret_cast<HudScreenVisibleFn>(g_image_base + kRvaHudScreenVisible);
+    g_get_player_inv         = reinterpret_cast<GetPlayerInvFn>(g_image_base + kRvaGetPlayerInv);
+    g_get_currency_qty       = reinterpret_cast<GetCurrencyQtyFn>(g_image_base + kRvaGetCurrencyQty);
+    g_get_slot_def           = reinterpret_cast<GetSlotDefFn>(g_image_base + kRvaGetSlotDef);
+    g_find_currency_stacks   = reinterpret_cast<FindCurrencyStacksFn>(g_image_base + kRvaFindCurrencyStacks);
+    g_inventory_move_item    = reinterpret_cast<InventoryMoveItemFn>(g_image_base + kRvaInventoryMoveItemImpl);
+    g_game_free              = reinterpret_cast<GameFreeFn>(g_image_base + kRvaGameFree);
+    g_hud_screen_visible     = reinterpret_cast<HudScreenVisibleFn>(g_image_base + kRvaHudScreenVisible);
+    g_hud_screen_obj_visible = reinterpret_cast<HudScreenObjVisibleFn>(g_image_base + kRvaHudScreenObjVisible);
 
-    auto st = api.register_hook<void(__fastcall)(uint32_t, int32_t)>(
-        kRvaDataBindingWriteInt, &detour_db_write_int, &g_orig_db_write_int, &g_hook_db_write_int,
-        std::span<const uint8_t>(kSigDataBindingWriteInt));
-    if (st != VISE_OK) {
-        log_line(VISE_LOG_WARN, true, "register_hook(DataBinding_WriteIntImpl 0x%llX) failed (%s) — rolling back",
-                 kRvaDataBindingWriteInt, vise_status_name(st));
+    auto install = [&]<typename Fn>(const char* name, uint64_t rva, Fn* detour, Fn** orig,
+                                    vise_handle_t* handle, std::span<const uint8_t> sig) -> bool {
+        const auto st = api.register_hook<Fn>(rva, detour, orig, handle, sig);
+        if (st != VISE_OK) {
+            log_line(VISE_LOG_WARN, true, "register_hook(%s 0x%llX) failed (%s) — rolling back",
+                     name, rva, vise_status_name(st));
+            return false;
+        }
+        return true;
+    };
+
+    const bool hooked_ok =
+        install("UIAPP_PushNav_Core", kRvaUiAppPushNavCore, &detour_push_nav, &g_orig_push_nav, &g_hook_push_nav, kSigUiAppPushNavCore) &&
+        install("DB_RegisterObj", kRvaDbRegisterObj, &detour_db_register_obj, &g_orig_db_reg_obj, &g_hook_db_reg_obj, kSigDbRegisterObj) &&
+        install("UI_NotifyField", kRvaUiNotifyField, &detour_ui_notify_field, &g_orig_ui_notify_field, &g_hook_ui_notify_field, kSigUiNotifyField) &&
+        install("UI_NotifyFieldHash", kRvaUiNotifyFieldHash, &detour_ui_notify_field_hash, &g_orig_ui_notify_field_hash, &g_hook_ui_notify_field_hash, kSigUiNotifyFieldHash) &&
+        install("DataBinding_WriteIntImpl", kRvaDataBindingWriteInt, &detour_db_write_int, &g_orig_db_write_int, &g_hook_db_write_int, kSigDataBindingWriteInt);
+
+    if (!hooked_ok) {
         rollback_registrations();
         return VISE_OK;
     }
 
-    st = api.register_tick(&on_script_tick, nullptr, &g_tick_handle);
-    if (st != VISE_OK) {
+    if (const auto st = api.register_tick(&on_script_tick, nullptr, &g_tick_handle); st != VISE_OK) {
         log_line(VISE_LOG_WARN, true, "register_tick failed (%s) — rolling back", vise_status_name(st));
         rollback_registrations();
         return VISE_OK;
@@ -1610,8 +2383,11 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     g_overlay_thread = std::thread(&overlay_thread_main);
 
     log_line(VISE_LOG_INFO, true,
-             "hooked 1/1 ATM hook (DataBindingWriteInt=0x%08llX #%u, tick=#%u, WS_EX_LAYERED overlay ready, zero DX12 hooks)",
-             kRvaDataBindingWriteInt,
+             "hooked 5/5 ATM hooks (PushNav=#%u DbRegObj=#%u NotifyField=#%u NotifyFieldHash=#%u DbWriteInt=#%u, tick=#%u, WS_EX_LAYERED overlay ready, zero DX12 hooks)",
+             g_hook_push_nav.id,
+             g_hook_db_reg_obj.id,
+             g_hook_ui_notify_field.id,
+             g_hook_ui_notify_field_hash.id,
              g_hook_db_write_int.id,
              g_tick_handle.id);
     return VISE_OK;
@@ -1622,14 +2398,16 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
     if (g_host.get() != host)
         return;
 
-    const bool had_hooks = vise_handle_valid(g_hook_db_write_int) ||
-                           vise_handle_valid(g_tick_handle);
+    const bool had = vise_handle_valid(g_hook_push_nav) || vise_handle_valid(g_hook_db_reg_obj) ||
+                     vise_handle_valid(g_hook_ui_notify_field) || vise_handle_valid(g_hook_ui_notify_field_hash) ||
+                     vise_handle_valid(g_hook_db_write_int) || vise_handle_valid(g_tick_handle);
 
     rollback_registrations();
 
-    if (had_hooks) {
+    if (had) {
         log_line(VISE_LOG_INFO, true,
-                 "shutdown: cleanly unregistered hooks, tick & overlay (deposits=%llu withdrawals=%llu quantized=%llu)",
+                 "shutdown: cleanly unregistered all 5 hooks & overlay (sessions=%llu deposits=%llu withdrawals=%llu stepperQuantized=%llu)",
+                 static_cast<unsigned long long>(g_atm_sessions_detected.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_tx_deposits.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_tx_withdrawals.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_stepper_quantized.load(std::memory_order_relaxed)));
