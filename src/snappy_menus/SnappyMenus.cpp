@@ -1,16 +1,22 @@
-// SnappyMenus.cpp — First-party VISE ABI 1.6 plugin for GTA VI 1.0.2.1
+// SnappyMenus.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (v2.0.0)
 //
-// Speeds up purely cosmetic UI animations, HUD fades, menu key-repeat cadence,
-// list scrolling, and safe short menu/shop hold prompts while strictly excluding
-// asset streaming gates, camera blends, AlertScreens, long/destructive holds
-// (> MaxSafeHoldMs), world QTEs, cutscenes, Photo Mode, and g_GameTimer.
+// Makes Pause menu open & item/tile reveal, Pause -> Map transition, tab switches,
+// and gun-mod/weapon/clothing shop category & submenu switches genuinely instant (1-2 frames),
+// while strictly excluding loading/streaming screens, screen fades, player switch, cutscenes,
+// Photo Mode, AlertScreens, long/destructive holds (> MaxSafeHoldMs), world QTEs,
+// ATM steppers (via live BetterAtm coordination), and g_GameTimer.
 //
-// Hooks (all fail-closed on PE + prologue byte verification):
-//   1. RetainedUI_Advance   (RVA 0x0526ACF0)
-//   2. HudFaderChannels     (RVA 0x0546B7F0)
-//   3. UiInputRepeatTuning  (RVA 0x05845170)
-//   4. UiScrollApply        (RVA 0x02A2A260)
-//   5. PromptHoldTick       (RVA 0x022D7FE0)
+// Hooks (10/10 fail-closed on PE + exact 16-byte prologue verification):
+//   1. RetainedUI_Advance               (RVA 0x0526ACF0) — lifts dt cap + catches Pause/Map/Shop/QuickSelect
+//   2. HudFaderChannels                 (RVA 0x0546B7F0) — 1-frame HUD/menu fade completion
+//   3. UiTween_Advance                  (RVA 0x00591BF0) — CoreUI timeline/reveal tweens (with anti-strobe loop guard)
+//   4. ScaleformOrSM_Advance            (RVA 0x00590C90) — multi-step Scaleform advance past 1/fps clamp
+//   5. UiTimer_Start                    (RVA 0x022FD7B0) — surgical 1ms clamp on menu backdrop blur timer (0x078AEF20)
+//   6. SET_CAM_ACTIVE_WITH_INTERP_Impl  (RVA 0x03CDEAA0) — instant shop camera transitions (strictly shop_menu only)
+//   7. RENDER_SCRIPT_CAMS_Impl          (RVA 0x05B7EB50) — instant shop script-cam ease (strictly shop_menu only)
+//   8. UiInputRepeatTuning              (RVA 0x05845170) — snappy menu repeat cadence, paused when ATM UI is active
+//   9. UiScrollApply                    (RVA 0x02A2A260) — brisk UI list scrolling
+//  10. PromptHoldTick                   (RVA 0x022D7FE0) — faster short menu/shop holds (<= MaxSafeHoldMs)
 //
 // Zero DX12 swapchain hooks, zero overlay UI, 100% runtime-only (zero save writes),
 // clean unload on shutdown.
@@ -44,7 +50,7 @@
 namespace {
 
 constexpr const char* kPluginName    = "SnappyMenus";
-constexpr const char* kPluginVersion = "1.0.0";
+constexpr const char* kPluginVersion = "2.0.0";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 // Verified GTA VI 1.0.2.1 (game_scarlett_master.exe) PE identity.
@@ -52,45 +58,61 @@ constexpr uint32_t kExpectedCoffTimestamp = 0x6AF783D4u;
 constexpr uint64_t kExpectedImageSize     = 184995840ull; // 0x0B06D000
 
 // Verified hook RVAs (1.0.2.1).
-constexpr uint64_t kRvaRetainedUiAdvance   = 0x0526ACF0ull;
-constexpr uint64_t kRvaHudFaderChannels    = 0x0546B7F0ull;
-constexpr uint64_t kRvaUiInputRepeatTuning = 0x05845170ull;
-constexpr uint64_t kRvaUiScrollApply       = 0x02A2A260ull;
-constexpr uint64_t kRvaPromptHoldTick      = 0x022D7FE0ull;
+constexpr uint64_t kRvaRetainedUiAdvance        = 0x0526ACF0ull;
+constexpr uint64_t kRvaHudFaderChannels         = 0x0546B7F0ull;
+constexpr uint64_t kRvaUiTweenAdvance           = 0x00591BF0ull;
+constexpr uint64_t kRvaScaleformOrSmAdvance     = 0x00590C90ull;
+constexpr uint64_t kRvaUiTimerStart             = 0x022FD7B0ull;
+constexpr uint64_t kRvaSetCamActiveWithInterp   = 0x03CDEAA0ull;
+constexpr uint64_t kRvaRenderScriptCams         = 0x05B7EB50ull;
+constexpr uint64_t kRvaUiInputRepeatTuning      = 0x05845170ull;
+constexpr uint64_t kRvaUiScrollApply            = 0x02A2A260ull;
+constexpr uint64_t kRvaPromptHoldTick           = 0x022D7FE0ull;
 
 // Verified helper RVAs (1.0.2.1).
-constexpr uint64_t kRvaHudScreenVisible    = 0x000E87B0ull; // binary search + 0x05229570 -> HudVisibility
-constexpr uint64_t kRvaHudVisibility       = 0x052295A0ull;
-constexpr uint64_t kRvaGetHudMgr           = 0x04EC8B50ull;
+constexpr uint64_t kRvaHudScreenVisible         = 0x000E87B0ull;
+constexpr uint64_t kRvaHudVisibility            = 0x052295A0ull;
+constexpr uint64_t kRvaGetHudMgr                = 0x04EC8B50ull;
+constexpr uint64_t kRvaHudScreenDefaultGetItem  = 0x04DF8430ull;
 
 // Verified global data RVAs (1.0.2.1).
-constexpr uint64_t kRvaHudMgrPtr           = 0x0999ABD8ull; // g_HudMgr*
-constexpr uint64_t kRvaAlertScreenMgrPtr   = 0x09E24DF8ull; // g_AlertScreenMgr* (+0x14 u32 active)
-constexpr uint64_t kRvaPhotoModeFlags      = 0x0A02CF1Cull; // bit 5 (0x20) = Photo Mode pause active
+constexpr uint64_t kRvaHudMgrPtr                = 0x0999ABD8ull; // g_HudMgr*
+constexpr uint64_t kRvaAlertScreenMgrPtr        = 0x09E24DF8ull; // g_AlertScreenMgr* (+0x14 u32 active)
+constexpr uint64_t kRvaPhotoModeFlags           = 0x0A02CF1Cull; // bit 5 (0x20) = Photo Mode pause active
+constexpr uint64_t kRvaUiScreenBlurTimer        = 0x078AEF20ull; // global 300ms backdrop blur/dim timer struct
 
 // Verified caller RVA ranges (1.0.2.1).
-constexpr uint64_t kCallerHudFadeStart     = 0x022B2B80ull;
-constexpr uint64_t kCallerHudFadeEnd       = 0x022B2C75ull;
-constexpr uint64_t kCallerUiScrollStart    = 0x02A2A1C0ull;
-constexpr uint64_t kCallerUiScrollEnd      = 0x02A2A25Aull;
+constexpr uint64_t kCallerHudFadeStart          = 0x022B2B80ull;
+constexpr uint64_t kCallerHudFadeEnd            = 0x022B2C75ull;
+constexpr uint64_t kCallerUiScrollStart         = 0x02A2A1C0ull;
+constexpr uint64_t kCallerUiScrollEnd           = 0x02A2A25Aull;
 
-// Verified HUD screen hashes (1.0.2.1).
-constexpr uint32_t kHashPauseMenu          = 0x01C46AD2u;
-constexpr uint32_t kHashShopMenu           = 0x4CE02008u;
-constexpr uint32_t kHashQuickSelect        = 0x2C790E9Cu;
+// Verified HUD screen hashes (1.0.2.1, JOAAT).
+constexpr uint32_t kHashPauseMenu               = 0x01C46AD2u; // joaat("pause_menu")
+constexpr uint32_t kHashMapScreen               = 0x8646B488u; // joaat("map")
+constexpr uint32_t kHashShopMenu                = 0x4CE02008u; // joaat("shop_menu")
+constexpr uint32_t kHashQuickSelect             = 0x2C790E9Cu; // joaat("hud_quick_select")
 
 // Verified struct offsets (1.0.2.1).
-constexpr size_t   kOffHudMgrEntries       = 0x20u; // const void* sorted 16B entries
-constexpr size_t   kOffHudMgrCount         = 0x28u; // uint16_t entry count
-constexpr size_t   kOffAlertScreenActive   = 0x14u; // uint32_t non-zero when AlertScreen active
-constexpr size_t   kOffRepeatTable         = 0x70u; // uint32_t[4] {delay, interval, delay, interval}
-constexpr size_t   kOffPromptStartMs       = 0x28u; // uint32_t startMs
-constexpr size_t   kOffPromptDurationMs    = 0x30u; // float durationMs
-constexpr size_t   kOffPromptEndMs         = 0x38u; // float endMs (IEEE-754 float)
+constexpr size_t   kOffHudMgrEntries            = 0x20u; // const HudScreenEntry* sorted 16B entries
+constexpr size_t   kOffHudMgrCount              = 0x28u; // uint16_t entry count
+constexpr size_t   kOffHudItemSuppressed        = 0x20u; // uint16_t non-zero when suppressed
+constexpr size_t   kOffHudItemState             = 0x22u; // uint8_t (0=closed, 1=opening, 2=visible, 3=closing)
+constexpr size_t   kOffAlertScreenActive        = 0x14u; // uint32_t non-zero when AlertScreen active
+constexpr size_t   kOffRepeatTable              = 0x70u; // uint32_t[4] {delay, interval, delay, interval}
+constexpr size_t   kOffPromptStartMs            = 0x28u; // uint32_t startMs
+constexpr size_t   kOffPromptDurationMs         = 0x30u; // float durationMs
+constexpr size_t   kOffPromptEndMs              = 0x38u; // float endMs (IEEE-754 float)
 
 // Verified 1.0.2.1 native hashes.
-constexpr uint64_t kNatIsCutscenePlaying   = 0x5729033625EDA6F2ull; // ANIMSCENE::_IS_CUTSCENE_PLAYING ()->b
-constexpr uint64_t kNatGetPauseStateFlags  = 0x720E1FEEB8C2F549ull; // MISC::_GET_PAUSE_STATE_FLAGS ()->u8 (bit7=0x80 Photo Mode)
+constexpr uint64_t kNatIsCutscenePlaying        = 0x5729033625EDA6F2ull; // ANIMSCENE::_IS_CUTSCENE_PLAYING ()->b
+constexpr uint64_t kNatGetPauseStateFlags       = 0x720E1FEEB8C2F549ull; // MISC::_GET_PAUSE_STATE_FLAGS ()->u8
+constexpr uint64_t kNatIsLoadingScreenActive    = 0x6F9A64F38E2B40A7ull; // DLC::GET_IS_LOADING_SCREEN_ACTIVE ()->b
+constexpr uint64_t kNatIsInitLoadingActive      = 0x24BA3073F323F757ull; // DLC::GET_IS_INITIAL_LOADING_SCREEN_ACTIVE ()->b
+constexpr uint64_t kNatIsScreenFadedOut         = 0x20D007B80AB8D37Full; // CAMERA::IS_SCREEN_FADED_OUT ()->b
+constexpr uint64_t kNatIsScreenFadingOut        = 0x184772FFFD0C6410ull; // CAMERA::IS_SCREEN_FADING_OUT ()->b
+constexpr uint64_t kNatIsScreenFadingIn         = 0x005D10DBF313339Cull; // CAMERA::IS_SCREEN_FADING_IN ()->b
+constexpr uint64_t kNatIsPlayerSwitchInProgress = 0xAD6886E212DF34E0ull; // STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS ()->b
 
 // Exact prologue bytes verified against 1.0.2.1 game_scarlett_master.exe.
 constexpr std::array<uint8_t, 16> kSigRetainedUiAdvance = {
@@ -100,6 +122,26 @@ constexpr std::array<uint8_t, 16> kSigRetainedUiAdvance = {
 constexpr std::array<uint8_t, 16> kSigHudFaderChannels = {
     0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53,
     0x48, 0x83, 0xEC, 0x68, 0xC5, 0x78, 0x29, 0x4C
+};
+constexpr std::array<uint8_t, 16> kSigUiTweenAdvance = {
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+    0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x48
+};
+constexpr std::array<uint8_t, 16> kSigScaleformOrSmAdvance = {
+    0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0xC5,
+    0xF8, 0x29, 0x74, 0x24, 0x20, 0x48, 0x8B, 0xB1
+};
+constexpr std::array<uint8_t, 16> kSigUiTimerStart = {
+    0x56, 0x57, 0x8A, 0x44, 0x24, 0x38, 0x8B, 0x31,
+    0x44, 0x8A, 0x59, 0x10, 0x85, 0xF6, 0x74, 0x28
+};
+constexpr std::array<uint8_t, 16> kSigSetCamActiveWithInterp = {
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+    0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28
+};
+constexpr std::array<uint8_t, 16> kSigRenderScriptCams = {
+    0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83,
+    0xEC, 0x40, 0x44, 0x89, 0xC0, 0x40, 0x8A, 0xAC
 };
 constexpr std::array<uint8_t, 16> kSigUiInputRepeatTuning = {
     0x56, 0x57, 0x48, 0x83, 0xEC, 0x38, 0xC5, 0xF8,
@@ -125,27 +167,52 @@ constexpr std::array<uint8_t, 8> kSigGetHudMgr = {
     0x48, 0x8B, 0x05, 0x81, 0x20, 0xAD, 0x04, 0xC3
 };
 
-using RetainedUiAdvanceFn   = void(__fastcall*)(void* mgr, float dt_sec, uint8_t a3, uint8_t a4, uint64_t a5, uint32_t a6);
-using HudFaderChannelsFn    = void(__fastcall*)(void* fader, float dt_sec);
-using UiInputRepeatTuningFn = void(__fastcall*)(void* input_mgr);
-using UiScrollApplyFn       = int32_t(__fastcall*)(void* scroll_obj, const float* delta_xy);
-using PromptHoldTickFn      = int32_t(__fastcall*)(void* prompt, void* ctx);
-using HudScreenVisibleFn    = uint8_t(__fastcall*)(const void* entries, uint16_t count, uint32_t screen_hash);
+struct HudScreenEntry {
+    uint32_t hash;
+    uint32_t pad;
+    void*    screen;
+};
+static_assert(sizeof(HudScreenEntry) == 16u);
+
+using RetainedUiAdvanceFn        = void(__fastcall*)(void* mgr, float dt_sec, uint8_t a3, uint8_t a4, uint64_t a5, uint32_t a6);
+using HudFaderChannelsFn         = void(__fastcall*)(void* fader, float dt_sec);
+using UiTweenAdvanceFn           = void(__fastcall*)(void* tween_inst, float doc_rate, float override_dt);
+using ScaleformOrSmAdvanceFn     = void(__fastcall*)(void* obj, float dt_sec, uint8_t capture_display);
+using UiTimerStartFn             = void(__fastcall*)(void* timer, int32_t duration_ms, int32_t p2, uint8_t p3, uint8_t dir);
+using SetCamActiveWithInterpFn   = void(__fastcall*)(int32_t cam_to, int32_t cam_from, int32_t duration_ms, int32_t graph_pos, int32_t graph_rot);
+using RenderScriptCamsFn         = void(__fastcall*)(uint8_t render, uint8_t ease, int32_t ease_time_ms, uint8_t p3, uint8_t p4, int32_t p5);
+using UiInputRepeatTuningFn      = void(__fastcall*)(void* input_mgr);
+using UiScrollApplyFn            = int32_t(__fastcall*)(void* scroll_obj, const float* delta_xy);
+using PromptHoldTickFn           = int32_t(__fastcall*)(void* prompt, void* ctx);
+using HudScreenVisibleFn         = uint8_t(__fastcall*)(const void* entries, uint16_t count, uint32_t screen_hash);
+using HudGetItemFn               = const void*(__fastcall*)(const void* screen);
+using BetterAtmActiveFn          = bool(__cdecl*)();
+using BetterAtmRepeatMsFn        = void(__cdecl*)(uint32_t*, uint32_t*);
 
 vise::Host    g_host{};
 vise_handle_t g_hook_retained_ui{};
 vise_handle_t g_hook_hud_fader{};
+vise_handle_t g_hook_ui_tween{};
+vise_handle_t g_hook_scaleform{};
+vise_handle_t g_hook_ui_timer{};
+vise_handle_t g_hook_shop_cam_interp{};
+vise_handle_t g_hook_shop_cam_render{};
 vise_handle_t g_hook_input_repeat{};
 vise_handle_t g_hook_ui_scroll{};
 vise_handle_t g_hook_prompt_hold{};
 vise_handle_t g_tick_handle{};
 
-RetainedUiAdvanceFn   g_orig_retained_ui_advance   = nullptr;
-HudFaderChannelsFn    g_orig_hud_fader_channels    = nullptr;
-UiInputRepeatTuningFn g_orig_ui_input_repeat       = nullptr;
-UiScrollApplyFn       g_orig_ui_scroll_apply       = nullptr;
-PromptHoldTickFn      g_orig_prompt_hold_tick      = nullptr;
-HudScreenVisibleFn    g_hud_screen_visible         = nullptr;
+RetainedUiAdvanceFn      g_orig_retained_ui_advance   = nullptr;
+HudFaderChannelsFn       g_orig_hud_fader_channels    = nullptr;
+UiTweenAdvanceFn         g_orig_ui_tween_advance      = nullptr;
+ScaleformOrSmAdvanceFn   g_orig_scaleform_advance     = nullptr;
+UiTimerStartFn           g_orig_ui_timer_start        = nullptr;
+SetCamActiveWithInterpFn g_orig_set_cam_interp        = nullptr;
+RenderScriptCamsFn       g_orig_render_script_cams    = nullptr;
+UiInputRepeatTuningFn    g_orig_ui_input_repeat       = nullptr;
+UiScrollApplyFn          g_orig_ui_scroll_apply       = nullptr;
+PromptHoldTickFn         g_orig_prompt_hold_tick      = nullptr;
+HudScreenVisibleFn       g_hud_screen_visible         = nullptr;
 
 uint64_t g_image_base = 0;
 uint64_t g_image_size = 0;
@@ -154,29 +221,62 @@ struct Config {
     std::atomic<bool>     enabled{true};
     std::atomic<int>      toggle_vk{VK_SCROLL}; // ScrollLock (0x91)
     std::atomic<bool>     debug_log{false};
-    std::atomic<float>    ui_anim_scale{2.5f};
-    std::atomic<float>    hud_fade_scale{2.5f};
-    std::atomic<float>    max_ui_dt_sec{0.10f};
+    // Animation / instant-menu layer
+    std::atomic<float>    ui_anim_scale{20.0f};
+    std::atomic<float>    hud_fade_scale{20.0f};
+    std::atomic<float>    max_ui_dt_sec{2.0f};
     std::atomic<bool>     speed_up_hud_fades{true};
+    std::atomic<float>    ui_tween_scale{60.0f};
+    std::atomic<uint32_t> loop_tween_max_frames{12u};
+    std::atomic<uint32_t> scaleform_fast_forward_steps{4u};
+    std::atomic<bool>     instant_blur_timer{true};
+    // Shop camera blend speedup (strictly shop_menu only)
+    std::atomic<float>    shop_cam_blend_scale{0.0f};
+    std::atomic<uint32_t> max_shop_cam_blend_ms{0u};
+    // Input / scrolling / safe short menu holds
     std::atomic<float>    repeat_delay_scale{0.55f};
-    std::atomic<float>    repeat_interval_scale{0.50f};
+    std::atomic<float>    repeat_interval_scale{0.45f};
     std::atomic<uint32_t> min_repeat_delay_ms{100u};
     std::atomic<uint32_t> min_repeat_interval_ms{35u};
-    std::atomic<float>    scroll_speed_scale{1.75f};
-    std::atomic<float>    menu_hold_scale{0.45f};
-    std::atomic<uint32_t> min_hold_ms{150u};
+    std::atomic<float>    scroll_speed_scale{2.25f};
+    std::atomic<float>    menu_hold_scale{0.35f};
+    std::atomic<uint32_t> min_hold_ms{100u};
     std::atomic<uint32_t> max_safe_hold_ms{1200u};
 };
 
 Config g_cfg{};
 
-// Lock-free cutscene & Photo Mode snapshot updated on script tick.
-std::atomic<bool> g_in_cutscene{false};
-std::atomic<bool> g_in_photo_mode_tick{false};
+// Lock-free state snapshots updated on script tick.
+std::atomic<bool>     g_in_cutscene{false};
+std::atomic<bool>     g_in_photo_mode_tick{false};
+std::atomic<bool>     g_in_loading_or_fade{false};
+std::atomic<bool>     g_atm_ui_active{false};
+std::atomic<uint64_t> g_ui_frame_counter{0u};
+
+// Cached BetterAtm export probe (zero hard dependency).
+std::atomic<uint64_t> g_last_atm_probe_ms{0u};
+std::atomic<void*>    g_atm_active_fn{nullptr};
+std::atomic<void*>    g_atm_repeat_fn{nullptr};
+
+// Cached UiInputMgr pointer & vanilla repeat tuning for live ATM/ScrollLock restore.
+std::atomic<void*>    g_ui_input_mgr{nullptr};
+std::atomic<uint32_t> g_vanilla_repeat_delay_ms{0u};
+std::atomic<uint32_t> g_vanilla_repeat_interval_ms{0u};
+std::atomic<uint8_t>  g_repeat_applied_mode{0u}; // 0=vanilla, 1=snappy, 2=atm_calm
 
 // Hotkey polling state.
 std::atomic<uint64_t> g_last_key_poll_ms{0u};
 std::atomic<bool>     g_toggle_was_down{false};
+
+// Anti-strobe tracker for looping CoreUI tweens.
+constexpr size_t kTweenTrackSlots = 64u;
+struct TweenTrackEntry {
+    void*    tween_inst   = nullptr;
+    uint64_t last_frame   = 0u;
+    uint32_t streak       = 0u;
+};
+std::mutex                                     g_tween_mutex;
+std::array<TweenTrackEntry, kTweenTrackSlots>  g_tween_table{};
 
 // Ring buffer tracking already-shortened (prompt, startMs) hold initiations.
 constexpr size_t kHoldTrackSize = 16u;
@@ -184,13 +284,18 @@ struct HoldTrackEntry {
     void*    prompt   = nullptr;
     uint32_t start_ms = 0u;
 };
-std::mutex                                    g_hold_mutex;
-std::array<HoldTrackEntry, kHoldTrackSize>    g_hold_ring{};
-size_t                                        g_hold_next = 0u;
+std::mutex                                  g_hold_mutex;
+std::array<HoldTrackEntry, kHoldTrackSize>  g_hold_ring{};
+size_t                                      g_hold_next = 0u;
 
 // Telemetry counters.
 std::atomic<uint64_t> g_scaled_ui_frames{0u};
 std::atomic<uint64_t> g_scaled_fader_frames{0u};
+std::atomic<uint64_t> g_scaled_tween_calls{0u};
+std::atomic<uint64_t> g_skipped_loop_tweens{0u};
+std::atomic<uint64_t> g_fast_scaleform_calls{0u};
+std::atomic<uint64_t> g_instant_blur_starts{0u};
+std::atomic<uint64_t> g_snapped_shop_cams{0u};
 std::atomic<uint64_t> g_tuned_repeat_calls{0u};
 std::atomic<uint64_t> g_scaled_scroll_calls{0u};
 std::atomic<uint64_t> g_shortened_holds{0u};
@@ -346,17 +451,23 @@ void load_config(const std::wstring& ini_path)
 {
     const bool     enabled        = GetPrivateProfileIntW(L"General", L"Enabled", 1, ini_path.c_str()) != 0;
     const bool     debug_log      = GetPrivateProfileIntW(L"General", L"DebugLog", 0, ini_path.c_str()) != 0;
-    const float    ui_anim_scale  = read_ini_float(ini_path, L"Animation", L"UiAnimScale", 2.5f, 1.0f, 6.0f);
-    const float    hud_fade_scale = read_ini_float(ini_path, L"Animation", L"HudFadeScale", 2.5f, 1.0f, 6.0f);
-    const float    max_ui_dt      = read_ini_float(ini_path, L"Animation", L"MaxUiDtSec", 0.10f, 0.03f, 0.25f);
+    const float    ui_anim_scale  = read_ini_float(ini_path, L"Animation", L"UiAnimScale", 20.0f, 1.0f, 100.0f);
+    const float    hud_fade_scale = read_ini_float(ini_path, L"Animation", L"HudFadeScale", 20.0f, 1.0f, 100.0f);
+    const float    max_ui_dt      = read_ini_float(ini_path, L"Animation", L"MaxUiDtSec", 2.0f, 0.03f, 5.0f);
     const bool     speed_fades    = GetPrivateProfileIntW(L"Animation", L"SpeedUpHudFades", 1, ini_path.c_str()) != 0;
+    const float    tween_scale    = read_ini_float(ini_path, L"Animation", L"UiTweenScale", 60.0f, 1.0f, 120.0f);
+    const uint32_t loop_max_f     = read_ini_u32(ini_path, L"Animation", L"LoopTweenMaxFrames", 12u, 2u, 60u);
+    const uint32_t sf_steps       = read_ini_u32(ini_path, L"Animation", L"ScaleformFastForwardSteps", 4u, 1u, 12u);
+    const bool     inst_blur      = GetPrivateProfileIntW(L"Animation", L"InstantBlurTimer", 1, ini_path.c_str()) != 0;
+    const float    shop_cam_sc    = read_ini_float(ini_path, L"ShopCamera", L"ShopCamBlendScale", 0.0f, 0.0f, 1.0f);
+    const uint32_t max_shop_cam   = read_ini_u32(ini_path, L"ShopCamera", L"MaxShopCamBlendMs", 0u, 0u, 1000u);
     const float    rep_delay_sc   = read_ini_float(ini_path, L"Input", L"RepeatDelayScale", 0.55f, 0.20f, 1.0f);
-    const float    rep_int_sc     = read_ini_float(ini_path, L"Input", L"RepeatIntervalScale", 0.50f, 0.20f, 1.0f);
+    const float    rep_int_sc     = read_ini_float(ini_path, L"Input", L"RepeatIntervalScale", 0.45f, 0.20f, 1.0f);
     const uint32_t min_rep_delay  = read_ini_u32(ini_path, L"Input", L"MinRepeatDelayMs", 100u, 50u, 500u);
     const uint32_t min_rep_int    = read_ini_u32(ini_path, L"Input", L"MinRepeatIntervalMs", 35u, 20u, 250u);
-    const float    scroll_scale   = read_ini_float(ini_path, L"Input", L"ScrollSpeedScale", 1.75f, 1.0f, 4.0f);
-    const float    hold_scale     = read_ini_float(ini_path, L"Hold", L"MenuHoldScale", 0.45f, 0.20f, 1.0f);
-    const uint32_t min_hold_ms    = read_ini_u32(ini_path, L"Hold", L"MinHoldMs", 150u, 100u, 600u);
+    const float    scroll_scale   = read_ini_float(ini_path, L"Input", L"ScrollSpeedScale", 2.25f, 1.0f, 5.0f);
+    const float    hold_scale     = read_ini_float(ini_path, L"Hold", L"MenuHoldScale", 0.35f, 0.15f, 1.0f);
+    const uint32_t min_hold_ms    = read_ini_u32(ini_path, L"Hold", L"MinHoldMs", 100u, 50u, 600u);
     const uint32_t max_safe_hold  = read_ini_u32(ini_path, L"Hold", L"MaxSafeHoldMs", 1200u, 300u, 1500u);
 
     wchar_t key_w[64] = {};
@@ -374,6 +485,12 @@ void load_config(const std::wstring& ini_path)
     g_cfg.hud_fade_scale.store(hud_fade_scale, std::memory_order_relaxed);
     g_cfg.max_ui_dt_sec.store(max_ui_dt, std::memory_order_relaxed);
     g_cfg.speed_up_hud_fades.store(speed_fades, std::memory_order_relaxed);
+    g_cfg.ui_tween_scale.store(tween_scale, std::memory_order_relaxed);
+    g_cfg.loop_tween_max_frames.store(loop_max_f, std::memory_order_relaxed);
+    g_cfg.scaleform_fast_forward_steps.store(sf_steps, std::memory_order_relaxed);
+    g_cfg.instant_blur_timer.store(inst_blur, std::memory_order_relaxed);
+    g_cfg.shop_cam_blend_scale.store(shop_cam_sc, std::memory_order_relaxed);
+    g_cfg.max_shop_cam_blend_ms.store(max_shop_cam, std::memory_order_relaxed);
     g_cfg.repeat_delay_scale.store(rep_delay_sc, std::memory_order_relaxed);
     g_cfg.repeat_interval_scale.store(rep_int_sc, std::memory_order_relaxed);
     g_cfg.min_repeat_delay_ms.store(min_rep_delay, std::memory_order_relaxed);
@@ -384,10 +501,12 @@ void load_config(const std::wstring& ini_path)
     g_cfg.max_safe_hold_ms.store(max_safe_hold, std::memory_order_relaxed);
 
     log_line(VISE_LOG_INFO, true,
-             "config: Enabled=%d ToggleKey=%s(0x%02X) Anim=%.2fx Fade=%.2fx(all=%d) MaxDt=%.3f Rep=%.2f/%.2f(min=%u/%ums) Scroll=%.2fx Hold=%.2f(min=%u maxSafe=%ums) Debug=%d",
+             "config: Enabled=%d ToggleKey=%s(0x%02X) Anim=%.1fx Fade=%.1fx(all=%d) MaxDt=%.2f Tween=%.1fx(loop<=%u) SFSteps=%u Blur=%d ShopCam=%.2f(max=%ums) Rep=%.2f/%.2f(min=%u/%ums) Scroll=%.2fx Hold=%.2f(min=%u maxSafe=%ums) Debug=%d",
              enabled ? 1 : 0, key_label.c_str(), vk,
              static_cast<double>(ui_anim_scale), static_cast<double>(hud_fade_scale), speed_fades ? 1 : 0,
              static_cast<double>(max_ui_dt),
+             static_cast<double>(tween_scale), loop_max_f, sf_steps, inst_blur ? 1 : 0,
+             static_cast<double>(shop_cam_sc), max_shop_cam,
              static_cast<double>(rep_delay_sc), static_cast<double>(rep_int_sc), min_rep_delay, min_rep_int,
              static_cast<double>(scroll_scale),
              static_cast<double>(hold_scale), min_hold_ms, max_safe_hold, debug_log ? 1 : 0);
@@ -457,6 +576,82 @@ bool verify_signature(const char* name, uint64_t rva, std::span<const uint8_t> e
     return true;
 }
 
+// ---- BetterAtm coordination & live repeat-table sync ------------------------------------------
+
+bool poll_atm_active()
+{
+    auto* fn = reinterpret_cast<BetterAtmActiveFn>(g_atm_active_fn.load(std::memory_order_acquire));
+    if (!fn) {
+        const uint64_t now = GetTickCount64();
+        uint64_t prev = g_last_atm_probe_ms.load(std::memory_order_relaxed);
+        if (now - prev >= 1000u && g_last_atm_probe_ms.compare_exchange_strong(prev, now, std::memory_order_relaxed)) {
+            if (HMODULE mod = GetModuleHandleW(L"BetterAtm.asi")) {
+                if (FARPROC proc = GetProcAddress(mod, "BetterAtm_IsAtmUiActive")) {
+                    fn = reinterpret_cast<BetterAtmActiveFn>(proc);
+                    g_atm_active_fn.store(reinterpret_cast<void*>(fn), std::memory_order_release);
+                }
+                if (FARPROC rproc = GetProcAddress(mod, "BetterAtm_GetAtmRepeatMs")) {
+                    g_atm_repeat_fn.store(reinterpret_cast<void*>(rproc), std::memory_order_release);
+                }
+            }
+        }
+    }
+    const bool active = fn ? fn() : false;
+    g_atm_ui_active.store(active, std::memory_order_relaxed);
+    return active;
+}
+
+void sync_ui_input_repeat_table()
+{
+    void* mgr = g_ui_input_mgr.load(std::memory_order_acquire);
+    const uint32_t orig_delay    = g_vanilla_repeat_delay_ms.load(std::memory_order_relaxed);
+    const uint32_t orig_interval = g_vanilla_repeat_interval_ms.load(std::memory_order_relaxed);
+    if (!mgr || orig_delay == 0u || orig_interval == 0u)
+        return;
+
+    const bool atm_active = g_atm_ui_active.load(std::memory_order_relaxed);
+    const bool enabled    = g_cfg.enabled.load(std::memory_order_relaxed);
+    const uint8_t want_mode = atm_active ? 2u : (enabled ? 1u : 0u);
+    if (want_mode == g_repeat_applied_mode.load(std::memory_order_relaxed))
+        return;
+
+    auto* t = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(mgr) + kOffRepeatTable);
+    if (want_mode == 1u) {
+        const float    delay_scale    = g_cfg.repeat_delay_scale.load(std::memory_order_relaxed);
+        const float    interval_scale = g_cfg.repeat_interval_scale.load(std::memory_order_relaxed);
+        const uint32_t min_delay      = g_cfg.min_repeat_delay_ms.load(std::memory_order_relaxed);
+        const uint32_t min_interval   = g_cfg.min_repeat_interval_ms.load(std::memory_order_relaxed);
+        const uint32_t new_delay = std::min(
+            orig_delay,
+            std::max(min_delay, static_cast<uint32_t>(std::lround(static_cast<double>(orig_delay) * delay_scale))));
+        const uint32_t new_interval = std::min(
+            orig_interval,
+            std::max(min_interval, static_cast<uint32_t>(std::lround(static_cast<double>(orig_interval) * interval_scale))));
+        t[0] = new_delay;
+        t[2] = new_delay;
+        t[1] = new_interval;
+        t[3] = new_interval;
+    } else if (want_mode == 2u) {
+        uint32_t d = orig_delay;
+        uint32_t i = orig_interval;
+        if (auto* rfn = reinterpret_cast<BetterAtmRepeatMsFn>(g_atm_repeat_fn.load(std::memory_order_acquire))) {
+            rfn(&d, &i);
+            d = std::clamp(d, 100u, 1000u);
+            i = std::clamp(i, 60u, 600u);
+        }
+        t[0] = d;
+        t[2] = d;
+        t[1] = i;
+        t[3] = i;
+    } else {
+        t[0] = orig_delay;
+        t[2] = orig_delay;
+        t[1] = orig_interval;
+        t[3] = orig_interval;
+    }
+    g_repeat_applied_mode.store(want_mode, std::memory_order_relaxed);
+}
+
 // ---- Hotkey polling ---------------------------------------------------------------------------
 
 bool is_game_foreground()
@@ -486,11 +681,12 @@ void poll_toggle_hotkey()
     if (down && !was_down) {
         const bool next = !g_cfg.enabled.load(std::memory_order_relaxed);
         g_cfg.enabled.store(next, std::memory_order_relaxed);
+        sync_ui_input_repeat_table();
         log_line(VISE_LOG_INFO, true, "live toggle -> %s", next ? "ENABLED" : "DISABLED");
     }
 }
 
-// ---- UI state guards (strictly excluding cutscenes, Photo Mode & AlertScreen) -----------------
+// ---- UI state guards (strictly excluding loading, fades, cutscenes, Photo Mode & AlertScreen) -
 
 bool is_in_cutscene_or_photo_mode()
 {
@@ -498,13 +694,58 @@ bool is_in_cutscene_or_photo_mode()
         return true;
     if (g_in_photo_mode_tick.load(std::memory_order_relaxed))
         return true;
-    // Direct memory check catches Photo Mode even while script_tick is paused.
     if (g_image_base != 0) {
         const uint8_t photo_flags = *reinterpret_cast<const uint8_t*>(g_image_base + kRvaPhotoModeFlags);
         if ((photo_flags & 0x20u) != 0u)
             return true;
     }
     return false;
+}
+
+bool is_alert_screen_active()
+{
+    if (g_image_base == 0)
+        return true; // fail-safe
+    const auto* alert_mgr = *reinterpret_cast<const uint8_t* const*>(g_image_base + kRvaAlertScreenMgrPtr);
+    if (!alert_mgr)
+        return false;
+    return *reinterpret_cast<const uint32_t*>(alert_mgr + kOffAlertScreenActive) != 0u;
+}
+
+bool is_hard_excluded()
+{
+    return g_in_loading_or_fade.load(std::memory_order_relaxed) ||
+           is_in_cutscene_or_photo_mode() ||
+           is_alert_screen_active();
+}
+
+const void* find_hud_screen_obj(uint32_t screen_hash)
+{
+    if (g_image_base == 0)
+        return nullptr;
+    const auto* hud_mgr = *reinterpret_cast<const uint8_t* const*>(g_image_base + kRvaHudMgrPtr);
+    if (!hud_mgr)
+        return nullptr;
+    const auto* entries = *reinterpret_cast<const HudScreenEntry* const*>(hud_mgr + kOffHudMgrEntries);
+    const uint16_t count = *reinterpret_cast<const uint16_t*>(hud_mgr + kOffHudMgrCount);
+    if (!entries || count == 0u || count > 2048u)
+        return nullptr;
+
+    // Binary search matching HudScreenVisible (0x000E87B0).
+    size_t lo = 0u;
+    size_t hi = count;
+    while (lo < hi) {
+        const size_t mid = lo + ((hi - lo) >> 1u);
+        if (entries[mid].hash < screen_hash) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo < count && entries[lo].hash == screen_hash) {
+        return entries[lo].screen;
+    }
+    return nullptr;
 }
 
 bool is_hud_screen_visible(uint32_t screen_hash)
@@ -521,24 +762,50 @@ bool is_hud_screen_visible(uint32_t screen_hash)
     return g_hud_screen_visible(entries, count, screen_hash) != 0u;
 }
 
+// Catches opening (state=1), visible (state=2), and closing (state=3) frames on frame 0
+// so open/close/tab transitions are instant from the very first frame.
+bool is_hud_screen_active_or_transitioning(uint32_t screen_hash)
+{
+    if (is_hud_screen_visible(screen_hash))
+        return true;
+    const void* screen = find_hud_screen_obj(screen_hash);
+    if (!screen)
+        return false;
+    const auto* vtbl = *reinterpret_cast<const uint64_t* const*>(screen);
+    if (!vtbl)
+        return false;
+    const uint64_t get_item_addr = vtbl[5]; // +0x28
+    const uint8_t* item = nullptr;
+    if (get_item_addr == g_image_base + kRvaHudScreenDefaultGetItem) {
+        item = static_cast<const uint8_t*>(screen) + 0x18u;
+    } else if (get_item_addr >= g_image_base && get_item_addr < g_image_base + g_image_size) {
+        item = static_cast<const uint8_t*>(reinterpret_cast<HudGetItemFn>(get_item_addr)(screen));
+    }
+    if (!item)
+        return false;
+    const uint16_t suppressed = *reinterpret_cast<const uint16_t*>(item + kOffHudItemSuppressed);
+    const uint8_t  state      = *reinterpret_cast<const uint8_t*>(item + kOffHudItemState);
+    return suppressed == 0u && (state == 1u || state == 2u || state == 3u);
+}
+
 bool is_menu_or_shop_visible()
 {
-    return is_hud_screen_visible(kHashPauseMenu) || is_hud_screen_visible(kHashShopMenu);
+    return is_hud_screen_visible(kHashPauseMenu) ||
+           is_hud_screen_visible(kHashMapScreen) ||
+           is_hud_screen_visible(kHashShopMenu);
 }
 
-bool is_menu_screen_visible()
+bool is_menu_screen_active()
 {
-    return is_menu_or_shop_visible() || is_hud_screen_visible(kHashQuickSelect);
+    return is_hud_screen_active_or_transitioning(kHashPauseMenu) ||
+           is_hud_screen_active_or_transitioning(kHashMapScreen) ||
+           is_hud_screen_active_or_transitioning(kHashShopMenu) ||
+           is_hud_screen_active_or_transitioning(kHashQuickSelect);
 }
 
-bool is_alert_screen_active()
+bool is_shop_menu_active()
 {
-    if (g_image_base == 0)
-        return true; // fail-safe
-    const auto* alert_mgr = *reinterpret_cast<const uint8_t* const*>(g_image_base + kRvaAlertScreenMgrPtr);
-    if (!alert_mgr)
-        return false;
-    return *reinterpret_cast<const uint32_t*>(alert_mgr + kOffAlertScreenActive) != 0u;
+    return is_hud_screen_active_or_transitioning(kHashShopMenu);
 }
 
 bool is_caller_in_range(uint64_t ret_addr, uint64_t rva_start, uint64_t rva_end)
@@ -549,11 +816,13 @@ bool is_caller_in_range(uint64_t ret_addr, uint64_t rva_start, uint64_t rva_end)
     return rva >= rva_start && rva <= rva_end;
 }
 
-// ---- Script-tick observer (cutscene + Photo Mode flags) ---------------------------------------
+// ---- Script-tick observer (cutscene, Photo Mode, loading/fade, ATM coordination) --------------
 
 void VISE_CALL on_script_tick(void* /*user*/, double /*dt_seconds*/)
 {
     poll_toggle_hotkey();
+    poll_atm_active();
+    sync_ui_input_repeat_table();
 
     if (!g_host)
         return;
@@ -568,6 +837,23 @@ void VISE_CALL on_script_tick(void* /*user*/, double /*dt_seconds*/)
         const uint32_t flags = pause.return_u32();
         g_in_photo_mode_tick.store((flags & 0x80u) != 0u, std::memory_order_relaxed);
     }
+
+    bool loading_or_fade = false;
+    auto check_bool_native = [&](uint64_t hash) {
+        if (loading_or_fade)
+            return;
+        vise::NativeCall call{};
+        if (g_host.invoke_native(hash, call) == VISE_OK && call.return_bool()) {
+            loading_or_fade = true;
+        }
+    };
+    check_bool_native(kNatIsLoadingScreenActive);
+    check_bool_native(kNatIsInitLoadingActive);
+    check_bool_native(kNatIsScreenFadedOut);
+    check_bool_native(kNatIsScreenFadingOut);
+    check_bool_native(kNatIsScreenFadingIn);
+    check_bool_native(kNatIsPlayerSwitchInProgress);
+    g_in_loading_or_fade.store(loading_or_fade, std::memory_order_relaxed);
 }
 
 // ---- Hook 1: RetainedUI_Advance (RVA 0x0526ACF0) ----------------------------------------------
@@ -578,14 +864,17 @@ void __fastcall detour_retained_ui_advance(void* mgr, float dt_sec, uint8_t a3, 
     if (!g_orig_retained_ui_advance)
         return;
 
+    g_ui_frame_counter.fetch_add(1u, std::memory_order_relaxed);
     poll_toggle_hotkey();
+    poll_atm_active();
+    sync_ui_input_repeat_table();
 
     if (g_cfg.enabled.load(std::memory_order_relaxed) &&
         dt_sec > 0.0f && std::isfinite(dt_sec) &&
-        !is_in_cutscene_or_photo_mode()) {
+        !is_hard_excluded()) {
         const uint64_t ret_addr = reinterpret_cast<uint64_t>(_ReturnAddress());
         const bool from_hud_fade = is_caller_in_range(ret_addr, kCallerHudFadeStart, kCallerHudFadeEnd);
-        if (from_hud_fade || is_menu_screen_visible()) {
+        if (from_hud_fade || is_menu_screen_active()) {
             const float scale  = g_cfg.ui_anim_scale.load(std::memory_order_relaxed);
             const float max_dt = g_cfg.max_ui_dt_sec.load(std::memory_order_relaxed);
             if (scale > 1.0f && dt_sec < max_dt) {
@@ -607,8 +896,8 @@ void __fastcall detour_hud_fader_channels(void* fader, float dt_sec)
 
     if (g_cfg.enabled.load(std::memory_order_relaxed) &&
         dt_sec > 0.0f && std::isfinite(dt_sec) &&
-        !is_in_cutscene_or_photo_mode()) {
-        if (g_cfg.speed_up_hud_fades.load(std::memory_order_relaxed) || is_menu_screen_visible()) {
+        !is_hard_excluded()) {
+        if (g_cfg.speed_up_hud_fades.load(std::memory_order_relaxed) || is_menu_screen_active()) {
             const float scale  = g_cfg.hud_fade_scale.load(std::memory_order_relaxed);
             const float max_dt = g_cfg.max_ui_dt_sec.load(std::memory_order_relaxed);
             if (scale > 1.0f && dt_sec < max_dt) {
@@ -621,7 +910,183 @@ void __fastcall detour_hud_fader_channels(void* fader, float dt_sec)
     g_orig_hud_fader_channels(fader, dt_sec);
 }
 
-// ---- Hook 3: UiInputRepeatTuning (RVA 0x05845170) ---------------------------------------------
+// ---- Hook 3: UiTween_Advance (RVA 0x00591BF0) -------------------------------------------------
+// CoreUI timelines ignore RetainedUI_Advance's dtSec (CoreUI_Advance passes overrideDt = -1.0f).
+// Scaling doc_rate finishes menu/map/shop reveal & slide tweens in 1-2 frames.
+// Anti-strobe guard: any tween staying active past LoopTweenMaxFrames consecutive frames is an
+// infinite idle pulse/glow/spinner and automatically drops back to 1.0x vanilla rate.
+
+bool allow_tween_speedup(void* tween_inst)
+{
+    const uint64_t frame = g_ui_frame_counter.load(std::memory_order_relaxed);
+    const uint32_t max_streak = g_cfg.loop_tween_max_frames.load(std::memory_order_relaxed);
+
+    std::lock_guard<std::mutex> lock(g_tween_mutex);
+    TweenTrackEntry* match = nullptr;
+    TweenTrackEntry* oldest = &g_tween_table[0];
+    for (auto& e : g_tween_table) {
+        if (e.tween_inst == tween_inst) {
+            match = &e;
+            break;
+        }
+        if (e.tween_inst == nullptr || e.last_frame < oldest->last_frame) {
+            oldest = &e;
+        }
+    }
+
+    if (!match) {
+        oldest->tween_inst = tween_inst;
+        oldest->last_frame = frame;
+        oldest->streak     = 1u;
+        return true;
+    }
+
+    if (frame > match->last_frame + 6u) {
+        // Tween was idle and restarted -> fresh transition!
+        match->streak = 1u;
+    } else if (frame > match->last_frame) {
+        if (match->streak < 100000u)
+            ++match->streak;
+    }
+    match->last_frame = frame;
+
+    if (match->streak > max_streak) {
+        g_skipped_loop_tweens.fetch_add(1u, std::memory_order_relaxed);
+        return false;
+    }
+    return true;
+}
+
+void __fastcall detour_ui_tween_advance(void* tween_inst, float doc_rate, float override_dt)
+{
+    if (!g_orig_ui_tween_advance)
+        return;
+
+    if (tween_inst != nullptr &&
+        g_cfg.enabled.load(std::memory_order_relaxed) &&
+        doc_rate > 0.0f && std::isfinite(doc_rate) &&
+        !is_hard_excluded() &&
+        !g_atm_ui_active.load(std::memory_order_relaxed) &&
+        is_menu_screen_active()) {
+        const float scale = g_cfg.ui_tween_scale.load(std::memory_order_relaxed);
+        if (scale > 1.0f && allow_tween_speedup(tween_inst)) {
+            doc_rate = std::min(doc_rate * scale, 240.0f);
+            g_scaled_tween_calls.fetch_add(1u, std::memory_order_relaxed);
+        }
+    }
+
+    g_orig_ui_tween_advance(tween_inst, doc_rate, override_dt);
+}
+
+// ---- Hook 4: ScaleformOrSM_Advance (RVA 0x00590C90) -------------------------------------------
+// Engine clamps dtSec to 1.0 / movieFPS inside 0x00590C90. Calling N-1 extra non-capturing
+// sub-steps preserves AS3 frame scripts cleanly while fast-forwarding Scaleform reveals.
+
+thread_local bool tl_in_scaleform_substep = false;
+
+void __fastcall detour_scaleform_advance(void* obj, float dt_sec, uint8_t capture_display)
+{
+    if (!g_orig_scaleform_advance)
+        return;
+
+    if (!tl_in_scaleform_substep &&
+        obj != nullptr &&
+        g_cfg.enabled.load(std::memory_order_relaxed) &&
+        dt_sec > 0.0f && std::isfinite(dt_sec) &&
+        !is_hard_excluded() &&
+        !g_atm_ui_active.load(std::memory_order_relaxed) &&
+        is_menu_screen_active()) {
+        const uint32_t steps = g_cfg.scaleform_fast_forward_steps.load(std::memory_order_relaxed);
+        if (steps > 1u) {
+            tl_in_scaleform_substep = true;
+            for (uint32_t i = 1u; i < steps; ++i) {
+                g_orig_scaleform_advance(obj, dt_sec, 0u);
+            }
+            tl_in_scaleform_substep = false;
+            g_fast_scaleform_calls.fetch_add(1u, std::memory_order_relaxed);
+        }
+    }
+
+    g_orig_scaleform_advance(obj, dt_sec, capture_display);
+}
+
+// ---- Hook 5: UiTimer_Start (RVA 0x022FD7B0) ---------------------------------------------------
+// Surgically shortens ONLY the 300ms menu backdrop blur/dim timer at base + 0x078AEF20 to 1ms.
+
+void __fastcall detour_ui_timer_start(void* timer, int32_t duration_ms, int32_t p2, uint8_t p3, uint8_t dir)
+{
+    if (!g_orig_ui_timer_start)
+        return;
+
+    if (g_image_base != 0 &&
+        timer == reinterpret_cast<void*>(g_image_base + kRvaUiScreenBlurTimer) &&
+        g_cfg.enabled.load(std::memory_order_relaxed) &&
+        g_cfg.instant_blur_timer.load(std::memory_order_relaxed) &&
+        duration_ms > 1 &&
+        !is_hard_excluded()) {
+        duration_ms = 1; // positive non-zero avoids division by zero in UiTimer_Start
+        g_instant_blur_starts.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    g_orig_ui_timer_start(timer, duration_ms, p2, p3, dir);
+}
+
+// ---- Hook 6: SET_CAM_ACTIVE_WITH_INTERP_Impl (RVA 0x03CDEAA0) ---------------------------------
+// Strictly gated to active shop_menu (gun-mod / weapon / clothing shops) so gameplay & story
+// camera interpolations remain 100% untouched.
+
+void __fastcall detour_set_cam_active_with_interp(int32_t cam_to, int32_t cam_from, int32_t duration_ms,
+                                                  int32_t graph_pos, int32_t graph_rot)
+{
+    if (!g_orig_set_cam_interp)
+        return;
+
+    if (g_cfg.enabled.load(std::memory_order_relaxed) &&
+        duration_ms > 0 &&
+        !is_hard_excluded() &&
+        is_shop_menu_active()) {
+        const float    scale  = g_cfg.shop_cam_blend_scale.load(std::memory_order_relaxed);
+        const uint32_t max_ms = g_cfg.max_shop_cam_blend_ms.load(std::memory_order_relaxed);
+        const int32_t  scaled = static_cast<int32_t>(std::lround(static_cast<double>(duration_ms) * scale));
+        const int32_t  clamped = std::clamp(scaled, 0, static_cast<int32_t>(max_ms));
+        if (clamped < duration_ms) {
+            duration_ms = clamped;
+            g_snapped_shop_cams.fetch_add(1u, std::memory_order_relaxed);
+        }
+    }
+
+    g_orig_set_cam_interp(cam_to, cam_from, duration_ms, graph_pos, graph_rot);
+}
+
+// ---- Hook 7: RENDER_SCRIPT_CAMS_Impl (RVA 0x05B7EB50) -----------------------------------------
+
+void __fastcall detour_render_script_cams(uint8_t render, uint8_t ease, int32_t ease_time_ms,
+                                          uint8_t p3, uint8_t p4, int32_t p5)
+{
+    if (!g_orig_render_script_cams)
+        return;
+
+    if (g_cfg.enabled.load(std::memory_order_relaxed) &&
+        ease != 0u && ease_time_ms > 0 &&
+        !is_hard_excluded() &&
+        is_shop_menu_active()) {
+        const float    scale  = g_cfg.shop_cam_blend_scale.load(std::memory_order_relaxed);
+        const uint32_t max_ms = g_cfg.max_shop_cam_blend_ms.load(std::memory_order_relaxed);
+        const int32_t  scaled = static_cast<int32_t>(std::lround(static_cast<double>(ease_time_ms) * scale));
+        const int32_t  clamped = std::clamp(scaled, 0, static_cast<int32_t>(max_ms));
+        if (clamped < ease_time_ms) {
+            ease_time_ms = clamped;
+            if (ease_time_ms == 0) {
+                ease = 0u;
+            }
+            g_snapped_shop_cams.fetch_add(1u, std::memory_order_relaxed);
+        }
+    }
+
+    g_orig_render_script_cams(render, ease, ease_time_ms, p3, p4, p5);
+}
+
+// ---- Hook 8: UiInputRepeatTuning (RVA 0x05845170) ---------------------------------------------
 
 void __fastcall detour_ui_input_repeat_tuning(void* input_mgr)
 {
@@ -630,7 +1095,7 @@ void __fastcall detour_ui_input_repeat_tuning(void* input_mgr)
 
     g_orig_ui_input_repeat(input_mgr);
 
-    if (!input_mgr || !g_cfg.enabled.load(std::memory_order_relaxed))
+    if (!input_mgr)
         return;
 
     auto* t = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(input_mgr) + kOffRepeatTable);
@@ -639,6 +1104,16 @@ void __fastcall detour_ui_input_repeat_tuning(void* input_mgr)
 
     if (orig_delay == 0u || orig_delay > 10000u || orig_interval == 0u || orig_interval > 10000u)
         return;
+
+    g_ui_input_mgr.store(input_mgr, std::memory_order_release);
+    g_vanilla_repeat_delay_ms.store(orig_delay, std::memory_order_relaxed);
+    g_vanilla_repeat_interval_ms.store(orig_interval, std::memory_order_relaxed);
+
+    if (!g_cfg.enabled.load(std::memory_order_relaxed) || g_atm_ui_active.load(std::memory_order_relaxed)) {
+        g_repeat_applied_mode.store(0u, std::memory_order_relaxed);
+        sync_ui_input_repeat_table();
+        return;
+    }
 
     const float    delay_scale    = g_cfg.repeat_delay_scale.load(std::memory_order_relaxed);
     const float    interval_scale = g_cfg.repeat_interval_scale.load(std::memory_order_relaxed);
@@ -656,6 +1131,7 @@ void __fastcall detour_ui_input_repeat_tuning(void* input_mgr)
     t[2] = new_delay;
     t[1] = new_interval;
     t[3] = new_interval;
+    g_repeat_applied_mode.store(1u, std::memory_order_relaxed);
 
     const uint64_t n = g_tuned_repeat_calls.fetch_add(1u, std::memory_order_relaxed) + 1u;
     if (g_cfg.debug_log.load(std::memory_order_relaxed) || n == 1u) {
@@ -665,14 +1141,14 @@ void __fastcall detour_ui_input_repeat_tuning(void* input_mgr)
     }
 }
 
-// ---- Hook 4: UiScrollApply (RVA 0x02A2A260) ---------------------------------------------------
+// ---- Hook 9: UiScrollApply (RVA 0x02A2A260) ---------------------------------------------------
 
 int32_t __fastcall detour_ui_scroll_apply(void* scroll_obj, const float* delta_xy)
 {
     if (!g_orig_ui_scroll_apply)
         return 0;
 
-    if (delta_xy && g_cfg.enabled.load(std::memory_order_relaxed) && !is_in_cutscene_or_photo_mode()) {
+    if (delta_xy && g_cfg.enabled.load(std::memory_order_relaxed) && !is_hard_excluded()) {
         const uint64_t ret_addr = reinterpret_cast<uint64_t>(_ReturnAddress());
         if (is_caller_in_range(ret_addr, kCallerUiScrollStart, kCallerUiScrollEnd)) {
             const float scale = g_cfg.scroll_speed_scale.load(std::memory_order_relaxed);
@@ -687,7 +1163,7 @@ int32_t __fastcall detour_ui_scroll_apply(void* scroll_obj, const float* delta_x
     return g_orig_ui_scroll_apply(scroll_obj, delta_xy);
 }
 
-// ---- Hook 5: PromptHoldTick (RVA 0x022D7FE0) --------------------------------------------------
+// ---- Hook 10: PromptHoldTick (RVA 0x022D7FE0) -------------------------------------------------
 
 bool mark_hold_shortened_if_new(void* prompt, uint32_t start_ms)
 {
@@ -757,9 +1233,8 @@ int32_t __fastcall detour_prompt_hold_tick(void* prompt, void* ctx)
     const bool can_shorten =
         prompt != nullptr &&
         g_cfg.enabled.load(std::memory_order_relaxed) &&
-        !is_in_cutscene_or_photo_mode() &&
-        is_menu_or_shop_visible() &&
-        !is_alert_screen_active();
+        !is_hard_excluded() &&
+        is_menu_or_shop_visible();
 
     uint32_t start_before = 0u;
     if (can_shorten) {
@@ -787,32 +1262,47 @@ void rollback_registrations()
         g_host.unregister_tick(g_tick_handle);
         g_tick_handle = {};
     }
-    if (vise_handle_valid(g_hook_prompt_hold)) {
-        g_host.unregister_hook(g_hook_prompt_hold);
-        g_hook_prompt_hold = {};
+    auto unhook = [](vise_handle_t& h) {
+        if (vise_handle_valid(h)) {
+            g_host.unregister_hook(h);
+            h = {};
+        }
+    };
+    unhook(g_hook_prompt_hold);
+    unhook(g_hook_ui_scroll);
+    unhook(g_hook_input_repeat);
+    unhook(g_hook_shop_cam_render);
+    unhook(g_hook_shop_cam_interp);
+    unhook(g_hook_ui_timer);
+    unhook(g_hook_scaleform);
+    unhook(g_hook_ui_tween);
+    unhook(g_hook_hud_fader);
+    unhook(g_hook_retained_ui);
+
+    // Restore vanilla repeat cadence on shutdown.
+    if (void* mgr = g_ui_input_mgr.load(std::memory_order_acquire)) {
+        const uint32_t d = g_vanilla_repeat_delay_ms.load(std::memory_order_relaxed);
+        const uint32_t i = g_vanilla_repeat_interval_ms.load(std::memory_order_relaxed);
+        if (d > 0u && i > 0u) {
+            auto* t = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(mgr) + kOffRepeatTable);
+            t[0] = d; t[2] = d; t[1] = i; t[3] = i;
+        }
     }
-    if (vise_handle_valid(g_hook_ui_scroll)) {
-        g_host.unregister_hook(g_hook_ui_scroll);
-        g_hook_ui_scroll = {};
-    }
-    if (vise_handle_valid(g_hook_input_repeat)) {
-        g_host.unregister_hook(g_hook_input_repeat);
-        g_hook_input_repeat = {};
-    }
-    if (vise_handle_valid(g_hook_hud_fader)) {
-        g_host.unregister_hook(g_hook_hud_fader);
-        g_hook_hud_fader = {};
-    }
-    if (vise_handle_valid(g_hook_retained_ui)) {
-        g_host.unregister_hook(g_hook_retained_ui);
-        g_hook_retained_ui = {};
-    }
+
     g_orig_retained_ui_advance = nullptr;
     g_orig_hud_fader_channels  = nullptr;
+    g_orig_ui_tween_advance    = nullptr;
+    g_orig_scaleform_advance   = nullptr;
+    g_orig_ui_timer_start      = nullptr;
+    g_orig_set_cam_interp      = nullptr;
+    g_orig_render_script_cams  = nullptr;
     g_orig_ui_input_repeat     = nullptr;
     g_orig_ui_scroll_apply     = nullptr;
     g_orig_prompt_hold_tick    = nullptr;
     g_hud_screen_visible       = nullptr;
+    g_ui_input_mgr.store(nullptr, std::memory_order_release);
+    g_atm_active_fn.store(nullptr, std::memory_order_release);
+    g_atm_repeat_fn.store(nullptr, std::memory_order_release);
     g_image_base               = 0;
     g_image_size               = 0;
 }
@@ -872,6 +1362,11 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     const bool sigs_ok =
         verify_signature("RetainedUI_Advance", kRvaRetainedUiAdvance, kSigRetainedUiAdvance) &&
         verify_signature("HudFaderChannels", kRvaHudFaderChannels, kSigHudFaderChannels) &&
+        verify_signature("UiTween_Advance", kRvaUiTweenAdvance, kSigUiTweenAdvance) &&
+        verify_signature("ScaleformOrSM_Advance", kRvaScaleformOrSmAdvance, kSigScaleformOrSmAdvance) &&
+        verify_signature("UiTimer_Start", kRvaUiTimerStart, kSigUiTimerStart) &&
+        verify_signature("SET_CAM_ACTIVE_WITH_INTERP_Impl", kRvaSetCamActiveWithInterp, kSigSetCamActiveWithInterp) &&
+        verify_signature("RENDER_SCRIPT_CAMS_Impl", kRvaRenderScriptCams, kSigRenderScriptCams) &&
         verify_signature("UiInputRepeatTuning", kRvaUiInputRepeatTuning, kSigUiInputRepeatTuning) &&
         verify_signature("UiScrollApply", kRvaUiScrollApply, kSigUiScrollApply) &&
         verify_signature("PromptHoldTick", kRvaPromptHoldTick, kSigPromptHoldTick) &&
@@ -885,78 +1380,61 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
 
     if (!is_readable_range(g_image_base + kRvaHudMgrPtr, sizeof(void*)) ||
         !is_readable_range(g_image_base + kRvaAlertScreenMgrPtr, sizeof(void*)) ||
-        !is_readable_range(g_image_base + kRvaPhotoModeFlags, sizeof(uint8_t))) {
-        log_line(VISE_LOG_WARN, true, "global HUD/alert/photo-mode data RVAs unreadable — staying inert");
+        !is_readable_range(g_image_base + kRvaPhotoModeFlags, sizeof(uint8_t)) ||
+        !is_readable_range(g_image_base + kRvaUiScreenBlurTimer, 0x20u)) {
+        log_line(VISE_LOG_WARN, true, "global HUD/alert/photo-mode/blur data RVAs unreadable — staying inert");
         rollback_registrations();
         return VISE_OK;
     }
 
     g_hud_screen_visible = reinterpret_cast<HudScreenVisibleFn>(g_image_base + kRvaHudScreenVisible);
 
-    auto st = api.register_hook<void(__fastcall)(void*, float, uint8_t, uint8_t, uint64_t, uint32_t)>(
-        kRvaRetainedUiAdvance, &detour_retained_ui_advance, &g_orig_retained_ui_advance, &g_hook_retained_ui,
-        std::span<const uint8_t>(kSigRetainedUiAdvance));
-    if (st != VISE_OK) {
-        log_line(VISE_LOG_WARN, true, "register_hook(RetainedUI_Advance 0x%llX) failed (%s) — staying inert",
-                 kRvaRetainedUiAdvance, vise_status_name(st));
+    auto install_hook = [&]<typename Fn>(const char* name, uint64_t rva, Fn* detour, Fn** orig,
+                                         vise_handle_t* handle, std::span<const uint8_t> sig) -> bool {
+        const auto st = api.register_hook<Fn>(rva, detour, orig, handle, sig);
+        if (st != VISE_OK) {
+            log_line(VISE_LOG_WARN, true, "register_hook(%s 0x%llX) failed (%s) — rolling back",
+                     name, rva, vise_status_name(st));
+            return false;
+        }
+        return true;
+    };
+
+    const bool hooked_ok =
+        install_hook("RetainedUI_Advance", kRvaRetainedUiAdvance, &detour_retained_ui_advance, &g_orig_retained_ui_advance, &g_hook_retained_ui, kSigRetainedUiAdvance) &&
+        install_hook("HudFaderChannels", kRvaHudFaderChannels, &detour_hud_fader_channels, &g_orig_hud_fader_channels, &g_hook_hud_fader, kSigHudFaderChannels) &&
+        install_hook("UiTween_Advance", kRvaUiTweenAdvance, &detour_ui_tween_advance, &g_orig_ui_tween_advance, &g_hook_ui_tween, kSigUiTweenAdvance) &&
+        install_hook("ScaleformOrSM_Advance", kRvaScaleformOrSmAdvance, &detour_scaleform_advance, &g_orig_scaleform_advance, &g_hook_scaleform, kSigScaleformOrSmAdvance) &&
+        install_hook("UiTimer_Start", kRvaUiTimerStart, &detour_ui_timer_start, &g_orig_ui_timer_start, &g_hook_ui_timer, kSigUiTimerStart) &&
+        install_hook("SET_CAM_ACTIVE_WITH_INTERP_Impl", kRvaSetCamActiveWithInterp, &detour_set_cam_active_with_interp, &g_orig_set_cam_interp, &g_hook_shop_cam_interp, kSigSetCamActiveWithInterp) &&
+        install_hook("RENDER_SCRIPT_CAMS_Impl", kRvaRenderScriptCams, &detour_render_script_cams, &g_orig_render_script_cams, &g_hook_shop_cam_render, kSigRenderScriptCams) &&
+        install_hook("UiInputRepeatTuning", kRvaUiInputRepeatTuning, &detour_ui_input_repeat_tuning, &g_orig_ui_input_repeat, &g_hook_input_repeat, kSigUiInputRepeatTuning) &&
+        install_hook("UiScrollApply", kRvaUiScrollApply, &detour_ui_scroll_apply, &g_orig_ui_scroll_apply, &g_hook_ui_scroll, kSigUiScrollApply) &&
+        install_hook("PromptHoldTick", kRvaPromptHoldTick, &detour_prompt_hold_tick, &g_orig_prompt_hold_tick, &g_hook_prompt_hold, kSigPromptHoldTick);
+
+    if (!hooked_ok) {
         rollback_registrations();
         return VISE_OK;
     }
 
-    st = api.register_hook<void(__fastcall)(void*, float)>(
-        kRvaHudFaderChannels, &detour_hud_fader_channels, &g_orig_hud_fader_channels, &g_hook_hud_fader,
-        std::span<const uint8_t>(kSigHudFaderChannels));
-    if (st != VISE_OK) {
-        log_line(VISE_LOG_WARN, true, "register_hook(HudFaderChannels 0x%llX) failed (%s) — rolling back",
-                 kRvaHudFaderChannels, vise_status_name(st));
-        rollback_registrations();
-        return VISE_OK;
-    }
-
-    st = api.register_hook<void(__fastcall)(void*)>(
-        kRvaUiInputRepeatTuning, &detour_ui_input_repeat_tuning, &g_orig_ui_input_repeat, &g_hook_input_repeat,
-        std::span<const uint8_t>(kSigUiInputRepeatTuning));
-    if (st != VISE_OK) {
-        log_line(VISE_LOG_WARN, true, "register_hook(UiInputRepeatTuning 0x%llX) failed (%s) — rolling back",
-                 kRvaUiInputRepeatTuning, vise_status_name(st));
-        rollback_registrations();
-        return VISE_OK;
-    }
-
-    st = api.register_hook<int32_t(__fastcall)(void*, const float*)>(
-        kRvaUiScrollApply, &detour_ui_scroll_apply, &g_orig_ui_scroll_apply, &g_hook_ui_scroll,
-        std::span<const uint8_t>(kSigUiScrollApply));
-    if (st != VISE_OK) {
-        log_line(VISE_LOG_WARN, true, "register_hook(UiScrollApply 0x%llX) failed (%s) — rolling back",
-                 kRvaUiScrollApply, vise_status_name(st));
-        rollback_registrations();
-        return VISE_OK;
-    }
-
-    st = api.register_hook<int32_t(__fastcall)(void*, void*)>(
-        kRvaPromptHoldTick, &detour_prompt_hold_tick, &g_orig_prompt_hold_tick, &g_hook_prompt_hold,
-        std::span<const uint8_t>(kSigPromptHoldTick));
-    if (st != VISE_OK) {
-        log_line(VISE_LOG_WARN, true, "register_hook(PromptHoldTick 0x%llX) failed (%s) — rolling back",
-                 kRvaPromptHoldTick, vise_status_name(st));
-        rollback_registrations();
-        return VISE_OK;
-    }
-
-    st = api.register_tick(&on_script_tick, nullptr, &g_tick_handle);
-    if (st != VISE_OK) {
+    if (const auto st = api.register_tick(&on_script_tick, nullptr, &g_tick_handle); st != VISE_OK) {
         log_line(VISE_LOG_WARN, true, "register_tick failed (%s) — rolling back", vise_status_name(st));
         rollback_registrations();
         return VISE_OK;
     }
 
     log_line(VISE_LOG_INFO, true,
-             "hooked 5/5 UI hooks (RetainedUI=0x%08llX #%u, HudFader=0x%08llX #%u, Repeat=0x%08llX #%u, Scroll=0x%08llX #%u, PromptHold=0x%08llX #%u, tick=#%u, zero DX12 hooks)",
-             kRvaRetainedUiAdvance, g_hook_retained_ui.id,
-             kRvaHudFaderChannels, g_hook_hud_fader.id,
-             kRvaUiInputRepeatTuning, g_hook_input_repeat.id,
-             kRvaUiScrollApply, g_hook_ui_scroll.id,
-             kRvaPromptHoldTick, g_hook_prompt_hold.id,
+             "hooked 10/10 UI hooks (RetainedUI=#%u HudFader=#%u UiTween=#%u Scaleform=#%u BlurTimer=#%u ShopCamInterp=#%u ShopCamRender=#%u Repeat=#%u Scroll=#%u PromptHold=#%u tick=#%u, zero DX12 hooks)",
+             g_hook_retained_ui.id,
+             g_hook_hud_fader.id,
+             g_hook_ui_tween.id,
+             g_hook_scaleform.id,
+             g_hook_ui_timer.id,
+             g_hook_shop_cam_interp.id,
+             g_hook_shop_cam_render.id,
+             g_hook_input_repeat.id,
+             g_hook_ui_scroll.id,
+             g_hook_prompt_hold.id,
              g_tick_handle.id);
     return VISE_OK;
 }
@@ -967,16 +1445,24 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
         return;
 
     const bool had_hooks = vise_handle_valid(g_hook_retained_ui) || vise_handle_valid(g_hook_hud_fader) ||
-                           vise_handle_valid(g_hook_input_repeat) || vise_handle_valid(g_hook_ui_scroll) ||
-                           vise_handle_valid(g_hook_prompt_hold) || vise_handle_valid(g_tick_handle);
+                           vise_handle_valid(g_hook_ui_tween) || vise_handle_valid(g_hook_scaleform) ||
+                           vise_handle_valid(g_hook_ui_timer) || vise_handle_valid(g_hook_shop_cam_interp) ||
+                           vise_handle_valid(g_hook_shop_cam_render) || vise_handle_valid(g_hook_input_repeat) ||
+                           vise_handle_valid(g_hook_ui_scroll) || vise_handle_valid(g_hook_prompt_hold) ||
+                           vise_handle_valid(g_tick_handle);
 
     rollback_registrations();
 
     if (had_hooks) {
         log_line(VISE_LOG_INFO, true,
-                 "shutdown: cleanly unregistered all hooks & tick (ui=%llu fader=%llu repeat=%llu scroll=%llu holds=%llu)",
+                 "shutdown: cleanly unregistered all hooks & tick (ui=%llu fader=%llu tween=%llu loopSkip=%llu sf=%llu blur=%llu shopCam=%llu repeat=%llu scroll=%llu holds=%llu)",
                  static_cast<unsigned long long>(g_scaled_ui_frames.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_scaled_fader_frames.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_scaled_tween_calls.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_skipped_loop_tweens.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_fast_scaleform_calls.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_instant_blur_starts.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_snapped_shop_cams.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_tuned_repeat_calls.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_scaled_scroll_calls.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_shortened_holds.load(std::memory_order_relaxed)));

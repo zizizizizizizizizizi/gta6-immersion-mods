@@ -14,7 +14,7 @@ You need an existing working GTA VI (`1.0.2.1`) installation on VODKA with **VIS
 - VISE releases: <https://github.com/letilav0/VISE/releases>
 - Recommended `bin/vise.ini`: `enable_overlay = false` (keeps Streamline / DLSS-FG / Reflex clean).
 
-## Included Mods (6)
+## Included Mods (8)
 
 | ID | Mod | Version | Hotkeys / Controls | What It Does |
 |---|---|---|---|---|
@@ -23,7 +23,9 @@ You need an existing working GTA VI (`1.0.2.1`) installation on VODKA with **VIS
 | `shower_cam_unlock` | **Shower 360° Orbit Camera** | `4.0.0` | **`F2`** / **`Home`** / **`LB + D-Pad Down`** / **`LB + D-Pad Left`** | Smooth 360° safehouse shower orbit camera with 5-ray wall-collision stopping so the camera stops cleanly at bathroom walls instead of clipping through them (`RS` orbit, `LB+RY` zoom, `LB+LY` height, `LB+D-Pad Left` / `Home` 180° turn, `LB+D-Pad Down` / `F2` manual indoor toggle). |
 | `cutscene_photo_cam` | **Cutscene Photo Mode Free Camera** | `1.0.0` | **`End`** | Unlocks full Photo Mode free/orbit camera movement and zoom during story cutscenes and scripted scenes. |
 | `innocent_bystander` | **Innocent Bystander Police Blame Fix** | `1.0.0` | **`PageDown`** | Prevents police from blaming you for nearby ambient NPC violence or self-defense while leaving real player-initiated crimes and missions untouched. |
-| `snappy_menus` | **Snappy / Fast Menus** | `1.0.0` | **`ScrollLock`** | Speeds up cosmetic UI animations, HUD fades, menu D-pad/stick repeat speed, list scrolling, and short hold-to-confirm prompts while strictly excluding loading fades, asset streaming, camera blends, alert popups, world QTEs, cutscenes, and Photo Mode. |
+| `snappy_menus` | **Snappy / Fast Menus** | `2.0.0` | **`ScrollLock`** | Makes Pause open, Pause ↔ Map switches, gun-mod/shop category transitions, menu blur, list scrolling, and short hold prompts snap near-instant (1–2 frames) while strictly excluding loading screens, cutscenes, Photo Mode, player switches, alert popups, and long holds. |
+| `better_atm` | **Better ATM** | `1.0.0` | **`\`** / **`RB + D-Pad Up`** *(auto at ATMs)* | Real-ATM quick presets (**`$500`**, **`$1,000`**, **`$5,000`**, **`$10,000`**, **`Max`**, **`Custom`**) plus a calm `$100`/`$500` minimum stepper (never `$1`, no runaway acceleration) using authentic Cash ↔ Bank transfers. |
+| `partner_hurry` | **Partner Hurry Into Car** | `1.0.0` | *(automatic, freeroam)* | When you jog/sprint into a car in freeroam, your partner (Jason/Lucia) full-sprints to the car and climbs in 1.4× faster; walking casually stays vanilla. Strictly off during missions and cutscenes. |
 
 ## Quick Install or Update
 
@@ -44,5 +46,5 @@ You need an existing working GTA VI (`1.0.2.1`) installation on VODKA with **VIS
 
 ## Source Code & Licensing
 
-- **First-party plugins & Luau scripts** (`CutscenePhotoCam`, `InnocentBystander`, `SnappyMenus`, `no_cig_damage`, `shower_cam_unlock`): full source included under `src/` and `pack/bin/scripts/`.
+- **First-party plugins & Luau scripts** (`CutscenePhotoCam`, `InnocentBystander`, `SnappyMenus`, `BetterAtm`, `no_cig_damage`, `shower_cam_unlock`, `partner_hurry`): full source included under `src/` and `pack/bin/scripts/`.
 - **Modmee Character Editor** (`modmee.asi`, `modmee_core.dll`): compiled from upstream [`Modmee/modmee-character-editor`](https://github.com/Modmee/modmee-character-editor) `v0.36.4` (`f7a3d8f3`) under **GPL-3.0** ([`LICENSES/GPL-3.0-MODMEE.txt`](LICENSES/GPL-3.0-MODMEE.txt)) with all 4 custom patches included in [`patches/modmee/`](patches/modmee/).

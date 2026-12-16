@@ -1,6 +1,6 @@
 {
   "schema": "gta6-mod-pack.v1",
-  "pack_version": "2026.12.16",
+  "pack_version": "2026.12.16.2",
   "target_game_build": "1.0.2.1",
   "requires": {
     "runner": "skuza-oss/vodka",
@@ -219,29 +219,79 @@
       "id": "snappy_menus",
       "name": "Snappy / Fast Menus",
       "type": "asi",
-      "version": "1.0.0",
+      "version": "2.0.0",
       "source": "src/snappy_menus/SnappyMenus.cpp",
       "hotkeys": [
         "ScrollLock"
       ],
       "save_safe": true,
-      "summary": "Speeds up cosmetic UI animations, HUD fades, menu D-pad/stick repeat speed, list scrolling, and short hold-to-confirm menu prompts while strictly excluding loading fades, streaming gates, camera blends, alert popups, world QTEs, cutscenes, and Photo Mode (live ScrollLock toggle).",
+      "summary": "Makes Pause menu open, Pause<->Map switches, weapon/gun-mod & clothing shop category transitions, menu blur, list scrolling, and short hold prompts snap near-instant (1-2 frames) via 10 UI/shop-camera hooks while strictly excluding loading/streaming fades, cutscenes, Photo Mode, player switches, alert popups, world QTEs, and long/destructive holds (live ScrollLock toggle; coordinates calmly with BetterAtm).",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/SnappyMenus.asi",
           "install_rel": "bin/plugins/SnappyMenus.asi",
-          "sha256": "549f7bc2add5b68ca42c761144ea508c96546d3ce8b89b27eadeb0013efe1302",
-          "size_bytes": 233472,
+          "sha256": "0580d2b0aea0a09c44d9c2734ddcda36e6ebabdc370b6ee47d064c77a999e43f",
+          "size_bytes": 240640,
           "preserve_if_exists": false
         },
         {
           "kind": "config",
           "pack_rel": "pack/bin/plugins/SnappyMenus.ini",
           "install_rel": "bin/plugins/SnappyMenus.ini",
-          "sha256": "c5e1c8cfb532207c3d44bb939b5b000d6c22d3546ab17cda085b056c8d0a7f2b",
-          "size_bytes": 930,
+          "sha256": "ba3876ee86dd79269dd88a5be517c038fb2cf1e73a2d2028193b434f8b61c657",
+          "size_bytes": 1201,
           "preserve_if_exists": true
+        }
+      ]
+    },
+    {
+      "id": "better_atm",
+      "name": "Better ATM (Real-ATM Presets & Calm Stepper)",
+      "type": "asi",
+      "version": "1.0.0",
+      "source": "src/better_atm/BetterAtm.cpp",
+      "hotkeys": [
+        "Backslash (\\)",
+        "RB + D-Pad Up"
+      ],
+      "save_safe": true,
+      "summary": "Auto-opens a clean zero-DX12-hook real-ATM quick-preset bar ($500, $1,000, $5,000, $10,000, Max, Custom) when using an ATM (works on controller and keyboard), performs authentic Cash<->Bank transfers, and replaces the runaway $1->10,000+ stepper with a configurable $100/$500 minimum step and calm linear ramp.",
+      "files": [
+        {
+          "kind": "binary",
+          "pack_rel": "pack/bin/plugins/BetterAtm.asi",
+          "install_rel": "bin/plugins/BetterAtm.asi",
+          "sha256": "e49a05ecbb60670b49b523628dec208c8441716bdd46e05ea4a44b1e0cf22e85",
+          "size_bytes": 224768,
+          "preserve_if_exists": false
+        },
+        {
+          "kind": "config",
+          "pack_rel": "pack/bin/plugins/BetterAtm.ini",
+          "install_rel": "bin/plugins/BetterAtm.ini",
+          "sha256": "19d525318ebafe933bacba8e407c1a625c7f503056dade9837d029ab029e964d",
+          "size_bytes": 1433,
+          "preserve_if_exists": true
+        }
+      ]
+    },
+    {
+      "id": "partner_hurry",
+      "name": "Partner Hurry Into Car",
+      "type": "luau",
+      "version": "1.0.0",
+      "hotkeys": [],
+      "save_safe": true,
+      "summary": "In freeroam, when you jog or sprint up to/into a car (within ~2.25s), your partner (Jason/Lucia) and group companions immediately full-sprint to the vehicle and climb in 1.4x faster. Casual walking stays 100% vanilla. Strictly gated OFF during missions, cutscenes, loading, and player switches.",
+      "files": [
+        {
+          "kind": "script",
+          "pack_rel": "pack/bin/scripts/partner_hurry.luau",
+          "install_rel": "bin/scripts/partner_hurry.luau",
+          "sha256": "4ee206fdc30d4ee7eb2cb85b923df09ee335c89c98f055780b1c5ee46d6a5923",
+          "size_bytes": 19287,
+          "preserve_if_exists": false
         }
       ]
     }

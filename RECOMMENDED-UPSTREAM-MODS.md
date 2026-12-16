@@ -74,3 +74,4 @@ These mods and runtimes are maintained by their original authors and are **not**
 | `PageDown` | Innocent Bystander Police Blame Fix *(this pack)* |
 | `End` | Cutscene Photo Mode Free Camera *(this pack)* |
 | `ScrollLock` | Snappy / Fast Menus *(this pack)* |
+| `\` (Backslash) / `RB + D-Pad Up` | Better ATM manual toggle *(this pack; auto-opens at ATMs)* |

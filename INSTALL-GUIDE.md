@@ -64,13 +64,21 @@ Optional flags:
    - Files: `bin\plugins\InnocentBystander.asi`, `bin\plugins\InnocentBystander.ini`
    - Stops police from pinning nearby ambient NPC violence on the player and tracks self-defense when an NPC attacks first; passes through all real player-initiated crimes and mission scripts. Live toggle: **`PageDown`**.
 
-6. **`snappy_menus` (Snappy / Fast Menus)**
-   - Files: `bin\plugins\SnappyMenus.asi`, `bin\plugins\SnappyMenus.ini`
-   - Speeds up cosmetic UI animations, HUD fades, menu D-pad/stick repeat speed, list scrolling, and short hold-to-confirm prompts while strictly excluding loading fades, asset streaming, camera blends, alert popups, long holds (>1.2s), world QTEs, cutscenes, and Photo Mode. Live toggle: **`ScrollLock`**.
+6. **`snappy_menus` (Snappy / Fast Menus v2.0.0)**
+   - Files: `bin\plugins\SnappyMenus.asi`, `bin\plugins\SnappyMenus.ini` *(note: if upgrading from v1.0.0, pass `-ForceConfigs` or update `SnappyMenus.ini` to get the v2 instant defaults!)*.
+   - 10 UI & shop-camera hooks making Pause open, Pause ↔ Map switches, weapon/gun-mod & clothing shop category switches, menu blur, scrolling, and short menu holds snap near-instant (1–2 frames) while strictly excluding loading/streaming fades, cutscenes, Photo Mode, player switches, alert popups, world QTEs, and long holds. Live toggle: **`ScrollLock`**.
+
+7. **`better_atm` (Better ATM v1.0.0)**
+   - Files: `bin\plugins\BetterAtm.asi`, `bin\plugins\BetterAtm.ini`
+   - Auto-opens a crisp zero-DX12-hook preset bar at ATMs with **`$500`**, **`$1,000`**, **`$5,000`**, **`$10,000`**, **`Max`**, and **`Custom`** (controller `D-Pad`/`LB`/`RB`/`LT`/`RT`/`A`/`B` and keyboard `Arrows`/`Tab`/`-`/`+`/`1-5`/`Enter`/`Esc`), uses the game's real Cash ↔ Bank inventory transfer, never steps in `$1` (`$100`/`$500` min step + calm ramp), and coordinates with `SnappyMenus` for calm ATM repeat speed. Manual toggle: **`Backslash (\)`** or **`RB + D-Pad Up`** (LB not held).
+
+8. **`partner_hurry` (Partner Hurry Into Car v1.0.0)**
+   - File: `bin\scripts\partner_hurry.luau`
+   - Runtime-only, freeroam-only script: if you were jogging/sprinting up to a car (within ~2.25s), your partner (Jason/Lucia) and group companions full-sprint to the car and climb in 1.4× faster; walking casually stays 100% vanilla. Strictly off during missions, cutscenes, loading, and player switches.
 
 ## 5. Verifying After Install
 
-After launching the game once, check `<InstallRoot>\bin\vise.log` and plugin logs (`CutscenePhotoCam.log`, `InnocentBystander.log`, `SnappyMenus.log`, `modmee.log`):
+After launching the game once, check `<InstallRoot>\bin\vise.log` and plugin logs (`CutscenePhotoCam.log`, `InnocentBystander.log`, `SnappyMenus.log`, `BetterAtm.log`, `modmee.log`):
 - `vise.log` should show `failed=0` and all installed scripts loaded.
 - `modmee.log` should show `modmee core 0.36.4`.
 
