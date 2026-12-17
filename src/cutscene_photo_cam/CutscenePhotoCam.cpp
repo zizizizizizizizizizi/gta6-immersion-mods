@@ -1,4 +1,4 @@
-// CutscenePhotoCam.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (v2.3.0)
+// CutscenePhotoCam.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (v2.4.0)
 //
 // Unlocks GTA VI's native full Photo Mode camera (0x12FB39D9) during cutscenes,
 // load-in city cinematics, scripted scenes, and cinematic cameras, AND turns it into a
@@ -20,10 +20,14 @@
 //          framing shift.
 //        - Rotates in-place from the camera's own position using native OrbitOrient deltas
 //          ([cam + 0x1260] yaw, [cam + 0x1264] pitch) + native Photo Mode UI Roll slider
-//          ([dir + 0x3A4] / [dir + 0x3E0..0x3E4]).
-//        - Translates freely in camera-relative space (Left Stick + LT/RT or WASD+Q/E,
-//          L3/Shift fast, Ctrl precision, R / native Reset Camera to snap back) clamped
-//          to a generous sphere centered on the initial cinematic camera position.
+//          ([dir + 0x3A4] / [dir + 0x3E0..0x3E4]), with hysteresis-gated XInput Right Stick
+//          and Arrow-Key look fallback so fallback never double-applies with OrbitOrient.
+//        - Translates freely using GTA VI's native Photo Mode axis layout & damped feel:
+//          RT/LT (or E/Q) = forward/backward, Left Stick Y (or W/S) = world up/down,
+//          Left Stick X (or A/D) = strafe left/right, L3/Shift fast (2.5x), Ctrl slow
+//          (0.35x), R / native Reset Camera snaps back, with non-linear stick/trigger
+//          response curve and smooth exponential velocity/look damping, clamped to a
+//          generous sphere centered on the initial cinematic camera position.
 //   3. camPhotoModeSettingsBehavior::OnActivate (RVA 0x0425CBA0):
 //      Active ONLY when g_cutscene_session == true: raises narrow telephoto maxFov caps
 //      to at least MinWideFovDeg (75 deg) and re-normalizes params[4] so entry stays at
@@ -53,6 +57,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <share.h>
 #include <span>
 #include <string>
 #include <string_view>
@@ -60,13 +65,25 @@
 namespace {
 
 constexpr const char* kPluginName    = "CutscenePhotoCam";
-constexpr const char* kPluginVersion = "2.3.0";
+constexpr const char* kPluginVersion = "2.4.0";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 constexpr float kPi     = 3.14159265358979323846f;
 constexpr float kTwoPi  = 6.28318530717958647692f;
 constexpr float kDeg2Rad = kPi / 180.0f;
 constexpr float kMaxPitchRad = 85.0f * kDeg2Rad;
+
+// Native Photo Mode feel constants (v2.4.0): gentle default speed, non-linear stick/trigger
+// curve, exponential damping, and OrbitOrient hysteresis to prevent double-sensitivity.
+constexpr float kDefaultFreeCamSpeed     = 2.5f;  // m/s (matches normal Photo Mode framing pace)
+constexpr float kDefaultFreeCamLookSpeed = 1.0f;  // rad/s (~57 deg/s) for fallback look
+constexpr float kFastSpeedMult           = 2.5f;  // L3 / Shift
+constexpr float kSlowSpeedMult           = 0.35f; // Ctrl
+constexpr float kStickDeadzone           = 0.16f;
+constexpr uint8_t kTriggerDeadzone       = 20u;
+constexpr float kMoveSmoothTau           = 0.08f; // seconds (exponential velocity damping)
+constexpr float kLookSmoothTau           = 0.06f; // seconds (exponential fallback look damping)
+constexpr float kOrbitFallbackGraceSec   = 0.25f; // keep RS fallback quiet while OrbitOrient is active
 
 // Verified GTA VI 1.0.2.1 (game_scarlett_master.exe) PE identity & RVAs.
 constexpr uint32_t kExpectedCoffTimestamp = 0x6AF783D4u;
@@ -187,21 +204,25 @@ struct Vec3 {
 };
 
 struct FreeCamState {
-    void*    active_cam       = nullptr;
+    void*    active_cam         = nullptr;
     Vec3     anchor_pos{};
     Vec3     free_pos{};
-    float    init_yaw         = 0.0f;
-    float    init_pitch       = 0.0f;
-    float    init_roll        = 0.0f;
-    float    init_ui_roll_deg = 0.0f;
-    bool     ui_roll_latched  = false;
-    float    yaw              = 0.0f;
-    float    pitch            = 0.0f;
-    float    prev_orbit_yaw   = 0.0f;
-    float    prev_orbit_pitch = 0.0f;
-    uint64_t last_tick_qpc    = 0u;
-    bool     reset_key_down   = false;
-    bool     set_flag_0x04    = false;
+    Vec3     vel_world{};
+    float    init_yaw           = 0.0f;
+    float    init_pitch         = 0.0f;
+    float    init_roll          = 0.0f;
+    float    init_ui_roll_deg   = 0.0f;
+    bool     ui_roll_latched    = false;
+    float    yaw                = 0.0f;
+    float    pitch              = 0.0f;
+    float    prev_orbit_yaw     = 0.0f;
+    float    prev_orbit_pitch   = 0.0f;
+    float    orbit_active_timer = 0.0f;
+    float    smooth_look_x      = 0.0f;
+    float    smooth_look_y      = 0.0f;
+    uint64_t last_tick_qpc      = 0u;
+    bool     reset_key_down     = false;
+    bool     set_flag_0x04      = false;
 };
 
 vise::Host    g_host{};
@@ -222,8 +243,8 @@ std::atomic<bool>  g_enabled{true};
 std::atomic<bool>  g_override_script_locks{true};
 std::atomic<bool>  g_preserve_cutscene_pose{true};
 std::atomic<float> g_free_cam_radius{60.0f};
-std::atomic<float> g_free_cam_speed{8.0f};
-std::atomic<float> g_free_cam_look_speed{2.0f};
+std::atomic<float> g_free_cam_speed{kDefaultFreeCamSpeed};
+std::atomic<float> g_free_cam_look_speed{kDefaultFreeCamLookSpeed};
 std::atomic<float> g_min_wide_fov_deg{75.0f};
 std::atomic<bool>  g_debug_log{false};
 std::atomic<int>   g_toggle_vk{VK_END};
@@ -361,6 +382,20 @@ std::wstring get_plugin_directory()
     return full.substr(0, slash + 1);
 }
 
+float apply_response_curve(float s)
+{
+    const float sc = std::clamp(s, 0.0f, 1.0f);
+    // Gentle fine-framing response near deadzone (0.20*s + 0.80*s^2), full authority at 1.0.
+    return sc * (0.20f + 0.80f * sc);
+}
+
+float exp_smooth_alpha(float dt, float tau)
+{
+    if (!std::isfinite(dt) || dt <= 0.0f || tau <= 1e-5f)
+        return 1.0f;
+    return std::clamp(1.0f - std::exp(-dt / tau), 0.0f, 1.0f);
+}
+
 void open_log_file(const std::wstring& path)
 {
     std::lock_guard<std::mutex> lock(g_log_mutex);
@@ -368,7 +403,7 @@ void open_log_file(const std::wstring& path)
         std::fclose(g_log_file);
         g_log_file = nullptr;
     }
-    _wfopen_s(&g_log_file, path.c_str(), L"w");
+    g_log_file = _wfsopen(path.c_str(), L"w", _SH_DENYNO);
 }
 
 void close_log_file()
@@ -479,8 +514,8 @@ void load_config(const std::wstring& ini_path)
     const bool  override_locks = GetPrivateProfileIntW(L"General", L"OverrideScriptLocks", 1, ini_path.c_str()) != 0;
     const bool  preserve_pose  = GetPrivateProfileIntW(L"General", L"PreserveCutscenePose", 1, ini_path.c_str()) != 0;
     const float radius_m       = read_ini_float(ini_path, L"General", L"FreeCamRadius", 60.0f, 5.0f, 500.0f);
-    const float speed_mps      = read_ini_float(ini_path, L"General", L"FreeCamSpeed", 8.0f, 1.0f, 50.0f);
-    const float look_speed_rps = read_ini_float(ini_path, L"General", L"FreeCamLookSpeed", 2.0f, 0.3f, 8.0f);
+    const float speed_mps      = read_ini_float(ini_path, L"General", L"FreeCamSpeed", kDefaultFreeCamSpeed, 0.5f, 30.0f);
+    const float look_speed_rps = read_ini_float(ini_path, L"General", L"FreeCamLookSpeed", kDefaultFreeCamLookSpeed, 0.2f, 5.0f);
     const float min_wide_fov   = read_ini_float(ini_path, L"General", L"MinWideFovDeg", 75.0f, 40.0f, 110.0f);
     const bool  debug_log      = GetPrivateProfileIntW(L"General", L"DebugLog", 0, ini_path.c_str()) != 0;
 
@@ -925,20 +960,24 @@ void init_freecam_from_snapshot(void* cam, const uint8_t* dir)
     float ui_roll_deg = 0.0f;
     const bool ui_roll_ready = try_read_ui_roll_deg(dir, ui_roll_deg);
 
-    g_fc.active_cam       = cam;
-    g_fc.anchor_pos       = anchor;
-    g_fc.free_pos         = anchor;
-    g_fc.init_yaw         = init_yaw;
-    g_fc.init_pitch       = init_pitch;
-    g_fc.init_roll        = init_roll;
-    g_fc.init_ui_roll_deg = ui_roll_ready ? ui_roll_deg : 0.0f;
-    g_fc.ui_roll_latched  = ui_roll_ready;
-    g_fc.yaw              = init_yaw;
-    g_fc.pitch            = init_pitch;
-    g_fc.prev_orbit_yaw   = *reinterpret_cast<const float*>(c + kOffCamOrbitYaw);
-    g_fc.prev_orbit_pitch = *reinterpret_cast<const float*>(c + kOffCamOrbitPitch);
-    g_fc.last_tick_qpc    = static_cast<uint64_t>(qpc.QuadPart);
-    g_fc.reset_key_down   = false;
+    g_fc.active_cam         = cam;
+    g_fc.anchor_pos         = anchor;
+    g_fc.free_pos           = anchor;
+    g_fc.vel_world          = {};
+    g_fc.init_yaw           = init_yaw;
+    g_fc.init_pitch         = init_pitch;
+    g_fc.init_roll          = init_roll;
+    g_fc.init_ui_roll_deg   = ui_roll_ready ? ui_roll_deg : 0.0f;
+    g_fc.ui_roll_latched    = ui_roll_ready;
+    g_fc.yaw                = init_yaw;
+    g_fc.pitch              = init_pitch;
+    g_fc.prev_orbit_yaw     = *reinterpret_cast<const float*>(c + kOffCamOrbitYaw);
+    g_fc.prev_orbit_pitch   = *reinterpret_cast<const float*>(c + kOffCamOrbitPitch);
+    g_fc.orbit_active_timer = 0.0f;
+    g_fc.smooth_look_x      = 0.0f;
+    g_fc.smooth_look_y      = 0.0f;
+    g_fc.last_tick_qpc      = static_cast<uint64_t>(qpc.QuadPart);
+    g_fc.reset_key_down     = false;
 
     const float fov = *reinterpret_cast<const float*>(c + kOffCamFov);
     const uint8_t cap435 = dir ? dir[kOffDirectorCapFlags] : 0u;
@@ -1004,14 +1043,21 @@ void __fastcall detour_photo_cam_update(void* cam)
 
     // Poll XInput across all 4 slots (0..3) via System32\xinput1_4.dll so Moonlight/Sunshine
     // virtual controllers on slots 1..3 work identically to slot 0.
+    // Axis mapping matches GTA VI native Photo Mode (0x0425C8C0 + bindings.ini):
+    //   RT / LT (or E / Q)         -> move forward / backward (+Front / -Front)
+    //   Left Stick Y (or W / S)    -> move up / down (+WorldUp / -WorldUp)
+    //   Left Stick X (or D / A)    -> strafe right / left (+Right / -Right)
+    //   Right Stick (or Arrows)    -> rotate / look (native OrbitOrient primary + damped fallback)
     const bool fg = is_game_foreground();
     const bool pad_ok = is_gamepad_allowed();
 
-    float move_x = 0.0f; // strafe right/left
-    float move_y = 0.0f; // forward/back
-    float move_z = 0.0f; // world up/down
-    float look_x = 0.0f; // direct right-stick / arrow-key yaw fallback
-    float look_y = 0.0f; // direct right-stick / arrow-key pitch fallback
+    float move_right = 0.0f; // strafe right/left (LS X, D/A)
+    float move_fwd   = 0.0f; // forward/backward  (RT/LT, E/Q)
+    float move_up    = 0.0f; // world up/down     (LS Y, W/S)
+    float pad_look_x = 0.0f; // direct right-stick yaw fallback (only when OrbitOrient is idle)
+    float pad_look_y = 0.0f; // direct right-stick pitch fallback
+    float kb_look_x  = 0.0f; // direct arrow-key yaw
+    float kb_look_y  = 0.0f; // direct arrow-key pitch
     float speed_mult = 1.0f;
 
     if (pad_ok) {
@@ -1019,55 +1065,54 @@ void __fastcall detour_photo_cam_update(void* cam)
         if (g_xinput_get_state) {
             auto norm_stick = [](int16_t v) -> float {
                 const float f = std::clamp(static_cast<float>(v) / 32767.0f, -1.0f, 1.0f);
-                constexpr float kDz = 0.16f;
                 const float a = std::fabs(f);
-                if (a <= kDz)
+                if (a <= kStickDeadzone)
                     return 0.0f;
-                const float s = (a - kDz) / (1.0f - kDz);
-                return (f < 0.0f) ? -s : s;
+                const float s = (a - kStickDeadzone) / (1.0f - kStickDeadzone);
+                const float curved = apply_response_curve(s);
+                return (f < 0.0f) ? -curved : curved;
             };
             auto norm_trig = [](uint8_t v) -> float {
-                if (v <= 25u)
+                if (v <= kTriggerDeadzone)
                     return 0.0f;
-                return static_cast<float>(v - 25u) / 230.0f;
+                const float s = static_cast<float>(v - kTriggerDeadzone) /
+                                static_cast<float>(255u - kTriggerDeadzone);
+                return apply_response_curve(s);
             };
 
             for (uint32_t slot = 0u; slot < 4u; ++slot) {
                 XInputState pad{};
                 if (g_xinput_get_state(slot, &pad) != 0u)
                     continue;
-                move_x += norm_stick(pad.Gamepad.sThumbLX);
-                move_y += norm_stick(pad.Gamepad.sThumbLY);
-                move_z += norm_trig(pad.Gamepad.bRightTrigger) - norm_trig(pad.Gamepad.bLeftTrigger);
-                look_x += norm_stick(pad.Gamepad.sThumbRX);
-                look_y += norm_stick(pad.Gamepad.sThumbRY);
+                move_right += norm_stick(pad.Gamepad.sThumbLX);
+                move_up    += norm_stick(pad.Gamepad.sThumbLY);
+                move_fwd   += norm_trig(pad.Gamepad.bRightTrigger) - norm_trig(pad.Gamepad.bLeftTrigger);
+                pad_look_x += norm_stick(pad.Gamepad.sThumbRX);
+                pad_look_y += norm_stick(pad.Gamepad.sThumbRY);
                 if ((pad.Gamepad.wButtons & kPadLeftThumb) != 0u)
-                    speed_mult = 3.0f;
+                    speed_mult = kFastSpeedMult;
             }
         }
     }
 
     if (fg) {
-        if ((GetAsyncKeyState('D') & 0x8000) != 0) move_x += 1.0f;
-        if ((GetAsyncKeyState('A') & 0x8000) != 0) move_x -= 1.0f;
-        if ((GetAsyncKeyState('W') & 0x8000) != 0) move_y += 1.0f;
-        if ((GetAsyncKeyState('S') & 0x8000) != 0) move_y -= 1.0f;
-        if ((GetAsyncKeyState('E') & 0x8000) != 0 || (GetAsyncKeyState(VK_SPACE) & 0x8000) != 0) move_z += 1.0f;
-        if ((GetAsyncKeyState('Q') & 0x8000) != 0) move_z -= 1.0f;
-        if ((GetAsyncKeyState(VK_RIGHT) & 0x8000) != 0) look_x += 1.0f;
-        if ((GetAsyncKeyState(VK_LEFT) & 0x8000) != 0)  look_x -= 1.0f;
-        if ((GetAsyncKeyState(VK_UP) & 0x8000) != 0)    look_y += 1.0f;
-        if ((GetAsyncKeyState(VK_DOWN) & 0x8000) != 0)  look_y -= 1.0f;
-        if ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0) speed_mult = 3.0f;
-        if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) speed_mult = 0.35f;
+        if ((GetAsyncKeyState('D') & 0x8000) != 0) move_right += 1.0f;
+        if ((GetAsyncKeyState('A') & 0x8000) != 0) move_right -= 1.0f;
+        if ((GetAsyncKeyState('W') & 0x8000) != 0) move_up    += 1.0f;
+        if ((GetAsyncKeyState('S') & 0x8000) != 0) move_up    -= 1.0f;
+        if ((GetAsyncKeyState('E') & 0x8000) != 0) move_fwd   += 1.0f;
+        if ((GetAsyncKeyState('Q') & 0x8000) != 0) move_fwd   -= 1.0f;
+        if ((GetAsyncKeyState(VK_RIGHT) & 0x8000) != 0) kb_look_x += 1.0f;
+        if ((GetAsyncKeyState(VK_LEFT) & 0x8000) != 0)  kb_look_x -= 1.0f;
+        if ((GetAsyncKeyState(VK_UP) & 0x8000) != 0)    kb_look_y += 1.0f;
+        if ((GetAsyncKeyState(VK_DOWN) & 0x8000) != 0)  kb_look_y -= 1.0f;
+        if ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0)   speed_mult = kFastSpeedMult;
+        if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) speed_mult = kSlowSpeedMult;
     }
-
-    look_x = std::clamp(look_x, -1.0f, 1.0f);
-    look_y = std::clamp(look_y, -1.0f, 1.0f);
 
     // 1. In-place rotation from camera's own position via native OrbitOrient deltas
     //    (automatically respects native Photo Mode sensitivity, inversion, deadzone, and mouse/pad look),
-    //    with direct XInput Right Stick / Arrow-Key fallback whenever OrbitOrient delta is zero.
+    //    with hysteresis-gated XInput Right Stick fallback + always-on Arrow-Key fallback.
     bool orbit_moved = false;
     const float orbit_yaw   = *reinterpret_cast<const float*>(c + kOffCamOrbitYaw);
     const float orbit_pitch = *reinterpret_cast<const float*>(c + kOffCamOrbitPitch);
@@ -1086,11 +1131,32 @@ void __fastcall detour_photo_cam_update(void* cam)
         g_fc.prev_orbit_pitch = orbit_pitch;
     }
 
-    if (!orbit_moved && (look_x != 0.0f || look_y != 0.0f)) {
-        const float look_speed = g_free_cam_look_speed.load(std::memory_order_relaxed);
-        // RAGE convention: yaw = atan2(-front.x, front.y), so turning right decreases yaw.
-        g_fc.yaw   = wrap_pi(g_fc.yaw - look_x * look_speed * dt);
-        g_fc.pitch = std::clamp(g_fc.pitch + look_y * look_speed * dt, -kMaxPitchRad, kMaxPitchRad);
+    if (orbit_moved) {
+        g_fc.orbit_active_timer = kOrbitFallbackGraceSec;
+        g_fc.smooth_look_x = 0.0f;
+        g_fc.smooth_look_y = 0.0f;
+    } else if (g_fc.orbit_active_timer > 0.0f) {
+        g_fc.orbit_active_timer = std::max(0.0f, g_fc.orbit_active_timer - dt);
+    }
+
+    const float target_look_x = std::clamp(
+        kb_look_x + (g_fc.orbit_active_timer <= 0.0f ? pad_look_x : 0.0f), -1.0f, 1.0f);
+    const float target_look_y = std::clamp(
+        kb_look_y + (g_fc.orbit_active_timer <= 0.0f ? pad_look_y : 0.0f), -1.0f, 1.0f);
+
+    if (!orbit_moved) {
+        const float look_alpha = exp_smooth_alpha(dt, kLookSmoothTau);
+        g_fc.smooth_look_x += (target_look_x - g_fc.smooth_look_x) * look_alpha;
+        g_fc.smooth_look_y += (target_look_y - g_fc.smooth_look_y) * look_alpha;
+        if (target_look_x == 0.0f && std::fabs(g_fc.smooth_look_x) < 1e-4f) g_fc.smooth_look_x = 0.0f;
+        if (target_look_y == 0.0f && std::fabs(g_fc.smooth_look_y) < 1e-4f) g_fc.smooth_look_y = 0.0f;
+
+        if (g_fc.smooth_look_x != 0.0f || g_fc.smooth_look_y != 0.0f) {
+            const float look_speed = g_free_cam_look_speed.load(std::memory_order_relaxed);
+            // RAGE convention: yaw = atan2(-front.x, front.y), so turning right decreases yaw.
+            g_fc.yaw   = wrap_pi(g_fc.yaw - g_fc.smooth_look_x * look_speed * dt);
+            g_fc.pitch = std::clamp(g_fc.pitch + g_fc.smooth_look_y * look_speed * dt, -kMaxPitchRad, kMaxPitchRad);
+        }
     }
 
     // Honor native Photo Mode Reset Camera flag ([dir+0x436] & 0x08) or Keyboard R.
@@ -1099,9 +1165,13 @@ void __fastcall detour_photo_cam_update(void* cam)
     g_fc.reset_key_down = kb_reset_down;
     const bool native_reset = d != nullptr && ((d[kOffDirectorLockFlags] & 0x08u) != 0u);
     if (kb_reset_edge || native_reset) {
-        g_fc.free_pos = g_fc.anchor_pos;
-        g_fc.yaw      = g_fc.init_yaw;
-        g_fc.pitch    = g_fc.init_pitch;
+        g_fc.free_pos           = g_fc.anchor_pos;
+        g_fc.vel_world          = {};
+        g_fc.yaw                = g_fc.init_yaw;
+        g_fc.pitch              = g_fc.init_pitch;
+        g_fc.smooth_look_x      = 0.0f;
+        g_fc.smooth_look_y      = 0.0f;
+        g_fc.orbit_active_timer = 0.0f;
     }
 
     // Apply initial cinematic roll + live Photo Mode UI Roll slider delta (strictly gated on
@@ -1121,17 +1191,27 @@ void __fastcall detour_photo_cam_update(void* cam)
     Vec3 right{}, front{}, up{};
     build_basis_from_ypr(g_fc.yaw, g_fc.pitch, total_roll, right, front, up);
 
-    // 2. Camera-relative free translation (Left Stick + LT/RT or WASD+Q/E).
-    move_x = std::clamp(move_x, -1.0f, 1.0f);
-    move_y = std::clamp(move_y, -1.0f, 1.0f);
-    move_z = std::clamp(move_z, -1.0f, 1.0f);
+    // 2. Smoothly damped camera-relative free translation matching native Photo Mode axes:
+    //    RT/LT (E/Q) = forward/back, Left Stick Y (W/S) = world up/down, Left Stick X (A/D) = strafe.
+    move_right = std::clamp(move_right, -1.0f, 1.0f);
+    move_fwd   = std::clamp(move_fwd,   -1.0f, 1.0f);
+    move_up    = std::clamp(move_up,    -1.0f, 1.0f);
 
-    if (move_x != 0.0f || move_y != 0.0f || move_z != 0.0f) {
-        const float dist = g_free_cam_speed.load(std::memory_order_relaxed) * speed_mult * dt;
-        const Vec3 delta = vec_add(
-            vec_add(vec_scale(right, move_x * dist), vec_scale(front, move_y * dist)),
-            Vec3{ 0.0f, 0.0f, move_z * dist });
-        g_fc.free_pos = vec_add(g_fc.free_pos, delta);
+    const float speed = g_free_cam_speed.load(std::memory_order_relaxed) * speed_mult;
+    const Vec3 target_vel = vec_add(
+        vec_add(vec_scale(right, move_right * speed), vec_scale(front, move_fwd * speed)),
+        Vec3{ 0.0f, 0.0f, move_up * speed });
+
+    const float move_alpha = exp_smooth_alpha(dt, kMoveSmoothTau);
+    g_fc.vel_world = vec_add(g_fc.vel_world, vec_scale(vec_sub(target_vel, g_fc.vel_world), move_alpha));
+
+    const bool no_move_input = (move_right == 0.0f && move_fwd == 0.0f && move_up == 0.0f);
+    if (no_move_input && vec_len(g_fc.vel_world) < 1e-3f) {
+        g_fc.vel_world = {};
+    }
+
+    if (vec_len(g_fc.vel_world) > 0.0f) {
+        g_fc.free_pos = vec_add(g_fc.free_pos, vec_scale(g_fc.vel_world, dt));
 
         // Clamp within sphere centered on initial cinematic camera anchor (not distant player ped).
         const float max_r = g_free_cam_radius.load(std::memory_order_relaxed);

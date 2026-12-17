@@ -1,6 +1,6 @@
 {
   "schema": "gta6-mod-pack.v1",
-  "pack_version": "2026.12.17-r2",
+  "pack_version": "2026.12.17-r3",
   "target_game_build": "1.0.2.1",
   "requires": {
     "runner": "skuza-oss/vodka",
@@ -159,28 +159,28 @@
       "id": "cutscene_photo_cam",
       "name": "Cutscene Photo Mode Free Camera",
       "type": "asi",
-      "version": "2.3.0",
+      "version": "2.4.0",
       "source": "src/cutscene_photo_cam/CutscenePhotoCam.cpp",
       "hotkeys": [
         "End"
       ],
       "save_safe": true,
-      "summary": "Unlocks Photo Mode during story cutscenes, cinematics, and forced cameras while preserving the exact initial cinematic camera position, angle, and FOV (no zoom jump), fixing the 2nd+ story cutscene 90-degree CCW roll bug (gates UI roll baseline on native bParamsInitialized and matches native roll sign), and switching to natural camera-local free-cam movement (Left Stick + LT/RT or WASD + Q/E within a 60m radius). Normal gameplay Photo Mode untouched; live End toggle.",
+      "summary": "Unlocks Photo Mode during story cutscenes, cinematics, and forced cameras while preserving the exact initial cinematic camera position, upright roll (no 90-degree CCW roll), and FOV (no zoom jump), and matching GTA VI's native Photo Mode axes & gentle damped feel (RT/LT or E/Q forward/back, Left Stick Y or W/S up/down, Left Stick X or A/D strafe, 2.5 m/s move, 1.0 rad/s look with smooth stick curve and damping). Normal gameplay Photo Mode untouched; live End toggle.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/CutscenePhotoCam.asi",
           "install_rel": "bin/plugins/CutscenePhotoCam.asi",
-          "sha256": "e518612fd4780d27d4689e94ffc23d43329746b1498c6f020fe6a455f9238123",
-          "size_bytes": 256000,
+          "sha256": "d3fc6f1d54b798345a58a5ba3655f2da567a72d93c84b14c3cee55cbe3a62072",
+          "size_bytes": 260096,
           "preserve_if_exists": false
         },
         {
           "kind": "config",
           "pack_rel": "pack/bin/plugins/CutscenePhotoCam.ini",
           "install_rel": "bin/plugins/CutscenePhotoCam.ini",
-          "sha256": "26ea037cff72e826d865a8a38d5de813de53a7bb53a804d39ec9452b14cacfd9",
-          "size_bytes": 1211,
+          "sha256": "9818e4acac729e2cba940eada6217e1974e31a3ef223ea4f5b8e51d25e39608f",
+          "size_bytes": 1532,
           "preserve_if_exists": true
         }
       ]

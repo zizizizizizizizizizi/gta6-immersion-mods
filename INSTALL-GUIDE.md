@@ -56,9 +56,9 @@ Optional flags:
    - File: `bin\scripts\shower_cam_unlock.luau`
    - Auto-activates during safehouse showers (or manually indoors with `F2` / `LB + D-Pad Down`). Smooth 360° orbit (`RS` orbit, `LB+RY` zoom, `LB+LY` height, `Home` / `LB+D-Pad Left` 180° character turn) with 5-ray wall-collision stopping (`0.22 m` wall padding, smooth re-extend) so it stops cleanly at bathroom walls instead of clipping through them.
 
-4. **`cutscene_photo_cam` (Cutscene Photo Mode Free Camera v2.3.0)**
-   - Files: `bin\plugins\CutscenePhotoCam.asi`, `bin\plugins\CutscenePhotoCam.ini`
-   - 3 hooks strictly gated to cutscenes/cinematics: preserves the exact active cinematic camera position, upright orientation (fixing the 2nd+ cutscene 90° CCW roll bug via native `bParamsInitialized` gating), and FOV on Photo Mode entry (zero jump/zoom), rotates in-place around the camera itself (no distant character-pivot orbit), and flies camera-relative (`Left Stick + LT/RT` or `WASD + Q/E`) within a 60m radius. Leaves normal on-foot Photo Mode untouched. Live toggle: **`End`**.
+4. **`cutscene_photo_cam` (Cutscene Photo Mode Free Camera v2.4.0)**
+   - Files: `bin\plugins\CutscenePhotoCam.asi`, `bin\plugins\CutscenePhotoCam.ini` *(pass `-ForceConfigs` when upgrading so the calmer `2.5 m/s` / `1.0 rad/s` defaults apply!)*.
+   - 3 hooks strictly gated to cutscenes/cinematics: preserves the exact active cinematic camera position, upright orientation (zero 90° CCW roll), and FOV on Photo Mode entry (zero jump/zoom), rotates smoothly in-place around the camera itself, and matches GTA VI's native Photo Mode axes & gentle damped sensitivity (`RT/LT` or `E/Q` forward/back, `Left Stick Y` or `W/S` up/down, `Left Stick X` or `A/D` strafe, `L3`/`Shift` fast, `Ctrl` slow) within a 60m radius. Leaves normal on-foot Photo Mode untouched. Live toggle: **`End`**.
 
 5. **`innocent_bystander` (Innocent Bystander Police Blame Fix v1.1.0)**
    - Files: `bin\plugins\InnocentBystander.asi`, `bin\plugins\InnocentBystander.ini`
