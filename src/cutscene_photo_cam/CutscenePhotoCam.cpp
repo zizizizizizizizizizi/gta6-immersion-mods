@@ -1,4 +1,4 @@
-// CutscenePhotoCam.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (v2.1.0)
+// CutscenePhotoCam.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (v2.3.0)
 //
 // Unlocks GTA VI's native full Photo Mode camera (0x12FB39D9) during cutscenes,
 // load-in city cinematics, scripted scenes, and cinematic cameras, AND turns it into a
@@ -60,7 +60,7 @@
 namespace {
 
 constexpr const char* kPluginName    = "CutscenePhotoCam";
-constexpr const char* kPluginVersion = "2.2.0";
+constexpr const char* kPluginVersion = "2.3.0";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 constexpr float kPi     = 3.14159265358979323846f;
@@ -98,11 +98,14 @@ constexpr size_t kOffDirectorMinFov       = 0x3D8u; // float UI min FOV deg
 constexpr size_t kOffDirectorMaxFov       = 0x3DCu; // float UI max FOV deg
 constexpr size_t kOffDirectorMinRollDeg   = 0x3E0u; // float UI min Roll deg
 constexpr size_t kOffDirectorMaxRollDeg   = 0x3E4u; // float UI max Roll deg
+constexpr size_t kOffDirectorBlendAlpha   = 0x414u; // float [0..1] active param blend alpha (GetParams 0x032237E0)
+constexpr size_t kOffDirectorBlendStartMs = 0x424u; // uint32_t non-zero while param blend active
 constexpr size_t kOffDirectorRestrictRef1 = 0x42Cu; // int32_t UI-restricted script refcount
 constexpr size_t kOffDirectorRestrictRef2 = 0x430u; // int32_t move/zoom-locked script refcount
 constexpr size_t kOffDirectorStateFlags   = 0x434u; // bit1=active, bit2=prevActive, bit5=cinematic, bit6=script, bit7=cutscene
-constexpr size_t kOffDirectorCapFlags     = 0x435u; // bit1=fixedCam(0x7FCBDB51), bit2=fullCam(0x12FB39D9), bit6=uiUnlocked, bit7=uiRestricted
+constexpr size_t kOffDirectorCapFlags     = 0x435u; // bit1=fixedCam(0x7FCBDB51), bit2=fullCam(0x12FB39D9), bit3=paramsReady(0x08), bit6=uiUnlocked, bit7=uiRestricted
 constexpr size_t kOffDirectorLockFlags    = 0x436u; // bit0=cutscene/script lock, bit1=bounds lock, bit3=reset/orient override
+constexpr uint8_t kDirectorCapParamsReady = 0x08u;  // cleared by CreateCameraSelect (0x03223F8D), set by SetParamsImmediate (0x03224278)
 
 // Verified 0x12FB39D9 (Full Photo Mode camera) member offsets (1.0.2.1).
 constexpr size_t kOffCamFrameRight        = 0x0020u; // float[4] Right
@@ -191,6 +194,7 @@ struct FreeCamState {
     float    init_pitch       = 0.0f;
     float    init_roll        = 0.0f;
     float    init_ui_roll_deg = 0.0f;
+    bool     ui_roll_latched  = false;
     float    yaw              = 0.0f;
     float    pitch            = 0.0f;
     float    prev_orbit_yaw   = 0.0f;
@@ -324,10 +328,13 @@ void build_basis_from_ypr(float yaw, float pitch, float roll, Vec3& out_right, V
     const Vec3 right0 = vec_normalize(vec_cross(out_front, world_up), { 1.0f, 0.0f, 0.0f });
     const Vec3 up0    = vec_normalize(vec_cross(right0, out_front), { 0.0f, 0.0f, 1.0f });
 
+    // Matches verified GTA VI 1.0.2.1 Roll/Up component (0x007C6310 / 0x007C686A) &
+    // camPhotoModeSettingsBehavior::OnActivate (0x0425D411: atan2f(-Right.z, Up.z)):
+    // positive roll rotates around +Front so Up moves toward +Right and Right moves toward -Up.
     const float cr = std::cos(roll);
     const float sr = std::sin(roll);
-    out_right = vec_normalize(vec_add(vec_scale(right0, cr), vec_scale(up0, sr)), right0);
-    out_up    = vec_normalize(vec_sub(vec_scale(up0, cr), vec_scale(right0, sr)), up0);
+    out_right = vec_normalize(vec_sub(vec_scale(right0, cr), vec_scale(up0, sr)), right0);
+    out_up    = vec_normalize(vec_add(vec_scale(up0, cr), vec_scale(right0, sr)), up0);
 }
 
 // ---- File & host logging ----------------------------------------------------------------------
@@ -657,17 +664,44 @@ void poll_toggle_hotkey()
     g_toggle_was_down = down;
 }
 
-float read_ui_roll_deg(const uint8_t* dir)
+// Reads GTA VI's live Photo Mode UI Roll slider angle ONLY after camPhotoModeSettingsBehavior::OnActivate
+// has initialized director params ([dir + 0x435] & 0x08 == bParamsInitialized) and valid roll limits.
+// Prior to OnActivate on 2nd+ Photo Mode entries, ResetParams (0x05B77EE0) leaves params[5] = 1.0f while
+// [dir + 0x3E0/+0x3E4] still hold [-90, +90] from the previous session — reading it early latched +90 deg
+// and caused an exact 90-degree CCW frame roll once OnActivate reset params[5] to 0.5f (0 deg).
+bool try_read_ui_roll_deg(const uint8_t* dir, float& out_deg)
 {
     if (!dir)
-        return 0.0f;
-    const float t      = *reinterpret_cast<const float*>(dir + kOffDirectorParams + 5u * sizeof(float));
-    const float min_r  = *reinterpret_cast<const float*>(dir + kOffDirectorMinRollDeg);
-    const float max_r  = *reinterpret_cast<const float*>(dir + kOffDirectorMaxRollDeg);
-    if (!std::isfinite(t) || !std::isfinite(min_r) || !std::isfinite(max_r))
-        return 0.0f;
+        return false;
+    if ((dir[kOffDirectorCapFlags] & kDirectorCapParamsReady) == 0u)
+        return false;
+
+    const float min_r = *reinterpret_cast<const float*>(dir + kOffDirectorMinRollDeg);
+    const float max_r = *reinterpret_cast<const float*>(dir + kOffDirectorMaxRollDeg);
+    if (!std::isfinite(min_r) || !std::isfinite(max_r) || (max_r - min_r) <= 1e-3f)
+        return false;
+
+    float t = *reinterpret_cast<const float*>(dir + kOffDirectorParams + 5u * sizeof(float));
+    if (!std::isfinite(t))
+        return false;
+
+    // Match camPhotoModeDirector::GetParams (0x032237E0, 0x0322384F..0x03223868) blend interpolation.
+    const uint32_t blend_start_ms = *reinterpret_cast<const uint32_t*>(dir + kOffDirectorBlendStartMs);
+    if (blend_start_ms != 0u) {
+        const float b     = *reinterpret_cast<const float*>(dir + kOffDirectorBlendParams + 5u * sizeof(float));
+        const float alpha = *reinterpret_cast<const float*>(dir + kOffDirectorBlendAlpha);
+        if (std::isfinite(b) && std::isfinite(alpha)) {
+            const float ac = std::clamp(alpha, 0.0f, 1.0f);
+            t = t + (b - t) * ac;
+        }
+    }
+
+    if (!std::isfinite(t))
+        return false;
+
     const float tc = std::clamp(t, 0.0f, 1.0f);
-    return min_r + (max_r - min_r) * tc;
+    out_deg = min_r + (max_r - min_r) * tc;
+    return std::isfinite(out_deg);
 }
 
 void* get_live_photo_dir()
@@ -882,10 +916,14 @@ void init_freecam_from_snapshot(void* cam, const uint8_t* dir)
         world_up = { 0.0f, 1.0f, 0.0f };
     const Vec3 right0 = vec_normalize(vec_cross(init_front, world_up), { 1.0f, 0.0f, 0.0f });
     const Vec3 up0    = vec_normalize(vec_cross(right0, init_front), { 0.0f, 0.0f, 1.0f });
-    const float init_roll = std::atan2(vec_dot(init_right, up0), vec_dot(init_right, right0));
+    // Matches native GTA VI roll sign (0x007C6310 & 0x0425D411: atan2(-Right.z, Up.z)).
+    const float init_roll = std::atan2(-vec_dot(init_right, up0), vec_dot(init_right, right0));
 
     LARGE_INTEGER qpc{};
     QueryPerformanceCounter(&qpc);
+
+    float ui_roll_deg = 0.0f;
+    const bool ui_roll_ready = try_read_ui_roll_deg(dir, ui_roll_deg);
 
     g_fc.active_cam       = cam;
     g_fc.anchor_pos       = anchor;
@@ -893,7 +931,8 @@ void init_freecam_from_snapshot(void* cam, const uint8_t* dir)
     g_fc.init_yaw         = init_yaw;
     g_fc.init_pitch       = init_pitch;
     g_fc.init_roll        = init_roll;
-    g_fc.init_ui_roll_deg = read_ui_roll_deg(dir);
+    g_fc.init_ui_roll_deg = ui_roll_ready ? ui_roll_deg : 0.0f;
+    g_fc.ui_roll_latched  = ui_roll_ready;
     g_fc.yaw              = init_yaw;
     g_fc.pitch            = init_pitch;
     g_fc.prev_orbit_yaw   = *reinterpret_cast<const float*>(c + kOffCamOrbitYaw);
@@ -902,15 +941,19 @@ void init_freecam_from_snapshot(void* cam, const uint8_t* dir)
     g_fc.reset_key_down   = false;
 
     const float fov = *reinterpret_cast<const float*>(c + kOffCamFov);
+    const uint8_t cap435 = dir ? dir[kOffDirectorCapFlags] : 0u;
     log_line(VISE_LOG_INFO, g_debug_log.load(std::memory_order_relaxed),
-             "freecam latched (snapshot=%d): anchor=(%.2f, %.2f, %.2f) yaw=%.1fdeg pitch=%.1fdeg roll=%.1fdeg fov=%.1f radius=%.1fm",
+             "freecam latched (snapshot=%d): anchor=(%.2f, %.2f, %.2f) yaw=%.1fdeg pitch=%.1fdeg roll=%.1fdeg fov=%.1f radius=%.1fm cap435=0x%02X uiRollLatched=%d uiRoll=%.1fdeg",
              used_snapshot ? 1 : 0,
              static_cast<double>(anchor.x), static_cast<double>(anchor.y), static_cast<double>(anchor.z),
              static_cast<double>(init_yaw / kDeg2Rad),
              static_cast<double>(init_pitch / kDeg2Rad),
              static_cast<double>(init_roll / kDeg2Rad),
              static_cast<double>(fov),
-             static_cast<double>(g_free_cam_radius.load(std::memory_order_relaxed)));
+             static_cast<double>(g_free_cam_radius.load(std::memory_order_relaxed)),
+             static_cast<unsigned>(cap435),
+             ui_roll_ready ? 1 : 0,
+             static_cast<double>(g_fc.init_ui_roll_deg));
 }
 
 void __fastcall detour_photo_cam_update(void* cam)
@@ -1061,8 +1104,18 @@ void __fastcall detour_photo_cam_update(void* cam)
         g_fc.pitch    = g_fc.init_pitch;
     }
 
-    // Apply initial cinematic roll + live Photo Mode UI Roll slider delta.
-    const float ui_roll_delta_rad = (read_ui_roll_deg(d) - g_fc.init_ui_roll_deg) * kDeg2Rad;
+    // Apply initial cinematic roll + live Photo Mode UI Roll slider delta (strictly gated on
+    // native bParamsInitialized [dir + 0x435] & 0x08 so pre-OnActivate params[5]=1.0f never latches).
+    float ui_roll_delta_rad = 0.0f;
+    float cur_ui_roll_deg   = 0.0f;
+    if (try_read_ui_roll_deg(d, cur_ui_roll_deg)) {
+        if (!g_fc.ui_roll_latched) {
+            g_fc.init_ui_roll_deg = cur_ui_roll_deg;
+            g_fc.ui_roll_latched  = true;
+        } else {
+            ui_roll_delta_rad = (cur_ui_roll_deg - g_fc.init_ui_roll_deg) * kDeg2Rad;
+        }
+    }
     const float total_roll = g_fc.init_roll + ui_roll_delta_rad;
 
     Vec3 right{}, front{}, up{};
@@ -1136,6 +1189,17 @@ void __fastcall detour_settings_on_activate(void* beh)
         const float norm = std::clamp((init_fov - min_fov) / (target_max - min_fov), 0.0f, 1.0f);
         *param_fov = norm;
         *blend_fov = norm;
+    }
+
+    // Re-latch UI Roll baseline right after OnActivate populates [dir + 0x3A4] & sets [dir + 0x435] |= 0x08.
+    if (g_fc.active_cam != nullptr) {
+        float ui_roll_deg = 0.0f;
+        if (try_read_ui_roll_deg(d, ui_roll_deg)) {
+            g_fc.init_ui_roll_deg = ui_roll_deg;
+            g_fc.ui_roll_latched  = true;
+        } else {
+            g_fc.ui_roll_latched = false;
+        }
     }
 }
 

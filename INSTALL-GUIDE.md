@@ -56,9 +56,9 @@ Optional flags:
    - File: `bin\scripts\shower_cam_unlock.luau`
    - Auto-activates during safehouse showers (or manually indoors with `F2` / `LB + D-Pad Down`). Smooth 360° orbit (`RS` orbit, `LB+RY` zoom, `LB+LY` height, `Home` / `LB+D-Pad Left` 180° character turn) with 5-ray wall-collision stopping (`0.22 m` wall padding, smooth re-extend) so it stops cleanly at bathroom walls instead of clipping through them.
 
-4. **`cutscene_photo_cam` (Cutscene Photo Mode Free Camera v2.2.0)**
+4. **`cutscene_photo_cam` (Cutscene Photo Mode Free Camera v2.3.0)**
    - Files: `bin\plugins\CutscenePhotoCam.asi`, `bin\plugins\CutscenePhotoCam.ini`
-   - 3 hooks strictly gated to cutscenes/cinematics: preserves the exact active cinematic camera position, orientation, and FOV on Photo Mode entry (zero jump/zoom), rotates in-place around the camera itself (no distant character-pivot orbit), and flies camera-relative (`Left Stick + LT/RT` or `WASD + Q/E`) within a 60m radius. Leaves normal on-foot Photo Mode untouched. Live toggle: **`End`**.
+   - 3 hooks strictly gated to cutscenes/cinematics: preserves the exact active cinematic camera position, upright orientation (fixing the 2nd+ cutscene 90° CCW roll bug via native `bParamsInitialized` gating), and FOV on Photo Mode entry (zero jump/zoom), rotates in-place around the camera itself (no distant character-pivot orbit), and flies camera-relative (`Left Stick + LT/RT` or `WASD + Q/E`) within a 60m radius. Leaves normal on-foot Photo Mode untouched. Live toggle: **`End`**.
 
 5. **`innocent_bystander` (Innocent Bystander Police Blame Fix v1.1.0)**
    - Files: `bin\plugins\InnocentBystander.asi`, `bin\plugins\InnocentBystander.ini`
@@ -68,9 +68,9 @@ Optional flags:
    - Files: `bin\plugins\SnappyMenus.asi`, `bin\plugins\SnappyMenus.ini` *(pass `-ForceConfigs` when upgrading so new v2.1 defaults apply!)*.
    - 10 UI & shop-camera hooks with fixed 1 ms menu blur, all 9 Pause sub-screens covered, 8 full-frame Scaleform fast-forward steps, instant shop camera snaps, fast scrolling, and short menu holds — strictly excluding loading/streaming fades, cutscenes, Photo Mode, ATM screens, player switches, alert popups, world QTEs, and long holds. Live toggle: **`ScrollLock`**.
 
-7. **`better_atm` (Better ATM v2.1.0)**
-   - Files: `bin\plugins\BetterAtm.asi`, `bin\plugins\BetterAtm.ini`
-   - 5 hooks targeting GTA VI's real ATM screen (`0x81B00DFB`) and ViewModel / UIEVENTS system: auto-opens a zero-DX12-hook preset bar at ATMs (`$500`, `$1,000`, `$5,000`, `$10,000`, `Max`, `Custom`; controller `D-Pad`/`LB`/`RB`/`LT`/`RT`/`A`/`B` and keyboard `Arrows`/`Tab`/`-`/`+`/`1-5`/`Enter`/`Esc`), executes authentic Cash ↔ Bank inventory transfers, and quantizes the vanilla ATM stepper to configurable `$100`/`$500` minimum steps (never `$1`) with a calm linear ramp. Manual toggle: **`Backslash (\)`** or **`RB + D-Pad Up`** (LB not held).
+7. **`better_atm` (Better ATM v3.0.0)**
+   - Files: `bin\plugins\BetterAtm.asi`, `bin\plugins\BetterAtm.ini` *(pass `-ForceConfigs` when upgrading from v2.x so the simplified v3.0 INI applies cleanly)*.
+   - Pure native ATM stepper fix (ZERO overlay window, ZERO DX12 hooks, ZERO hotkeys): strictly gated to GTA VI's active ATM HUD screen (`0x81B00DFB`), verifies exact integer ViewModel fields, enforces `$100` minimum discrete steps (configurable in `BetterAtm.ini`, never `$1`) with a calm `$100`/`$500`/`$1,000` hold ramp that persists across releasing and pressing again without snapping back, and strictly honors GTA VI's live dynamic withdrawal limit and bank account capacity.
 
 8. **`partner_hurry` (Partner Hurry Into Car v1.1.0)**
    - File: `bin\scripts\partner_hurry.luau`

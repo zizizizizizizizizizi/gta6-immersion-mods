@@ -10,7 +10,7 @@ These mods and runtimes are maintained by their original authors and are **not**
 
 - **Official repo:** <https://github.com/letilav0/VISE>
 - **Tested version:** `v0.6.2` (`VISE-Runner-Bundle-0.6.2-windows-x64.zip` + `SHA256SUMS.txt`)
-- **What it does:** ASI + Luau + VFS loader required by all 6 mods in this pack (`xinput1_4.dll`, `vise_core.dll`, `profiles/1.0.2.1.json`, `profiles/natives.1.0.2.1.json`, `plugins/vise-luau.asi`, `plugins/vise-vfs.asi`).
+- **What it does:** ASI + Luau + VFS loader required by all 8 mods in this pack (`xinput1_4.dll`, `vise_core.dll`, `profiles/1.0.2.1.json`, `profiles/natives.1.0.2.1.json`, `plugins/vise-luau.asi`, `plugins/vise-vfs.asi`).
 - **Recommended clean config (`bin/vise.ini`):**
   - Set `enable_overlay = false` (keeps Streamline / DLSS Frame Gen / Reflex free of DX12 overlay hooks).
   - Move `vise-menu.asi`, `vise-mnk.asi`, and `vise-console.asi` into `bin/plugins/disabled/` to avoid hotkey/controller conflicts.
@@ -74,4 +74,3 @@ These mods and runtimes are maintained by their original authors and are **not**
 | `PageDown` | Innocent Bystander Police Blame Fix *(this pack)* |
 | `End` | Cutscene Photo Mode Free Camera *(this pack)* |
 | `ScrollLock` | Snappy / Fast Menus *(this pack)* |
-| `\` (Backslash) / `RB + D-Pad Up` | Better ATM manual toggle *(this pack; auto-opens at ATMs)* |

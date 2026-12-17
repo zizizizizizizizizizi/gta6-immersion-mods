@@ -1,6 +1,6 @@
 {
   "schema": "gta6-mod-pack.v1",
-  "pack_version": "2026.12.17",
+  "pack_version": "2026.12.17-r2",
   "target_game_build": "1.0.2.1",
   "requires": {
     "runner": "skuza-oss/vodka",
@@ -159,20 +159,20 @@
       "id": "cutscene_photo_cam",
       "name": "Cutscene Photo Mode Free Camera",
       "type": "asi",
-      "version": "2.2.0",
+      "version": "2.3.0",
       "source": "src/cutscene_photo_cam/CutscenePhotoCam.cpp",
       "hotkeys": [
         "End"
       ],
       "save_safe": true,
-      "summary": "Unlocks Photo Mode during story cutscenes, cinematics, and forced cameras while preserving the exact initial cinematic camera position, angle, and FOV (no zoom jump) and switching to natural camera-local free-cam movement (Left Stick + LT/RT or WASD + Q/E within a 60m radius, no distant character-pivot orbit). Normal gameplay Photo Mode untouched; live End toggle.",
+      "summary": "Unlocks Photo Mode during story cutscenes, cinematics, and forced cameras while preserving the exact initial cinematic camera position, angle, and FOV (no zoom jump), fixing the 2nd+ story cutscene 90-degree CCW roll bug (gates UI roll baseline on native bParamsInitialized and matches native roll sign), and switching to natural camera-local free-cam movement (Left Stick + LT/RT or WASD + Q/E within a 60m radius). Normal gameplay Photo Mode untouched; live End toggle.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/CutscenePhotoCam.asi",
           "install_rel": "bin/plugins/CutscenePhotoCam.asi",
-          "sha256": "9192ddc94bd7ced4696aee7d8fff6333b9da5a8c397eaed72e073f5e425e40d8",
-          "size_bytes": 255488,
+          "sha256": "e518612fd4780d27d4689e94ffc23d43329746b1498c6f020fe6a455f9238123",
+          "size_bytes": 256000,
           "preserve_if_exists": false
         },
         {
@@ -247,31 +247,28 @@
     },
     {
       "id": "better_atm",
-      "name": "Better ATM (Real-ATM Presets & Calm Stepper)",
+      "name": "Better ATM (Native Stepper & Dynamic Caps)",
       "type": "asi",
-      "version": "2.1.0",
+      "version": "3.0.0",
       "source": "src/better_atm/BetterAtm.cpp",
-      "hotkeys": [
-        "Backslash (\\)",
-        "RB + D-Pad Up"
-      ],
+      "hotkeys": [],
       "save_safe": true,
-      "summary": "Detects real GTA VI ATM screens & ViewModels (5 hooks) to auto-open a zero-DX12-hook real-ATM quick-preset bar ($500, $1,000, $5,000, $10,000, Max, Custom; controller + keyboard), executes authentic Cash<->Bank inventory transfers, and quantizes the vanilla ATM stepper to configurable $100/$500 minimum steps (never $1) with a calm linear ramp. Manual toggle: Backslash (\\) or RB + D-Pad Up.",
+      "summary": "Pure native GTA VI ATM stepper fix with ZERO overlay UI and ZERO hotkeys: strictly gated to the active ATM HUD screen (0x81B00DFB), verifies exact integer script ViewModel fields, enforces $100 minimum discrete steps (configurable in BetterAtm.ini, never $1) with a calm 3-tier hold ramp ($100/$500/$1,000) that persists across releasing and pressing again with zero snap-back, and strictly honors GTA VI's live dynamic story-progression withdrawal limit and bank account capacity.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/BetterAtm.asi",
           "install_rel": "bin/plugins/BetterAtm.asi",
-          "sha256": "d34c045b30150894adc56462f57ea71d860090812b5890160553167457817f3c",
-          "size_bytes": 245248,
+          "sha256": "f6353b7f7f5f3ccf4d70c289772c2245184afc85e1702b1bddd4c372426adaa2",
+          "size_bytes": 213504,
           "preserve_if_exists": false
         },
         {
           "kind": "config",
           "pack_rel": "pack/bin/plugins/BetterAtm.ini",
           "install_rel": "bin/plugins/BetterAtm.ini",
-          "sha256": "7c292d99f8eee78309c315fa9468fd8d3099db4b2303e1329e855802e41a8468",
-          "size_bytes": 1733,
+          "sha256": "fcbd97b4da522293919f9ec21dfe28a6be5671bdd1e33868c141ebed05c13fda",
+          "size_bytes": 1144,
           "preserve_if_exists": true
         }
       ]
