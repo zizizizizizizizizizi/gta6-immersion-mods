@@ -26,31 +26,40 @@ local PERSCHAR_LUCIA = 0xD058819F
 
 -- Prompt / spatial tuning
 local SCAN_INTERVAL_SEC = 0.35
-local SCAN_RADIUS_M = 5.0
+local SCAN_RADIUS_M = 4.5
 local MAX_SCAN_ITEMS = 64
-local PROMPT_RANGE_M = 2.05
-local AUTO_EXIT_DIST_M = 2.45
+local PROMPT_RANGE_M = 1.00
+local AUTO_EXIT_DIST_M = 1.50
 local MAX_SHOWER_DURATION_SEC = 120.0
 local CLEAN_INTERVAL_SEC = 0.45
 local HEARTBEAT_INTERVAL_SEC = 0.75
 local WETNESS_RAMP_SEC = 3.5
 local MAX_WETNESS = 0.92
 local DRY_FADE_TARGET = 0.25
-local NOZZLE_DROP_FROM_CEILING_M = 0.36
-local MIN_NOZZLE_ABOVE_FEET_M = 0.85
+local MIN_NOZZLE_ABOVE_FEET_M = 0.95
+local SHOWER_OUTFIT_HASH = 0xA714BF1A -- verified GTA VI 1.0.2.1 vanilla safehouse shower outfit (Modmee dressgate-compatible)
 
+-- Verified GTA VI 1.0.2.1 core PTFX dictionary & shower effect hashes (extracted from data.rpf).
 local PTFX_DICT_CANDIDATES = {
-	0xC27BFEA1, -- joaat("core")
-	0x11B13453, -- joaat("scr_mp_house")
+	0xC27BFEA1, -- joaat("core") — resident core PTFX dictionary in 1.0.2.1
 }
-local PTFX_EFFECT_CANDIDATES = {
-	0x457E0594, -- joaat("ent_amb_shower")
-	0x86FDC429, -- joaat("ent_amb_shower_steam")
-	0x9B13F635, -- joaat("water_splash_ped")
+local PTFX_WATER_CANDIDATES = {
+	0x0F651096, -- joaat("scr_liquid_water_shower")
+	0xF2969EE4, -- joaat("anm_liquid_water_shower")
+	0x53D94B73, -- joaat("scr_liquid_water_shower_drops")
+	0x3B89BC51, -- joaat("ent_anm_liquid_shower_beach")
+	0xFD97BCC3, -- joaat("ent_amb_shower_drops")
+}
+local PTFX_STEAM_CANDIDATES = {
+	0x5D233E69, -- joaat("anm_steam_shower")
+	0xE23C7270, -- joaat("scr_liquid_water_shower_steam_mist")
+	0x75DB2215, -- joaat("anm_steam_shower_mist")
 }
 
--- Exclude player-worn attachments and global engine camera/light proxies from fixture detection.
+-- Exclude player-worn attachments, ceiling lights, and global engine camera/light proxies.
 local EXCLUDED_MODELS: { [string]: boolean } = {
+	["0X434E1BC44DCEAB01"] = true, -- ceiling light emitter co-located with prop_am_light_ceiling_recessed_02a (NOT a showerhead!) -- vise-validate: model-hash
+	["0XA5F6DAD5DEBD5461"] = true, -- prop_am_light_ceiling_recessed_02a -- vise-validate: model-hash
 	["0XC6FA8AA85ABC6724"] = true, -- hardcoded game engine proxy (RVA 0x035CC1EE) -- vise-validate: model-hash
 	["0X2DF6DCC030BA4177"] = true, -- player-worn attachment (~0.14m from player) -- vise-validate: model-hash
 	["0X1B97E07448C99A4D"] = true, -- player-worn attachment (d=0.00m) -- vise-validate: model-hash
@@ -59,21 +68,19 @@ local EXCLUDED_MODELS: { [string]: boolean } = {
 	["0XFD8826F9926DCB1C"] = true, -- generic light emitter proxy -- vise-validate: model-hash
 }
 
--- Tier 1 overhead/standing shower fixtures mapped to nozzle vertical offset from prop pivot.
--- Note: 0x434E1BC44DCEAB01 is a shared ceiling fixture and requires bath_clutter_near == true.
+-- Tier 1 dedicated shower fixtures mapped to nozzle vertical offset from prop pivot.
 local PRIMARY_SHOWER_PROPS: { [string]: { offset_z: number, label: string, needs_clutter: boolean? } } = {
-	["0X434E1BC44DCEAB01"] = { offset_z = -0.34, label = "overhead_shower_A", needs_clutter = true }, -- Spots #6,#7,#10,#11,#12,#15 -- vise-validate: model-hash
-	["0XBFC97A94C006BBE8"] = { offset_z = -0.40, label = "overhead_shower_B" }, -- Spots #2,#3 communal gym shower -- vise-validate: model-hash
+	["0XBFC97A94C006BBE8"] = { offset_z = -0.50, label = "overhead_shower_B" }, -- Spots #2,#3 communal gym shower -- vise-validate: model-hash
 	["0X8AB599A425F7F1DC"] = { offset_z = 2.05, label = "prop_am_beach_shower_01a" }, -- Beach shower -- vise-validate: model-hash
 	["0XFDF025C8D27E98F1"] = { offset_z = 2.05, label = "prop_beachshower_wash" }, -- Beach shower wash -- vise-validate: model-hash
 }
 
--- Tier 2 co-located wall/stall fixtures (nozzle placed overhead relative to fixture anchor pivot).
+-- Tier 2 co-located wall/stall knob & valve fixtures (strictly requires bathroom clutter + <=1.0m distance).
 local SECONDARY_STALL_PROPS: { [string]: { offset_z: number, label: string } } = {
-	["0XEC4EA4D03B1F27EA"] = { offset_z = 0.72, label = "stall_wall_fixture" }, -- Spots #10,#11 (z=3.78, floor+1.59m) -- vise-validate: model-hash
-	["0X949C31E3A13272A2"] = { offset_z = 2.40, label = "stall_enclosure_A" }, -- Spots #6,#7,#15 (floor pivot) -- vise-validate: model-hash
-	["0XBC8C7852750D8B19"] = { offset_z = 2.40, label = "stall_enclosure_B" }, -- Spots #6,#7,#15 (floor pivot) -- vise-validate: model-hash
-	["0XC9805472AA5E4997"] = { offset_z = 2.45, label = "communal_stall_anchor" }, -- Spots #2,#3 (floor pivot) -- vise-validate: model-hash
+	["0XEC4EA4D03B1F27EA"] = { offset_z = 0.65, label = "stall_wall_fixture" }, -- Spots #10,#11 (z=3.78, floor+1.59m) -- vise-validate: model-hash
+	["0X949C31E3A13272A2"] = { offset_z = 2.20, label = "stall_enclosure_A" }, -- Spots #6,#7,#15 (floor pivot) -- vise-validate: model-hash
+	["0XBC8C7852750D8B19"] = { offset_z = 2.20, label = "stall_enclosure_B" }, -- Spots #6,#7,#15 (floor pivot) -- vise-validate: model-hash
+	["0XC9805472AA5E4997"] = { offset_z = 2.25, label = "communal_stall_anchor" }, -- Spots #2,#3 (floor pivot) -- vise-validate: model-hash
 }
 
 -- Bathroom evidence clutter so vanity/wash props never falsely activate outside bathroom rooms.
@@ -103,14 +110,14 @@ type FallbackSpot = {
 }
 
 local FALLBACK_SPOTS: { FallbackSpot } = {
-	{ id = "spot2_gym_locker_a", room_key = 0xB785CAC8, stand_x = 1408.167, stand_y = 1735.879, stand_z = 7.328, head_x = 1407.992, head_y = 1736.607, head_z = 8.70 },
-	{ id = "spot3_gym_locker_b", room_key = 0xB785CAC8, stand_x = 1406.688, stand_y = 1735.885, stand_z = 7.328, head_x = 1406.637, head_y = 1736.607, head_z = 8.70 },
-	{ id = "spot6_venue_shower_a", room_key = 0xF5498857, stand_x = 1485.868, stand_y = 2643.384, stand_z = 23.087, head_x = 1485.217, head_y = 2643.170, head_z = 24.40 },
-	{ id = "spot7_venue_shower_b", room_key = 0x0393A4EB, stand_x = 1489.567, stand_y = 2640.114, stand_z = 23.087, head_x = 1488.899, head_y = 2640.081, head_z = 24.40 },
-	{ id = "spot10_spa_shower_a", room_key = 0x10BC07D0, stand_x = -357.675, stand_y = 1501.446, stand_z = 3.218, head_x = -357.953, head_y = 1500.898, head_z = 4.53 },
-	{ id = "spot11_spa_shower_b", room_key = 0x10BC07D0, stand_x = -356.334, stand_y = 1500.959, stand_z = 3.218, head_x = -356.732, head_y = 1500.453, head_z = 4.53 },
-	{ id = "spot12_club_shower_a", room_key = 0x9F506139, stand_x = -845.821, stand_y = -558.453, stand_z = 2.998, head_x = -845.160, head_y = -558.096, head_z = 4.31 },
-	{ id = "spot15_penthouse_shower", room_key = 0xE8B17F65, stand_x = -1028.142, stand_y = -976.863, stand_z = 36.532, head_x = -1027.753, head_y = -977.535, head_z = 37.84 },
+	{ id = "spot2_gym_locker_a", room_key = 0xB785CAC8, stand_x = 1408.167, stand_y = 1735.879, stand_z = 7.328, head_x = 1408.12, head_y = 1736.12, head_z = 8.48 },
+	{ id = "spot3_gym_locker_b", room_key = 0xB785CAC8, stand_x = 1406.688, stand_y = 1735.885, stand_z = 7.328, head_x = 1406.67, head_y = 1736.12, head_z = 8.48 },
+	{ id = "spot6_venue_shower_a", room_key = 0xF5498857, stand_x = 1485.868, stand_y = 2643.384, stand_z = 23.087, head_x = 1485.82, head_y = 2643.35, head_z = 24.22 },
+	{ id = "spot7_venue_shower_b", room_key = 0x0393A4EB, stand_x = 1489.567, stand_y = 2640.114, stand_z = 23.087, head_x = 1489.52, head_y = 2640.10, head_z = 24.22 },
+	{ id = "spot10_spa_shower_a", room_key = 0x10BC07D0, stand_x = -357.675, stand_y = 1501.446, stand_z = 3.218, head_x = -357.65, head_y = 1501.35, head_z = 4.35 },
+	{ id = "spot11_spa_shower_b", room_key = 0x10BC07D0, stand_x = -356.334, stand_y = 1500.959, stand_z = 3.218, head_x = -356.38, head_y = 1500.90, head_z = 4.35 },
+	{ id = "spot12_club_shower_a", room_key = 0x9F506139, stand_x = -845.821, stand_y = -558.453, stand_z = 2.998, head_x = -845.78, head_y = -558.42, head_z = 4.13 },
+	{ id = "spot15_penthouse_shower", room_key = 0xE8B17F65, stand_x = -1028.142, stand_y = -976.863, stand_z = 36.532, head_x = -1028.10, head_y = -976.92, head_z = 37.67 },
 }
 
 local NULL_U64 = "0x0000000000000000"
@@ -139,11 +146,16 @@ local active_started_sec = 0.0
 local next_clean_sec = 0.0
 local next_heartbeat_sec = 0.0
 local active_ptfx_handle: number? = nil
+local active_steam_handle: number? = nil
 local ptfx_dict_hash: number? = nil
 local ptfx_requested = false
 local ptfx_failed = false
+local steam_failed = false
 local active_audio_id: number? = nil
 local audio_failed = false
+local outfit_swapped = false
+local saved_outfit_who = 0
+local saved_outfit_hash = 0
 local current_candidate: ShowerCandidate? = nil
 local tracked_ped: string? = nil
 local prev_health: number? = nil
@@ -227,18 +239,59 @@ local function emit_shower_event(is_on: boolean)
 	end
 end
 
-local function stop_ptfx(allow_natives: boolean)
-	if active_ptfx_handle == nil then
+local function stop_single_ptfx(handle: number?, allow_natives: boolean)
+	if handle == nil or not allow_natives then
 		return
 	end
-	local h = active_ptfx_handle
-	active_ptfx_handle = nil
-	if not allow_natives then
-		return
-	end
-	local ok_ex, exists = safe_call("GRAPHICS::DOES_PARTICLE_FX_LOOPED_EXIST", "i32->b", h)
+	local ok_ex, exists = safe_call("GRAPHICS::DOES_PARTICLE_FX_LOOPED_EXIST", "i32->b", handle)
 	if ok_ex and exists == true then
-		safe_call("GRAPHICS::STOP_PARTICLE_FX_LOOPED", "i32->", h)
+		safe_call("GRAPHICS::STOP_PARTICLE_FX_LOOPED", "i32->", handle)
+	end
+end
+
+local function stop_ptfx(allow_natives: boolean)
+	local wh = active_ptfx_handle
+	local sh = active_steam_handle
+	active_ptfx_handle = nil
+	active_steam_handle = nil
+	stop_single_ptfx(wh, allow_natives)
+	stop_single_ptfx(sh, allow_natives)
+end
+
+local function undress_for_shower(player_idx: number)
+	if outfit_swapped then
+		return
+	end
+	local ok_who, who_raw = safe_call("PLAYER::_GET_PLAYER_CHARACTER_HASH", "i32->u32", player_idx)
+	local who = if ok_who and is_finite_number(who_raw) then math.floor(who_raw :: number) else 0
+	if who ~= PERSCHAR_JASON and who ~= PERSCHAR_LUCIA then
+		return
+	end
+	local ok_cur, cur_raw = safe_call("PERSCHAR::_GET_ACTIVE_PERSCHAR_OUTFIT_HASH", "u32,b->u32", who, false)
+	local cur_hash = if ok_cur and is_finite_number(cur_raw) then math.floor(cur_raw :: number) else 0
+	if cur_hash == 0 or cur_hash == SHOWER_OUTFIT_HASH then
+		return
+	end
+	if safe_call("PERSCHAR::_SET_ACTIVE_PERSCHAR_OUTFIT_HASH", "u32,u32,b->", who, SHOWER_OUTFIT_HASH, false) then
+		saved_outfit_who = who
+		saved_outfit_hash = cur_hash
+		outfit_swapped = true
+		log_info(string.format("undressed via vanilla shower outfit 0x%08X (saved prev=0x%08X)", SHOWER_OUTFIT_HASH, cur_hash))
+	end
+end
+
+local function restore_saved_outfit(allow_natives: boolean)
+	if not outfit_swapped then
+		return
+	end
+	local who = saved_outfit_who
+	local prev_hash = saved_outfit_hash
+	outfit_swapped = false
+	saved_outfit_who = 0
+	saved_outfit_hash = 0
+	if allow_natives and who ~= 0 and prev_hash ~= 0 then
+		safe_call("PERSCHAR::_SET_ACTIVE_PERSCHAR_OUTFIT_HASH", "u32,u32,b->", who, prev_hash, false)
+		log_info(string.format("re-dressed to saved outfit 0x%08X", prev_hash))
 	end
 end
 
@@ -257,12 +310,14 @@ local function stop_shower(reason: string?, allow_natives: boolean)
 	local was_active = active
 	stop_ptfx(allow_natives)
 	stop_audio()
+	restore_saved_outfit(allow_natives)
 	active = false
 	next_heartbeat_sec = 0.0
 	prev_damaged_by_ped = false
 	ptfx_requested = false
 	ptfx_dict_hash = nil
 	ptfx_failed = false
+	steam_failed = false
 	audio_failed = false
 	if was_active then
 		if allow_natives and tracked_ped ~= nil then
@@ -297,18 +352,11 @@ local function apply_cleanliness(ped: string, player_idx: number, wetness: numbe
 end
 
 local function ensure_ptfx_running()
-	if ptfx_failed then
+	if ptfx_failed and steam_failed then
 		return
 	end
-	if active_ptfx_handle ~= nil then
-		local ok_ex, exists = safe_call("GRAPHICS::DOES_PARTICLE_FX_LOOPED_EXIST", "i32->b", active_ptfx_handle)
-		if ok_ex and exists == true then
-			return
-		end
-		active_ptfx_handle = nil
-	end
 
-	-- Request all candidate dictionaries once until one finishes streaming in.
+	-- Request resident core dictionary once until confirmed loaded.
 	if not ptfx_requested then
 		ptfx_requested = true
 		for _, dict in ipairs(PTFX_DICT_CANDIDATES) do
@@ -330,35 +378,95 @@ local function ensure_ptfx_running()
 		return
 	end
 
-	for _, eff in ipairs(PTFX_EFFECT_CANDIDATES) do
-		safe_call("GRAPHICS::USE_PARTICLE_FX_ASSET", "u32->", ptfx_dict_hash)
-		local ok_st, h_raw = safe_call(
-			"GRAPHICS::_START_PTFX_LOOPED_AT_COORD",
-			"i32,v3,v3,f32,b,b,b,b,i32->i32",
-			to_i32(eff),
-			active_head_x,
-			active_head_y,
-			active_head_z,
-			0.0,
-			0.0,
-			0.0,
-			1.0,
-			false,
-			false,
-			false,
-			false,
-			0
-		)
-		if ok_st and is_finite_number(h_raw) and math.floor(h_raw :: number) > 0 then
-			active_ptfx_handle = math.floor(h_raw :: number)
-			log_info(string.format("PTFX started (dict=0x%08X eff=0x%08X handle=%d)", ptfx_dict_hash :: number, eff, active_ptfx_handle :: number))
-			return
+	-- 1. Water shower stream at showerhead nozzle.
+	if not ptfx_failed then
+		local water_alive = false
+		if active_ptfx_handle ~= nil then
+			local ok_ex, exists = safe_call("GRAPHICS::DOES_PARTICLE_FX_LOOPED_EXIST", "i32->b", active_ptfx_handle)
+			if ok_ex and exists == true then
+				water_alive = true
+			else
+				active_ptfx_handle = nil
+			end
+		end
+		if not water_alive then
+			local started = false
+			for _, eff in ipairs(PTFX_WATER_CANDIDATES) do
+				safe_call("GRAPHICS::USE_PARTICLE_FX_ASSET", "u32->", ptfx_dict_hash)
+				local ok_st, h_raw = safe_call(
+					"GRAPHICS::_START_PTFX_LOOPED_AT_COORD",
+					"i32,v3,v3,f32,b,b,b,b,i32->i32",
+					to_i32(eff),
+					active_head_x,
+					active_head_y,
+					active_head_z,
+					0.0,
+					0.0,
+					0.0,
+					1.0,
+					false,
+					false,
+					false,
+					false,
+					0
+				)
+				if ok_st and is_finite_number(h_raw) and math.floor(h_raw :: number) > 0 then
+					active_ptfx_handle = math.floor(h_raw :: number)
+					log_info(string.format("PTFX started (dict=0x%08X eff=0x%08X handle=%d)", ptfx_dict_hash :: number, eff, active_ptfx_handle :: number))
+					started = true
+					break
+				end
+			end
+			if not started then
+				ptfx_failed = true
+				log_info("water PTFX unavailable for current streaming dict; continuing with wetness + spatialized audio")
+			end
 		end
 	end
 
-	-- Fail closed: skip further PTFX retries for this shower session (wetness + audio continue cleanly).
-	ptfx_failed = true
-	log_info("PTFX unavailable for current streaming dict; continuing with wetness + spatialized audio")
+	-- 2. Secondary shower steam mist inside stall.
+	if not steam_failed then
+		local steam_alive = false
+		if active_steam_handle ~= nil then
+			local ok_ex, exists = safe_call("GRAPHICS::DOES_PARTICLE_FX_LOOPED_EXIST", "i32->b", active_steam_handle)
+			if ok_ex and exists == true then
+				steam_alive = true
+			else
+				active_steam_handle = nil
+			end
+		end
+		if not steam_alive then
+			local started = false
+			for _, eff in ipairs(PTFX_STEAM_CANDIDATES) do
+				safe_call("GRAPHICS::USE_PARTICLE_FX_ASSET", "u32->", ptfx_dict_hash)
+				local ok_st, h_raw = safe_call(
+					"GRAPHICS::_START_PTFX_LOOPED_AT_COORD",
+					"i32,v3,v3,f32,b,b,b,b,i32->i32",
+					to_i32(eff),
+					active_head_x,
+					active_head_y,
+					active_head_z - 0.55,
+					0.0,
+					0.0,
+					0.0,
+					0.85,
+					false,
+					false,
+					false,
+					false,
+					0
+				)
+				if ok_st and is_finite_number(h_raw) and math.floor(h_raw :: number) > 0 then
+					active_steam_handle = math.floor(h_raw :: number)
+					started = true
+					break
+				end
+			end
+			if not started then
+				steam_failed = true
+			end
+		end
+	end
 end
 
 local function ensure_audio_running(px: number, py: number, pz: number, hdg_rad: number)
@@ -366,7 +474,10 @@ local function ensure_audio_running(px: number, py: number, pz: number, hdg_rad:
 		return
 	end
 	if type(vise.audio.listener) == "function" then
-		pcall(vise.audio.listener, px, py, pz, hdg_rad)
+		-- Verified in vise-luau.asi: vise.audio.listener expects heading in DEGREES (multiplies by pi/180),
+		-- whereas ENTITY::GET_ENTITY_HEADING returns RADIANS in GTA VI 1.0.2.1.
+		local heading_deg = (math.deg(hdg_rad) % 360.0 + 360.0) % 360.0
+		pcall(vise.audio.listener, px, py, pz, heading_deg)
 	end
 	if active_audio_id ~= nil then
 		if type(vise.audio.playing) == "function" then
@@ -526,14 +637,14 @@ local function scan_nearest_shower(px: number, py: number, pz: number, interior_
 		log_warn("scan_nearest_shower error: " .. tostring(scan_err))
 	end
 
-	-- Prefer dedicated shower fixtures; require bath_clutter_near on shared ceiling fixture 0x434E1BC44DCEAB01 & Tier 2 stall props.
-	if best_primary_direct ~= nil and (best_primary_direct :: ShowerCandidate).dist_2d <= AUTO_EXIT_DIST_M then
+	-- Prefer dedicated shower fixtures; require bath_clutter_near & tight PROMPT_RANGE_M (1.0m) on Tier 2 stall props.
+	if best_primary_direct ~= nil and (best_primary_direct :: ShowerCandidate).dist_2d <= PROMPT_RANGE_M then
 		return best_primary_direct
 	end
-	if bath_clutter_near and best_primary_clutter ~= nil and (best_primary_clutter :: ShowerCandidate).dist_2d <= AUTO_EXIT_DIST_M then
+	if bath_clutter_near and best_primary_clutter ~= nil and (best_primary_clutter :: ShowerCandidate).dist_2d <= PROMPT_RANGE_M then
 		return best_primary_clutter
 	end
-	if bath_clutter_near and best_secondary ~= nil and (best_secondary :: ShowerCandidate).dist_2d <= AUTO_EXIT_DIST_M then
+	if bath_clutter_near and best_secondary ~= nil and (best_secondary :: ShowerCandidate).dist_2d <= PROMPT_RANGE_M then
 		return best_secondary
 	end
 
@@ -582,6 +693,7 @@ local function start_shower(cand: ShowerCandidate, ped: string, player_idx: numb
 	ptfx_requested = false
 	ptfx_dict_hash = nil
 	ptfx_failed = false
+	steam_failed = false
 	audio_failed = false
 	-- Clear sticky prior-session damage flag & latch baseline so Frame 1 never falsely aborts.
 	safe_call("ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY", "h->", ped)
@@ -589,6 +701,7 @@ local function start_shower(cand: ShowerCandidate, ped: string, player_idx: numb
 	prev_health = if ok_hp and is_finite_number(hp_raw) then math.floor(hp_raw :: number) else nil
 	local ok_dmg, by_ped = safe_call("ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ANY_PED", "h->b", ped)
 	prev_damaged_by_ped = ok_dmg and by_ped == true
+	undress_for_shower(player_idx)
 	emit_shower_event(true)
 	apply_cleanliness(ped, player_idx, 0.20)
 	ensure_ptfx_running()

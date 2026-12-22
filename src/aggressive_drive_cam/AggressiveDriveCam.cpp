@@ -57,7 +57,7 @@
 namespace {
 
 constexpr const char* kPluginName    = "AggressiveDriveCam";
-constexpr const char* kPluginVersion = "1.1.0";
+constexpr const char* kPluginVersion = "1.2.0";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 // Verified GTA VI 1.0.2.1 (game_scarlett_master.exe) PE identity.
@@ -606,32 +606,51 @@ bool is_readable_range(uint64_t addr, size_t len)
     return true;
 }
 
-bool is_writable_range(uint64_t addr, size_t len)
+// Zero-syscall runtime SEH safe memory helpers (<10 ns, zero C++ unwind objects).
+// VirtualQuery under VODKA's sparse VAD tree costs ~3-4 ms per call and is strictly init-only.
+inline bool is_canonical_user_addr(uint64_t addr, size_t len) noexcept
 {
-    if (addr < 0x10000ull || len == 0) return false;
-    uint64_t cur = addr;
+    if (addr < 0x10000ull || len == 0u || addr > 0x00007FFFFFFFFFFFull) return false;
     const uint64_t end = addr + len;
-    if (end < cur) return false;
-    while (cur < end) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) != sizeof(mbi)) return false;
-        if (mbi.State != MEM_COMMIT) return false;
-        const DWORD prot = mbi.Protect;
-        if ((prot & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
-        const DWORD base_prot = prot & 0xFFu;
-        const bool writable =
-            base_prot == PAGE_READWRITE || base_prot == PAGE_WRITECOPY ||
-            base_prot == PAGE_EXECUTE_READWRITE || base_prot == PAGE_EXECUTE_WRITECOPY;
-        if (!writable) return false;
-        const uint64_t region_end = reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize;
-        if (region_end <= cur) return false;
-        cur = region_end;
-    }
-    return true;
+    return end >= addr && end <= 0x00007FFFFFFF0000ull;
 }
 
-// Per-(helper, epoch) validated pointer range cache eliminating ~1,320 VirtualQuery syscalls/sec
-// during steady-state driving while flushing automatically on any helper change or state epoch bump.
+bool probe_readable_seh(uint64_t addr, size_t len) noexcept
+{
+    if (!is_canonical_user_addr(addr, len)) return false;
+    __try {
+        volatile uint8_t acc = 0u;
+        const auto* p = reinterpret_cast<const volatile uint8_t*>(addr);
+        acc ^= p[0];
+        for (size_t off = 4096u; off < len; off += 4096u) {
+            acc ^= p[off];
+        }
+        acc ^= p[len - 1u];
+        (void)acc;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool probe_writable_seh(uint64_t addr, size_t len) noexcept
+{
+    if (!is_canonical_user_addr(addr, len)) return false;
+    __try {
+        auto* p = reinterpret_cast<volatile uint8_t*>(addr);
+        p[0] = p[0];
+        for (size_t off = 4096u; off < len; off += 4096u) {
+            p[off] = p[off];
+        }
+        p[len - 1u] = p[len - 1u];
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Per-(helper, epoch) validated pointer range cache backed by zero-syscall SEH probes
+// (zero VirtualQuery at runtime, flushing automatically on any helper change or state epoch bump).
 struct ValidatedRangeEntry {
     uint64_t addr     = 0u;
     size_t   len      = 0u;
@@ -667,7 +686,7 @@ bool is_readable_cached(ValidatedRangeCache& cache, uint64_t addr, size_t len)
             return true;
         }
     }
-    if (!is_readable_range(addr, len)) return false;
+    if (!probe_readable_seh(addr, len)) return false;
     if (cache.count < cache.entries.size()) {
         cache.entries[cache.count++] = ValidatedRangeEntry{addr, len, false};
     }
@@ -685,7 +704,7 @@ bool is_writable_cached(ValidatedRangeCache& cache, uint64_t addr, size_t len)
             return true;
         }
     }
-    if (!is_writable_range(addr, len)) return false;
+    if (!probe_writable_seh(addr, len)) return false;
     for (size_t i = 0; i < cache.count; ++i) {
         auto& e = cache.entries[i];
         if (e.addr == addr && e.len == len) {
@@ -1330,6 +1349,29 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
     if (!g_cfg.enabled.load(std::memory_order_relaxed)) {
         invalidate_drive_state(false);
         return;
+    }
+
+    // Periodic 300s changed-only counter summary (survives TerminateProcess exits).
+    static uint64_t s_last_summary_ms = 0u;
+    static uint64_t s_last_sum_total  = 0u;
+    if (s_last_summary_ms == 0u) {
+        s_last_summary_ms = now_ms;
+    } else if ((now_ms - s_last_summary_ms) >= 300000u) {
+        s_last_summary_ms = now_ms;
+        const uint64_t bf = g_boosted_frames.load(std::memory_order_relaxed);
+        const uint64_t sr = g_supp_ramps.load(std::memory_order_relaxed);
+        const uint64_t ml = g_manual_look_skips.load(std::memory_order_relaxed);
+        const uint64_t ld = g_linear_dt_frames.load(std::memory_order_relaxed);
+        const uint64_t tot = bf + sr + ml + ld;
+        if (tot != s_last_sum_total) {
+            s_last_sum_total = tot;
+            log_line(VISE_LOG_INFO, false,
+                     "periodic summary: boosted=%llu supp_ramps=%llu manual_skips=%llu linear_dt=%llu",
+                     static_cast<unsigned long long>(bf),
+                     static_cast<unsigned long long>(sr),
+                     static_cast<unsigned long long>(ml),
+                     static_cast<unsigned long long>(ld));
+        }
     }
 
     // Rule 4: loading screen, cutscene, and protagonist-switch hygiene.

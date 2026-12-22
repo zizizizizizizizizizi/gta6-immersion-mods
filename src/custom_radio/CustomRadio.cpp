@@ -61,7 +61,7 @@ namespace {
 using namespace custom_radio;
 
 constexpr const char* kPluginName    = "CustomRadio";
-constexpr const char* kPluginVersion = "1.1.0";
+constexpr const char* kPluginVersion = "1.2.0";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 // Verified GTA VI 1.0.2.1 (game_scarlett_master.exe) PE identity.
@@ -80,6 +80,8 @@ constexpr uint64_t kRvaFindEntityRadioArtistText = 0x04C0BD00ull; // uint32_t(co
 constexpr uint64_t kRvaVtWavePlayer         = 0x065F4E20ull; // audWavePlayer vtable (slot 0 = GenerateFrame, slot 14 = GetHeadroom)
 constexpr uint64_t kRvaWavePlayerGetHeadrm  = 0x00358BB0ull; // float(void* wp) -> [rcx+0xEC]
 constexpr uint64_t kRvaGetPlayerRadioSlot   = 0x04FD4560ull; // void*(void* radioAudioEntity)
+constexpr uint64_t kRvaResolveEntityHandle  = 0x00350170ull; // CEntity*(const NativeHandle* handle)
+constexpr uint64_t kRvaGetEntityRadioSlot   = 0x01BE5130ull; // audRadioSlot*(CEntity* entity)
 constexpr uint64_t kRvaGetCurrentTrack      = 0x05103000ull; // jmp -> 0x05103030: void*(void* radioStation)
 constexpr uint64_t kRvaGetCurrentTrackBody  = 0x05103030ull;
 constexpr uint64_t kRvaGetTrackTextId       = 0x02462C30ull; // uint32_t(void* radioTrack)
@@ -121,6 +123,14 @@ constexpr std::array<uint8_t, 16> kSigGetPlayerRadioSlot = {
     0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE,
     0x8B, 0x89, 0xA0, 0x0F, 0x00, 0x00, 0x48, 0x8B
 };
+constexpr std::array<uint8_t, 16> kSigResolveEntityHandle = {
+    0x56, 0x48, 0x83, 0xEC, 0x20, 0xE8, 0x56, 0x71,
+    0x0E, 0x00, 0x48, 0x85, 0xC0, 0x74, 0x1E, 0x48
+};
+constexpr std::array<uint8_t, 16> kSigGetEntityRadioSlot = {
+    0x0F, 0xB6, 0x41, 0x30, 0x49, 0x89, 0xC8, 0x83,
+    0xF8, 0x02, 0x75, 0x08, 0x4C, 0x89, 0xC1, 0xE9
+};
 constexpr std::array<uint8_t, 5> kSigGetCurrentTrackTramp = {
     0xE9, 0x2B, 0x00, 0x00, 0x00
 };
@@ -150,12 +160,15 @@ constexpr uint64_t kNatIsPlayerPlaying          = 0x93551A734004CA67ull; // (i32
 constexpr uint64_t kNatPlayerPedId              = 0x6471F11FF69D8A77ull; // ()->h
 constexpr uint64_t kNatDoesEntityExist          = 0xD1F0E9882BD42914ull; // (h)->b
 constexpr uint64_t kNatGetVehiclePedIsUsing     = 0xE5D157829F6B52FEull; // (h,b)->h
+constexpr uint64_t kNatGetEntityRadioIsOn       = 0x2D6C7D8A73506B74ull; // (h,b)->b (arg2=false checks radio_on && vtbl+0x68 audible)
 constexpr uint64_t kNatIsRadioRetuning          = 0xB5DEB19A5EAE58C6ull; // ()->b
 constexpr uint64_t kNatSkipRadioForward         = 0x71D163DA92244226ull; // ()->void
 
 using WavePlayerGenerateFn   = uint8_t(__fastcall*)(void* wp);
 using FindEntityRadioTextFn  = uint32_t(__fastcall*)(const void* entity_handle_pair);
 using GetPlayerRadioSlotFn   = void*(__fastcall*)(void* radio_entity);
+using ResolveEntityHandleFn  = void*(__fastcall*)(const vise::NativeHandle* handle);
+using GetEntityRadioSlotFn   = void*(__fastcall*)(void* entity);
 using GetCurrentTrackFn      = void*(__fastcall*)(void* radio_station);
 using GetTrackTextIdFn       = uint32_t(__fastcall*)(void* radio_track);
 using AudioLockFn            = void(__fastcall*)(void* cs_token);
@@ -175,6 +188,8 @@ uint64_t g_nat_set_text_label   = 0u; // Resolved dynamically: VISE::_SET_TEXT_L
 uint64_t g_nat_clear_text_label = 0u; // Resolved dynamically: VISE::_CLEAR_TEXT_LABEL
 
 GetPlayerRadioSlotFn  g_get_player_radio_slot = nullptr;
+ResolveEntityHandleFn g_resolve_entity_handle = nullptr;
+GetEntityRadioSlotFn  g_get_entity_radio_slot = nullptr;
 GetCurrentTrackFn     g_get_current_track     = nullptr;
 GetTrackTextIdFn      g_get_track_text_id     = nullptr;
 AudioLockFn           g_audio_lock            = nullptr;
@@ -288,6 +303,13 @@ size_t   g_playing_track_idx         = static_cast<size_t>(-1);
 uint64_t g_sound_id_missing_since_ms = 0u;
 uint64_t g_last_player_ped_lo        = 0u;
 uint64_t g_last_player_ped_hi        = 0u;
+vise::NativeHandle g_last_player_veh{};
+bool     g_attached_outside_veh      = false;
+uint64_t g_custom_tracks_started     = 0u;
+uint64_t g_last_summary_ms           = 0u;
+uint64_t g_last_sum_frames           = 0u;
+uint64_t g_last_sum_hud              = 0u;
+uint64_t g_last_sum_tracks           = 0u;
 std::string g_pending_hud_title;
 std::string g_pending_hud_artist;
 uint32_t    g_pending_hud_text_id    = 0u;
@@ -384,7 +406,8 @@ void log_line(vise_log_level_t level, bool mirror_to_host, const char* fmt, ...)
 }
 
 // ---- Memory & signature verification ----------------------------------------------------------
-
+// Init-only VirtualQuery check (NEVER call on runtime ticks or hooks; VODKA's sparse VAD tree
+// makes each VirtualQuery syscall cost ~3-4 ms).
 bool is_readable_range(uint64_t addr, size_t len)
 {
     if (addr < 0x10000ull || len == 0) return false;
@@ -407,6 +430,27 @@ bool is_readable_range(uint64_t addr, size_t len)
         cur = region_end;
     }
     return true;
+}
+
+// Zero-syscall runtime SEH safe read helper (<10 ns, zero C++ unwind objects).
+inline bool is_canonical_user_addr(uint64_t addr, size_t len) noexcept
+{
+    if (addr < 0x10000ull || len == 0u || addr > 0x00007FFFFFFFFFFFull) return false;
+    const uint64_t end = addr + len;
+    return end >= addr && end <= 0x00007FFFFFFF0000ull;
+}
+
+template <typename T>
+bool safe_read_pod(uint64_t addr, T& out) noexcept
+{
+    static_assert(std::is_trivially_copyable_v<T>);
+    if (!is_canonical_user_addr(addr, sizeof(T))) return false;
+    __try {
+        std::memcpy(&out, reinterpret_cast<const void*>(addr), sizeof(T));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
 }
 
 bool is_game_foreground()
@@ -855,6 +899,15 @@ bool invoke_bool_handle(uint64_t hash, vise::NativeHandle h, bool fallback)
     return nc.return_bool();
 }
 
+bool invoke_bool_handle_b(uint64_t hash, vise::NativeHandle h, bool b, bool fallback)
+{
+    vise::NativeCall nc{};
+    nc.push_handle(h);
+    nc.push_bool(b);
+    if (g_host.invoke_native(hash, nc) != VISE_OK) return fallback;
+    return nc.return_bool();
+}
+
 int32_t invoke_i32_0(uint64_t hash, int32_t fallback)
 {
     vise::NativeCall nc{};
@@ -1064,6 +1117,7 @@ bool start_custom_track(size_t bank_idx, uint16_t sound_id, uint32_t track_text_
     // Defer HUD text publish until worker confirms file opened & pre-buffered (prevents bogus HUD
     // flash on corrupt files).
     g_streamer.request_track(tr.full_path, gen);
+    ++g_custom_tracks_started;
 
     log_line(VISE_LOG_INFO, true,
              "playing custom track on %s: \"%s - %s\" (gain=%+.1fdB sound_id=%u gen=%llu)",
@@ -1097,17 +1151,66 @@ bool should_inject_custom_track(const StationBank& bank)
     return g_mix_rng.next_unit_double() < prob;
 }
 
-// ---- Live Radio State Probe (script thread only, under g_AudioScriptLock) ---------------------
+// ---- Live Radio State Probe (script thread only, under g_AudioScriptLock, ZERO VirtualQuery) --
 
 struct RadioProbe {
     bool     radio_on         = false;
+    bool     from_outside_veh = false;
     uint32_t station_hash     = 0u;
     uint32_t track_sound_hash = 0u;
     uint32_t track_text_id    = 0u;
     uint16_t sound_id         = 0xFFFFu;
 };
 
-RadioProbe probe_player_radio()
+void read_radio_slot_locked(void* slot, RadioProbe& res)
+{
+    const uint64_t slot_addr = reinterpret_cast<uint64_t>(slot);
+    uint8_t radio_on_byte = 0u;
+    if (!safe_read_pod(slot_addr + kOffSlotRadioIsOn, radio_on_byte) || radio_on_byte == 0u) {
+        return;
+    }
+    res.radio_on = true;
+
+    void* station = nullptr;
+    if (!safe_read_pod(slot_addr + kOffSlotStationPtr, station) || !station) {
+        return;
+    }
+    const uint64_t st_addr = reinterpret_cast<uint64_t>(station);
+
+    void* st_meta = nullptr;
+    if (safe_read_pod(st_addr + kOffStationMetaPtr, st_meta) && st_meta) {
+        uint32_t sh = 0u;
+        if (safe_read_pod(reinterpret_cast<uint64_t>(st_meta) + kOffMetaNameHash, sh)) {
+            res.station_hash = sh;
+        }
+    }
+
+    void* const track = g_get_current_track(station);
+    if (!track || !is_canonical_user_addr(reinterpret_cast<uint64_t>(track), 0x310u)) {
+        return;
+    }
+    const uint64_t tr_addr = reinterpret_cast<uint64_t>(track);
+
+    void* sync_obj = nullptr;
+    if (safe_read_pod(tr_addr + kOffTrackSyncPtr, sync_obj) && sync_obj) {
+        uint16_t sid = 0xFFFFu;
+        if (safe_read_pod(reinterpret_cast<uint64_t>(sync_obj) + kOffTrackSyncSoundId, sid)) {
+            res.sound_id = sid;
+        }
+    }
+
+    void* sound_meta = nullptr;
+    if (safe_read_pod(tr_addr + kOffTrackSoundMetaPtr, sound_meta) && sound_meta) {
+        uint32_t tsh = 0u;
+        if (safe_read_pod(reinterpret_cast<uint64_t>(sound_meta) + kOffMetaNameHash, tsh)) {
+            res.track_sound_hash = tsh;
+        }
+    }
+
+    res.track_text_id = g_get_track_text_id(track);
+}
+
+RadioProbe probe_player_radio(const vise::NativeHandle* outside_veh_fallback)
 {
     RadioProbe res{};
     if (!g_get_player_radio_slot || !g_get_current_track || !g_get_track_text_id ||
@@ -1115,48 +1218,36 @@ RadioProbe probe_player_radio()
         return res;
     }
 
-    const uint64_t radio_ptr_addr = g_image_base + kRvaRadioAudioEntityPtr;
-    const uint64_t lock_addr      = g_image_base + kRvaAudioScriptLock;
-    if (!is_readable_range(radio_ptr_addr, sizeof(void*)) || !is_readable_range(lock_addr, 32)) {
+    void* radio_entity = nullptr;
+    if (!safe_read_pod(g_image_base + kRvaRadioAudioEntityPtr, radio_entity) ||
+        !radio_entity || !is_canonical_user_addr(reinterpret_cast<uint64_t>(radio_entity), 0x1000u)) {
         return res;
     }
 
-    void* const radio_entity = *reinterpret_cast<void* const*>(radio_ptr_addr);
-    if (!radio_entity || !is_readable_range(reinterpret_cast<uint64_t>(radio_entity), 0x1000)) {
-        return res;
-    }
-
-    void* const lock_obj = reinterpret_cast<void*>(lock_addr);
+    void* const lock_obj = reinterpret_cast<void*>(g_image_base + kRvaAudioScriptLock);
     g_audio_lock(lock_obj);
 
-    void* const slot = g_get_player_radio_slot(radio_entity);
-    if (slot && is_readable_range(reinterpret_cast<uint64_t>(slot), 0x3E0)) {
-        const auto* slot_bytes = static_cast<const uint8_t*>(slot);
-        res.radio_on = (*reinterpret_cast<const uint8_t*>(slot_bytes + kOffSlotRadioIsOn) != 0u);
-        if (res.radio_on) {
-            void* const station = *reinterpret_cast<void* const*>(slot_bytes + kOffSlotStationPtr);
-            if (station && is_readable_range(reinterpret_cast<uint64_t>(station), 0x380)) {
-                const auto* st_bytes = static_cast<const uint8_t*>(station);
-                void* const st_meta = *reinterpret_cast<void* const*>(st_bytes + kOffStationMetaPtr);
-                if (st_meta && is_readable_range(reinterpret_cast<uint64_t>(st_meta), 0x10)) {
-                    res.station_hash = *reinterpret_cast<const uint32_t*>(
-                        static_cast<const uint8_t*>(st_meta) + kOffMetaNameHash);
-                }
+    void* slot = g_get_player_radio_slot(radio_entity);
+    if (slot) {
+        read_radio_slot_locked(slot, res);
+    }
 
-                void* const track = g_get_current_track(station);
-                if (track && is_readable_range(reinterpret_cast<uint64_t>(track), 0x310)) {
-                    const auto* tr_bytes = static_cast<const uint8_t*>(track);
-                    void* const sync_obj = *reinterpret_cast<void* const*>(tr_bytes + kOffTrackSyncPtr);
-                    if (sync_obj && is_readable_range(reinterpret_cast<uint64_t>(sync_obj), 0x10)) {
-                        res.sound_id = *reinterpret_cast<const uint16_t*>(
-                            static_cast<const uint8_t*>(sync_obj) + kOffTrackSyncSoundId);
-                    }
-                    void* const sound_meta = *reinterpret_cast<void* const*>(tr_bytes + kOffTrackSoundMetaPtr);
-                    if (sound_meta && is_readable_range(reinterpret_cast<uint64_t>(sound_meta), 0x10)) {
-                        res.track_sound_hash = *reinterpret_cast<const uint32_t*>(
-                            static_cast<const uint8_t*>(sound_meta) + kOffMetaNameHash);
-                    }
-                    res.track_text_id = g_get_track_text_id(track);
+    // Double-tap Y exit (engine + outside car speakers left running): GetPlayerRadioSlot returns
+    // NULL once [g_RadioAudioEntity+0xF90] clears on exit, while the vehicle's audRadioSlot* is
+    // still live and audible. Follow it via ResolveEntityHandle -> GetEntityRadioSlot so custom
+    // tracks stay attached seamlessly to the car's 3D speakers and resume cleanly on re-entry!
+    if ((!res.radio_on || res.station_hash == 0u) &&
+        outside_veh_fallback && outside_veh_fallback->valid() &&
+        g_resolve_entity_handle && g_get_entity_radio_slot) {
+        void* const ent = g_resolve_entity_handle(outside_veh_fallback);
+        if (ent && is_canonical_user_addr(reinterpret_cast<uint64_t>(ent), 0x40u)) {
+            void* const vslot = g_get_entity_radio_slot(ent);
+            if (vslot) {
+                RadioProbe vres{};
+                read_radio_slot_locked(vslot, vres);
+                if (vres.radio_on && vres.station_hash != 0u) {
+                    vres.from_outside_veh = true;
+                    res = vres;
                 }
             }
         }
@@ -1469,28 +1560,55 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
     if ((now_ms - g_last_poll_ms) < 50u) return;
     g_last_poll_ms = now_ms;
 
+    // Periodic 300s changed-only counter summary (survives TerminateProcess exits).
+    if (g_last_summary_ms == 0u) {
+        g_last_summary_ms = now_ms;
+    } else if ((now_ms - g_last_summary_ms) >= 300000u) {
+        g_last_summary_ms = now_ms;
+        const uint64_t cur_frames = g_mixer_frames_injected.load(std::memory_order_relaxed);
+        const uint64_t cur_hud    = g_hud_overrides_served.load(std::memory_order_relaxed);
+        if (cur_frames != g_last_sum_frames || cur_hud != g_last_sum_hud || g_custom_tracks_started != g_last_sum_tracks) {
+            g_last_sum_frames = cur_frames;
+            g_last_sum_hud    = cur_hud;
+            g_last_sum_tracks = g_custom_tracks_started;
+            log_line(VISE_LOG_INFO, false,
+                     "periodic summary: tracks=%llu mixer_blocks=%llu hud_overrides=%llu",
+                     static_cast<unsigned long long>(g_custom_tracks_started),
+                     static_cast<unsigned long long>(cur_frames),
+                     static_cast<unsigned long long>(cur_hud));
+        }
+    }
+
     // Rule 4: save-reload, cutscene, loading screen, and protagonist-switch hygiene.
     if (invoke_bool_0(kNatIsLoadingScreenActive, true) ||
         invoke_bool_0(kNatIsCutscenePlaying, false) ||
         invoke_bool_0(kNatIsPlayerSwitchInProgress, false)) {
+        g_last_player_veh      = {};
+        g_attached_outside_veh = false;
         stop_custom_playback(true);
         return;
     }
 
     const int32_t player_idx = invoke_i32_0(kNatGetPlayerIndex, -1);
     if (player_idx < 0 || !invoke_bool_i32(kNatIsPlayerPlaying, player_idx, false)) {
+        g_last_player_veh      = {};
+        g_attached_outside_veh = false;
         stop_custom_playback(true);
         return;
     }
 
     const vise::NativeHandle ped = invoke_handle_0(kNatPlayerPedId);
     if (!ped.valid() || !invoke_bool_handle(kNatDoesEntityExist, ped, false)) {
+        g_last_player_veh      = {};
+        g_attached_outside_veh = false;
         stop_custom_playback(true);
         return;
     }
     // Catch instant protagonist switch / save reload even if IS_PLAYER_SWITCH_IN_PROGRESS didn't fire.
     if ((g_last_player_ped_lo != 0u || g_last_player_ped_hi != 0u) &&
         (ped.lo != g_last_player_ped_lo || ped.hi != g_last_player_ped_hi)) {
+        g_last_player_veh      = {};
+        g_attached_outside_veh = false;
         stop_custom_playback(true);
     }
     g_last_player_ped_lo = ped.lo;
@@ -1499,10 +1617,25 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
     const vise::NativeHandle veh = invoke_handle_hb(kNatGetVehiclePedIsUsing, ped, false);
     g_player_ped_lo.store(ped.lo, std::memory_order_release);
     g_player_ped_hi.store(ped.hi, std::memory_order_release);
+
+    const vise::NativeHandle* outside_fallback = nullptr;
     if (veh.valid() && invoke_bool_handle(kNatDoesEntityExist, veh, false)) {
+        g_last_player_veh = veh;
         g_player_veh_lo.store(veh.lo, std::memory_order_release);
         g_player_veh_hi.store(veh.hi, std::memory_order_release);
+    } else if (g_last_player_veh.valid() &&
+               invoke_bool_handle(kNatDoesEntityExist, g_last_player_veh, false) &&
+               invoke_bool_handle_b(kNatGetEntityRadioIsOn, g_last_player_veh, false, false)) {
+        // Player exited car (e.g., double-tap Y) with engine/radio still running and audible!
+        outside_fallback = &g_last_player_veh;
+        g_player_veh_lo.store(g_last_player_veh.lo, std::memory_order_release);
+        g_player_veh_hi.store(g_last_player_veh.hi, std::memory_order_release);
     } else {
+        if (g_attached_outside_veh) {
+            g_attached_outside_veh = false;
+            log_line(VISE_LOG_INFO, false, "detached from vehicle outside speakers (radio off or out of audible range)");
+        }
+        g_last_player_veh = {};
         g_player_veh_lo.store(0u, std::memory_order_release);
         g_player_veh_hi.store(0u, std::memory_order_release);
     }
@@ -1512,10 +1645,22 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
         return;
     }
 
-    const RadioProbe rp = probe_player_radio();
+    const RadioProbe rp = probe_player_radio(outside_fallback);
     if (!rp.radio_on || rp.station_hash == 0u) {
+        if (g_attached_outside_veh) {
+            g_attached_outside_veh = false;
+            log_line(VISE_LOG_INFO, false, "detached from vehicle outside speakers (slot inactive)");
+        }
         stop_custom_playback(true);
         return;
+    }
+
+    if (rp.from_outside_veh && !g_attached_outside_veh) {
+        g_attached_outside_veh = true;
+        log_line(VISE_LOG_INFO, false, "continuing custom radio on vehicle outside 3D speakers (station=0x%08X)", rp.station_hash);
+    } else if (!rp.from_outside_veh && g_attached_outside_veh) {
+        g_attached_outside_veh = false;
+        log_line(VISE_LOG_INFO, false, "re-attached custom radio inside vehicle (station=0x%08X)", rp.station_hash);
     }
 
     // Observe real loaded radio track text labels for VISE::_SET_TEXT_LABEL HUD overrides.
@@ -1680,6 +1825,8 @@ void rollback_registrations()
     g_nat_set_text_label    = 0u;
     g_nat_clear_text_label  = 0u;
     g_get_player_radio_slot = nullptr;
+    g_resolve_entity_handle = nullptr;
+    g_get_entity_radio_slot = nullptr;
     g_get_current_track     = nullptr;
     g_get_track_text_id     = nullptr;
     g_audio_lock            = nullptr;
@@ -1692,6 +1839,8 @@ void rollback_registrations()
     g_observed_radio_label_count = 0u;
     g_last_player_ped_lo         = 0u;
     g_last_player_ped_hi         = 0u;
+    g_last_player_veh            = {};
+    g_attached_outside_veh       = false;
     g_audio_last_gen             = 0u;
     g_audio_last_sid             = 0xFFFFu;
     g_audio_release_sid          = 0xFFFFu;
@@ -1758,6 +1907,8 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         !verify_signature("FindEntityRadioSongText",      kRvaFindEntityRadioSongText,   kSigFindEntityRadioSongText) ||
         !verify_signature("FindEntityRadioArtistText",    kRvaFindEntityRadioArtistText, kSigFindEntityRadioArtistText) ||
         !verify_signature("GetPlayerRadioSlot",           kRvaGetPlayerRadioSlot,        kSigGetPlayerRadioSlot) ||
+        !verify_signature("ResolveEntityHandle",          kRvaResolveEntityHandle,       kSigResolveEntityHandle) ||
+        !verify_signature("GetEntityRadioSlot",           kRvaGetEntityRadioSlot,        kSigGetEntityRadioSlot) ||
         !verify_signature("GetCurrentTrack_Tramp",        kRvaGetCurrentTrack,           kSigGetCurrentTrackTramp) ||
         !verify_signature("GetCurrentTrack_Body",         kRvaGetCurrentTrackBody,       kSigGetCurrentTrackBody) ||
         !verify_signature("GetTrackTextId",               kRvaGetTrackTextId,            kSigGetTrackTextId) ||
@@ -1776,6 +1927,8 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
 
     // Bind verified helper function pointers.
     g_get_player_radio_slot = reinterpret_cast<GetPlayerRadioSlotFn>(g_image_base + kRvaGetPlayerRadioSlot);
+    g_resolve_entity_handle = reinterpret_cast<ResolveEntityHandleFn>(g_image_base + kRvaResolveEntityHandle);
+    g_get_entity_radio_slot = reinterpret_cast<GetEntityRadioSlotFn>(g_image_base + kRvaGetEntityRadioSlot);
     g_get_current_track     = reinterpret_cast<GetCurrentTrackFn>(g_image_base + kRvaGetCurrentTrack);
     g_get_track_text_id     = reinterpret_cast<GetTrackTextIdFn>(g_image_base + kRvaGetTrackTextId);
     g_audio_lock            = reinterpret_cast<AudioLockFn>(g_image_base + kRvaAudioLock);

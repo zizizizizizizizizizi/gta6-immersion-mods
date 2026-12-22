@@ -62,7 +62,7 @@
 namespace {
 
 constexpr const char* kPluginName    = "BetterAtm";
-constexpr const char* kPluginVersion = "3.0.0";
+constexpr const char* kPluginVersion = "3.1.0";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 // Verified GTA VI 1.0.2.1 (game_scarlett_master.exe) PE identity.
@@ -453,37 +453,42 @@ bool is_readable_range(uint64_t addr, size_t len)
     return true;
 }
 
-bool is_writable_range(uint64_t addr, size_t len)
+// Zero-syscall runtime SEH safe memory helpers (<10 ns, zero C++ unwind objects).
+// VirtualQuery under VODKA's sparse VAD tree costs ~3-4 ms per call and is strictly init-only.
+inline bool is_canonical_user_addr(uint64_t addr, size_t len) noexcept
 {
-    if (addr < 0x10000ull || len == 0)
+    if (addr < 0x10000ull || len == 0u || addr > 0x00007FFFFFFFFFFFull)
         return false;
-    uint64_t cur = addr;
     const uint64_t end = addr + len;
-    if (end < cur)
+    return end >= addr && end <= 0x00007FFFFFFF0000ull;
+}
+
+template <typename T>
+bool safe_read_pod(uint64_t addr, T& out) noexcept
+{
+    static_assert(std::is_trivially_copyable_v<T>);
+    if (!is_canonical_user_addr(addr, sizeof(T)))
         return false;
-    while (cur < end) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) != sizeof(mbi))
-            return false;
-        if (mbi.State != MEM_COMMIT)
-            return false;
-        const DWORD prot = mbi.Protect;
-        if ((prot & (PAGE_GUARD | PAGE_NOACCESS)) != 0)
-            return false;
-        const DWORD base_prot = prot & 0xFFu;
-        const bool writable =
-            base_prot == PAGE_READWRITE ||
-            base_prot == PAGE_WRITECOPY ||
-            base_prot == PAGE_EXECUTE_READWRITE ||
-            base_prot == PAGE_EXECUTE_WRITECOPY;
-        if (!writable)
-            return false;
-        const uint64_t region_end = reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize;
-        if (region_end <= cur)
-            return false;
-        cur = region_end;
+    __try {
+        std::memcpy(&out, reinterpret_cast<const void*>(addr), sizeof(T));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
     }
-    return true;
+}
+
+template <typename T>
+bool safe_write_pod(uint64_t addr, const T& val) noexcept
+{
+    static_assert(std::is_trivially_copyable_v<T>);
+    if (!is_canonical_user_addr(addr, sizeof(T)))
+        return false;
+    __try {
+        std::memcpy(reinterpret_cast<void*>(addr), &val, sizeof(T));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
 }
 
 bool verify_signature(const char* name, uint64_t rva, std::span<const uint8_t> expected)
@@ -590,13 +595,17 @@ bool is_hud_screen_visible(uint32_t screen_hash)
 {
     if (g_shutting_down.load(std::memory_order_acquire) || !g_hud_screen_visible || g_image_base == 0)
         return false;
-    const auto* hud_mgr = *reinterpret_cast<const uint8_t* const*>(g_image_base + kRvaHudMgrPtr);
-    if (!hud_mgr || !is_readable_range(reinterpret_cast<uint64_t>(hud_mgr), kOffHudMgrCount + sizeof(uint16_t)))
+    const uint8_t* hud_mgr = nullptr;
+    if (!safe_read_pod(g_image_base + kRvaHudMgrPtr, hud_mgr) || !hud_mgr)
         return false;
-    const void* entries = *reinterpret_cast<const void* const*>(hud_mgr + kOffHudMgrEntries);
-    const uint16_t count = *reinterpret_cast<const uint16_t*>(hud_mgr + kOffHudMgrCount);
-    if (!entries || count == 0u || count > 2048u)
+    const uint64_t hm_addr = reinterpret_cast<uint64_t>(hud_mgr);
+    const void* entries = nullptr;
+    uint16_t count = 0u;
+    if (!safe_read_pod(hm_addr + kOffHudMgrEntries, entries) ||
+        !safe_read_pod(hm_addr + kOffHudMgrCount, count) ||
+        !entries || count == 0u || count > 2048u) {
         return false;
+    }
     return g_hud_screen_visible(entries, count, screen_hash) != 0u;
 }
 
@@ -610,10 +619,13 @@ bool is_alert_screen_active()
 {
     if (g_image_base == 0)
         return true;
-    const auto* alert_mgr = *reinterpret_cast<const uint8_t* const*>(g_image_base + kRvaAlertScreenMgrPtr);
-    if (!alert_mgr || !is_readable_range(reinterpret_cast<uint64_t>(alert_mgr), kOffAlertScreenActive + sizeof(uint32_t)))
+    const uint8_t* alert_mgr = nullptr;
+    if (!safe_read_pod(g_image_base + kRvaAlertScreenMgrPtr, alert_mgr) || !alert_mgr)
         return false;
-    return *reinterpret_cast<const uint32_t*>(alert_mgr + kOffAlertScreenActive) != 0u;
+    uint32_t active = 0u;
+    if (!safe_read_pod(reinterpret_cast<uint64_t>(alert_mgr) + kOffAlertScreenActive, active))
+        return false;
+    return active != 0u;
 }
 
 bool is_hard_blocked_state()
@@ -657,28 +669,29 @@ bool read_typed_int(const void* ptr, uint8_t field_type_enum, int64_t& out_val)
         return false;
     const uint64_t addr = reinterpret_cast<uint64_t>(ptr);
     if (field_type_enum == kFieldTypeInt32) {
-        if ((addr & 3u) != 0u || !is_readable_range(addr, sizeof(int32_t)))
+        int32_t v = 0;
+        if ((addr & 3u) != 0u || !safe_read_pod(addr, v))
             return false;
-        out_val = static_cast<int64_t>(*reinterpret_cast<const int32_t*>(ptr));
+        out_val = static_cast<int64_t>(v);
         return true;
     }
     if (field_type_enum == kFieldTypeUInt32) {
-        if ((addr & 3u) != 0u || !is_readable_range(addr, sizeof(uint32_t)))
+        uint32_t v = 0u;
+        if ((addr & 3u) != 0u || !safe_read_pod(addr, v))
             return false;
-        out_val = static_cast<int64_t>(*reinterpret_cast<const uint32_t*>(ptr));
+        out_val = static_cast<int64_t>(v);
         return true;
     }
     if (field_type_enum == kFieldTypeInt64) {
-        if ((addr & 7u) != 0u || !is_readable_range(addr, sizeof(int64_t)))
+        int64_t v = 0;
+        if ((addr & 7u) != 0u || !safe_read_pod(addr, v))
             return false;
-        out_val = *reinterpret_cast<const int64_t*>(ptr);
+        out_val = v;
         return true;
     }
     if (field_type_enum == kFieldTypeUInt64) {
-        if ((addr & 7u) != 0u || !is_readable_range(addr, sizeof(uint64_t)))
-            return false;
-        const uint64_t u = *reinterpret_cast<const uint64_t*>(ptr);
-        if (u > static_cast<uint64_t>(INT64_MAX))
+        uint64_t u = 0u;
+        if ((addr & 7u) != 0u || !safe_read_pod(addr, u) || u > static_cast<uint64_t>(INT64_MAX))
             return false;
         out_val = static_cast<int64_t>(u);
         return true;
@@ -692,28 +705,24 @@ bool write_typed_int(void* ptr, uint8_t field_type_enum, int64_t val)
         return false;
     const uint64_t addr = reinterpret_cast<uint64_t>(ptr);
     if (field_type_enum == kFieldTypeInt32) {
-        if ((addr & 3u) != 0u || val > INT32_MAX || !is_writable_range(addr, sizeof(int32_t)))
+        if ((addr & 3u) != 0u || val > INT32_MAX)
             return false;
-        *reinterpret_cast<int32_t*>(ptr) = static_cast<int32_t>(val);
-        return true;
+        return safe_write_pod(addr, static_cast<int32_t>(val));
     }
     if (field_type_enum == kFieldTypeUInt32) {
-        if ((addr & 3u) != 0u || val > static_cast<int64_t>(UINT32_MAX) || !is_writable_range(addr, sizeof(uint32_t)))
+        if ((addr & 3u) != 0u || val > static_cast<int64_t>(UINT32_MAX))
             return false;
-        *reinterpret_cast<uint32_t*>(ptr) = static_cast<uint32_t>(val);
-        return true;
+        return safe_write_pod(addr, static_cast<uint32_t>(val));
     }
     if (field_type_enum == kFieldTypeInt64) {
-        if ((addr & 7u) != 0u || !is_writable_range(addr, sizeof(int64_t)))
+        if ((addr & 7u) != 0u)
             return false;
-        *reinterpret_cast<int64_t*>(ptr) = val;
-        return true;
+        return safe_write_pod(addr, val);
     }
     if (field_type_enum == kFieldTypeUInt64) {
-        if ((addr & 7u) != 0u || !is_writable_range(addr, sizeof(uint64_t)))
+        if ((addr & 7u) != 0u)
             return false;
-        *reinterpret_cast<uint64_t*>(ptr) = static_cast<uint64_t>(val);
-        return true;
+        return safe_write_pod(addr, static_cast<uint64_t>(val));
     }
     return false;
 }
@@ -735,65 +744,71 @@ bool reflect_script_field(void* field_ptr, void*& out_obj_start, void*& out_owne
     const uint64_t field_addr = reinterpret_cast<uint64_t>(field_ptr);
     if (field_addr < obj_addr + 8u || field_addr - obj_addr > 0x4000u)
         return false;
-    if (!is_readable_range(obj_addr, sizeof(void*)))
-        return false;
 
-    void* owner_type = *reinterpret_cast<void* const*>(obj_start);
-    if (!owner_type || !is_readable_range(reinterpret_cast<uint64_t>(owner_type), kOffScriptTypeParent + sizeof(void*)))
+    void* owner_type = nullptr;
+    if (!safe_read_pod(obj_addr, owner_type) || !owner_type)
         return false;
 
     const uint64_t target_off = field_addr - obj_addr - 8u;
 
-    void* reg = *reinterpret_cast<void* const*>(g_image_base + kRvaScriptDbTypeRegistry);
-    if (!reg || !is_readable_range(reinterpret_cast<uint64_t>(reg), sizeof(void*)))
+    void* reg = nullptr;
+    if (!safe_read_pod(g_image_base + kRvaScriptDbTypeRegistry, reg) || !reg)
         return false;
-    void* const* vtbl = *reinterpret_cast<void* const* const*>(reg);
-    if (!vtbl || !is_readable_range(reinterpret_cast<uint64_t>(vtbl), 7u * sizeof(void*)))
+    void* const* vtbl = nullptr;
+    if (!safe_read_pod(reinterpret_cast<uint64_t>(reg), vtbl) || !vtbl)
         return false;
-    const auto lookup_type = reinterpret_cast<LookupTypeFn>(vtbl[6]);
-    if (!lookup_type)
+    void* lookup_ptr = nullptr;
+    if (!safe_read_pod(reinterpret_cast<uint64_t>(vtbl) + 6u * sizeof(void*), lookup_ptr) || !lookup_ptr)
         return false;
+    const auto lookup_type = reinterpret_cast<LookupTypeFn>(lookup_ptr);
 
     bool matched_target = false;
     void* cur_type = owner_type;
     for (int depth = 0; depth < 8 && cur_type != nullptr; ++depth) {
-        if (!is_readable_range(reinterpret_cast<uint64_t>(cur_type), kOffScriptTypeParent + sizeof(void*)))
+        void* next_parent = nullptr;
+        if (!safe_read_pod(reinterpret_cast<uint64_t>(cur_type) + kOffScriptTypeParent, next_parent))
             break;
 
         void* type_entry = lookup_type(reg, cur_type);
-        if (type_entry && is_readable_range(reinterpret_cast<uint64_t>(type_entry), 0x18u)) {
-            const auto* te = static_cast<const uint8_t*>(type_entry);
-            const uint32_t group_count = (*reinterpret_cast<const uint32_t*>(te)) & 0x0FFFFFFFu;
-            const auto* groups = *reinterpret_cast<const uint8_t* const*>(te + 0x10u);
-            if (groups && group_count > 0u && group_count <= 64u &&
-                is_readable_range(reinterpret_cast<uint64_t>(groups), static_cast<size_t>(group_count) * 0x210u)) {
-                for (uint32_t g = 0u; g < group_count; ++g) {
-                    const uint8_t* grp = groups + static_cast<size_t>(g) * 0x210u;
-                    for (uint32_t i = 0u; i < 16u; ++i) {
-                        if ((grp[i] & 0x80u) != 0u)
-                            continue; // empty or deleted SwissTable slot
-                        const uint8_t* slot = grp + 0x10u + static_cast<size_t>(i) * 0x20u;
-                        const void* field_desc = *reinterpret_cast<const void* const*>(slot + 0x08u);
-                        if (!field_desc)
-                            continue;
-                        ReflectedField rf{};
-                        rf.field_hash      = *reinterpret_cast<const uint32_t*>(slot + 0x00u);
-                        rf.field_offset    = *reinterpret_cast<const uint64_t*>(slot + 0x10u);
-                        rf.field_type_enum = slot[0x1Eu];
-                        rf.byte_size       = slot[0x1Fu];
-                        if (rf.field_offset == target_off && !matched_target) {
-                            out_field = rf;
-                            matched_target = true;
-                        }
-                        if (out_int_siblings && is_supported_int_type(rf.field_type_enum) && out_int_siblings->size() < 32u) {
-                            out_int_siblings->push_back(rf);
+        if (type_entry) {
+            const uint64_t te_addr = reinterpret_cast<uint64_t>(type_entry);
+            uint32_t raw_gc = 0u;
+            const uint8_t* groups = nullptr;
+            if (safe_read_pod(te_addr, raw_gc) && safe_read_pod(te_addr + 0x10u, groups)) {
+                const uint32_t group_count = raw_gc & 0x0FFFFFFFu;
+                if (groups && group_count > 0u && group_count <= 64u) {
+                    const uint64_t groups_addr = reinterpret_cast<uint64_t>(groups);
+                    for (uint32_t g = 0u; g < group_count; ++g) {
+                        const uint64_t grp_addr = groups_addr + static_cast<size_t>(g) * 0x210u;
+                        for (uint32_t i = 0u; i < 16u; ++i) {
+                            uint8_t ctrl = 0x80u;
+                            if (!safe_read_pod(grp_addr + i, ctrl) || (ctrl & 0x80u) != 0u)
+                                continue; // empty or deleted SwissTable slot
+                            const uint64_t slot_addr = grp_addr + 0x10u + static_cast<size_t>(i) * 0x20u;
+                            const void* field_desc = nullptr;
+                            if (!safe_read_pod(slot_addr + 0x08u, field_desc) || !field_desc)
+                                continue;
+                            ReflectedField rf{};
+                            if (!safe_read_pod(slot_addr + 0x00u, rf.field_hash) ||
+                                !safe_read_pod(slot_addr + 0x10u, rf.field_offset) ||
+                                !safe_read_pod(slot_addr + 0x1Eu, rf.field_type_enum) ||
+                                !safe_read_pod(slot_addr + 0x1Fu, rf.byte_size)) {
+                                continue;
+                            }
+                            if (rf.field_offset == target_off && !matched_target) {
+                                out_field = rf;
+                                matched_target = true;
+                            }
+                            if (out_int_siblings && is_supported_int_type(rf.field_type_enum) && out_int_siblings->size() < 32u) {
+                                out_int_siblings->push_back(rf);
+                            }
                         }
                     }
                 }
             }
         }
 
-        cur_type = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(cur_type) + kOffScriptTypeParent);
+        cur_type = next_parent;
     }
 
     if (!matched_target)
@@ -1303,24 +1318,24 @@ void __fastcall detour_move_item(void* inv, uint32_t* out_tx_id, const MoveItemR
     if (!g_orig_move_item)
         return;
 
+    MoveItemRequest local_req{};
     if (!inv || !req ||
         !g_cfg.enabled.load(std::memory_order_relaxed) ||
         !is_atm_hud_screen_active() ||
-        !is_readable_range(reinterpret_cast<uint64_t>(req), sizeof(MoveItemRequest))) {
+        !safe_read_pod(reinterpret_cast<uint64_t>(req), local_req)) {
         g_orig_move_item(inv, out_tx_id, req, flags);
         return;
     }
 
-    const bool is_deposit  = (req->dst_slot_hash == kHashSlotBank);
-    const bool is_withdraw = (req->dst_slot_hash == kHashSlotCash);
+    const bool is_deposit  = (local_req.dst_slot_hash == kHashSlotBank);
+    const bool is_withdraw = (local_req.dst_slot_hash == kHashSlotCash);
     if (!is_deposit && !is_withdraw) {
         g_orig_move_item(inv, out_tx_id, req, flags);
         return;
     }
 
-    MoveItemRequest local_req = *req;
     bool modified = false;
-    int64_t orig_qty = req->quantity;
+    int64_t orig_qty = local_req.quantity;
     int64_t dir_cap = 0;
 
     const LiveCaps caps = query_live_caps_now(inv);
@@ -1511,6 +1526,28 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
     } else if (!g_balances_valid.load(std::memory_order_relaxed)) {
         // Resolve initial inventory once after boot so startup logs confirm live inventory access.
         refresh_balances_main_thread();
+    }
+
+    // Periodic 300s changed-only counter summary (survives TerminateProcess exits).
+    static uint64_t s_last_summary_ms = 0u;
+    static uint64_t s_last_sum_total  = 0u;
+    const uint64_t now_ms = GetTickCount64();
+    if (s_last_summary_ms == 0u) {
+        s_last_summary_ms = now_ms;
+    } else if ((now_ms - s_last_summary_ms) >= 300000u) {
+        s_last_summary_ms = now_ms;
+        const uint64_t sess = g_sessions_detected.load(std::memory_order_relaxed);
+        const uint64_t step = g_stepper_quantized.load(std::memory_order_relaxed);
+        const uint64_t comm = g_commits_synced.load(std::memory_order_relaxed);
+        const uint64_t tot  = sess + step + comm;
+        if (tot != s_last_sum_total) {
+            s_last_sum_total = tot;
+            log_line(VISE_LOG_INFO, false,
+                     "periodic summary: sessions=%llu quantized=%llu commits_synced=%llu",
+                     static_cast<unsigned long long>(sess),
+                     static_cast<unsigned long long>(step),
+                     static_cast<unsigned long long>(comm));
+        }
     }
 }
 

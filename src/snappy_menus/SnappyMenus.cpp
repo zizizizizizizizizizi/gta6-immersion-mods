@@ -52,7 +52,7 @@
 namespace {
 
 constexpr const char* kPluginName    = "SnappyMenus";
-constexpr const char* kPluginVersion = "2.3.0";
+constexpr const char* kPluginVersion = "2.4.0";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 // Verified GTA VI 1.0.2.1 (game_scarlett_master.exe) PE identity.
@@ -315,6 +315,9 @@ std::atomic<uint64_t> g_snapped_shop_cams{0u};
 std::atomic<uint64_t> g_tuned_repeat_calls{0u};
 std::atomic<uint64_t> g_scaled_scroll_calls{0u};
 std::atomic<uint64_t> g_shortened_holds{0u};
+
+uint64_t g_last_summary_ms = 0u;
+uint64_t g_last_sum_total  = 0u;
 
 std::mutex g_log_mutex;
 FILE*      g_log_file = nullptr;
@@ -864,6 +867,15 @@ bool is_shop_menu_active()
     return is_hud_screen_active_or_transitioning(kHashShopMenu);
 }
 
+// True while the Map screen (0x8646B488) is opening/loading or closing (state >= 2, NOT yet
+// settled at state == 2 visible). During Pause -> Map handoff, accelerating Pause exit or
+// unloaded-Map reveals tears away Pause before Map tiles/camera render, flashing the raw 3D world.
+bool is_map_transitioning()
+{
+    return is_hud_screen_active_or_transitioning(kHashMapScreen) &&
+           !is_hud_screen_visible(kHashMapScreen);
+}
+
 bool is_caller_in_range(uint64_t ret_addr, uint64_t rva_start, uint64_t rva_end)
 {
     if (g_image_base == 0 || ret_addr < g_image_base || ret_addr >= g_image_base + g_image_size)
@@ -926,6 +938,34 @@ void VISE_CALL on_script_tick(void* /*user*/, double /*dt_seconds*/)
     if (loading_or_fade && !prev_loading) {
         clear_transient_caches();
     }
+
+    // Periodic 300s changed-only counter summary (survives TerminateProcess exits).
+    const uint64_t now_ms = GetTickCount64();
+    if (g_last_summary_ms == 0u) {
+        g_last_summary_ms = now_ms;
+    } else if ((now_ms - g_last_summary_ms) >= 300000u) {
+        g_last_summary_ms = now_ms;
+        const uint64_t ui    = g_scaled_ui_frames.load(std::memory_order_relaxed);
+        const uint64_t tw    = g_scaled_tween_calls.load(std::memory_order_relaxed);
+        const uint64_t sf    = g_fast_scaleform_calls.load(std::memory_order_relaxed);
+        const uint64_t blur  = g_instant_blur_starts.load(std::memory_order_relaxed);
+        const uint64_t cam   = g_snapped_shop_cams.load(std::memory_order_relaxed);
+        const uint64_t scr   = g_scaled_scroll_calls.load(std::memory_order_relaxed);
+        const uint64_t holds = g_shortened_holds.load(std::memory_order_relaxed);
+        const uint64_t total = ui + tw + sf + blur + cam + scr + holds;
+        if (total != g_last_sum_total) {
+            g_last_sum_total = total;
+            log_line(VISE_LOG_INFO, false,
+                     "periodic summary: ui=%llu tween=%llu sf=%llu blur=%llu shopCam=%llu scroll=%llu holds=%llu",
+                     static_cast<unsigned long long>(ui),
+                     static_cast<unsigned long long>(tw),
+                     static_cast<unsigned long long>(sf),
+                     static_cast<unsigned long long>(blur),
+                     static_cast<unsigned long long>(cam),
+                     static_cast<unsigned long long>(scr),
+                     static_cast<unsigned long long>(holds));
+        }
+    }
 }
 
 // ---- Hook 1: RetainedUI_Advance (RVA 0x0526ACF0) ----------------------------------------------
@@ -949,6 +989,7 @@ void __fastcall detour_retained_ui_advance(void* mgr, float dt_sec, uint8_t a3, 
         dt_sec > 0.0f && std::isfinite(dt_sec) &&
         !is_hard_excluded() &&
         !g_atm_ui_active.load(std::memory_order_relaxed) &&
+        !is_map_transitioning() &&
         is_menu_screen_active()) {
         const float scale  = g_cfg.ui_anim_scale.load(std::memory_order_relaxed);
         const float max_dt = g_cfg.max_ui_dt_sec.load(std::memory_order_relaxed);
@@ -1044,6 +1085,7 @@ void __fastcall detour_ui_tween_advance(void* tween_inst, float doc_rate, float 
         doc_rate > 0.0f && std::isfinite(doc_rate) &&
         !is_hard_excluded() &&
         !g_atm_ui_active.load(std::memory_order_relaxed) &&
+        !is_map_transitioning() &&
         is_menu_screen_active()) {
         const float scale = g_cfg.ui_tween_scale.load(std::memory_order_relaxed);
         if (scale > 1.0f && allow_tween_speedup(tween_inst)) {
@@ -1078,6 +1120,7 @@ void __fastcall detour_scaleform_advance(void* obj, float dt_sec, uint8_t captur
         dt_sec > 0.0f && std::isfinite(dt_sec) &&
         !is_hard_excluded() &&
         !g_atm_ui_active.load(std::memory_order_relaxed) &&
+        !is_map_transitioning() &&
         is_menu_screen_active()) {
         const uint32_t steps = g_cfg.scaleform_fast_forward_steps.load(std::memory_order_relaxed);
         if (steps > 1u) {
@@ -1099,8 +1142,9 @@ void __fastcall detour_scaleform_advance(void* obj, float dt_sec, uint8_t captur
 }
 
 // ---- Hook 5: UiTimer_Start (RVA 0x022FD7B0) ---------------------------------------------------
-// Surgically shortens ONLY the 300ms menu backdrop blur/dim timer (*[base + 0x078AEF20]) to 1ms.
-// NOTE: base + 0x078AEF20 stores a pointer (UiBlurTimer**) to the timer object!
+// Surgically shortens ONLY the 300ms menu backdrop blur/dim timer (*[base + 0x078AEF20]) to 1ms
+// on fade-IN (dir != 0). Never snap blur fade-OUT (dir == 0) to 1ms: during Pause -> Map handoff,
+// dropping the backdrop blur in 1ms before Map renders exposes the raw unpaused 3D world!
 
 void __fastcall detour_ui_timer_start(void* timer, int32_t duration_ms, int32_t p2, uint8_t p3, uint8_t dir)
 {
@@ -1109,11 +1153,13 @@ void __fastcall detour_ui_timer_start(void* timer, int32_t duration_ms, int32_t 
 
     if (g_image_base != 0 &&
         timer != nullptr &&
+        dir != 0u &&
         g_cfg.enabled.load(std::memory_order_relaxed) &&
         g_cfg.instant_blur_timer.load(std::memory_order_relaxed) &&
         duration_ms > 1 &&
         !is_hard_excluded() &&
         !g_atm_ui_active.load(std::memory_order_relaxed) &&
+        !is_map_transitioning() &&
         is_menu_screen_active()) {
         const void* blur_timer = *reinterpret_cast<void* const*>(g_image_base + kRvaUiScreenBlurTimer);
         if (blur_timer != nullptr && timer == blur_timer) {

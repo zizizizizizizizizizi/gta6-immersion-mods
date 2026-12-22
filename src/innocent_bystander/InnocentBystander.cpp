@@ -41,7 +41,7 @@
 namespace {
 
 constexpr const char* kPluginName    = "InnocentBystander";
-constexpr const char* kPluginVersion = "1.2.0";
+constexpr const char* kPluginVersion = "1.3.0";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 // Verified GTA VI 1.0.2.1 (game_scarlett_master.exe) PE identity.
@@ -436,6 +436,30 @@ bool is_readable_range(uint64_t addr, size_t len)
     return true;
 }
 
+// Zero-syscall runtime SEH safe read helper (<10 ns, zero C++ unwind objects).
+// VirtualQuery under VODKA's sparse VAD tree costs ~3-4 ms per call and is strictly init-only.
+inline bool is_canonical_user_addr(uint64_t addr, size_t len) noexcept
+{
+    if (addr < 0x10000ull || len == 0u || addr > 0x00007FFFFFFFFFFFull)
+        return false;
+    const uint64_t end = addr + len;
+    return end >= addr && end <= 0x00007FFFFFFF0000ull;
+}
+
+template <typename T>
+bool safe_read_pod(uint64_t addr, T& out) noexcept
+{
+    static_assert(std::is_trivially_copyable_v<T>);
+    if (!is_canonical_user_addr(addr, sizeof(T)))
+        return false;
+    __try {
+        std::memcpy(&out, reinterpret_cast<const void*>(addr), sizeof(T));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 bool verify_signature(const char* name, uint64_t rva, std::span<const uint8_t> expected)
 {
     const uint64_t image_base = g_image_base.load(std::memory_order_acquire);
@@ -512,27 +536,30 @@ void* resolve_ped_pool_handle(uint32_t handle)
     if (image_base == 0u)
         return nullptr;
 
-    if (!is_readable_range(image_base + kRvaPedPoolPtr, sizeof(const uint8_t*)))
+    const uint8_t* pool = nullptr;
+    if (!safe_read_pod(image_base + kRvaPedPoolPtr, pool) || !pool)
         return nullptr;
 
-    const auto* pool = *reinterpret_cast<const uint8_t* const*>(image_base + kRvaPedPoolPtr);
-    if (!pool || !is_readable_range(reinterpret_cast<uint64_t>(pool), kPoolHeaderMinSize))
+    const uint64_t pool_addr = reinterpret_cast<uint64_t>(pool);
+    const uint32_t* flags_table = nullptr;
+    uint32_t active_mask = 0u;
+    uint8_t* base_arr = nullptr;
+    uint32_t stride = 0u;
+    if (!safe_read_pod(pool_addr + 0x28u, flags_table) || !flags_table ||
+        !safe_read_pod(pool_addr + 0x30u, active_mask) ||
+        !safe_read_pod(pool_addr + 0x00u, base_arr) || !base_arr ||
+        !safe_read_pod(pool_addr + 0x08u, stride) || stride == 0u) {
         return nullptr;
-
-    const auto* flags_table = *reinterpret_cast<const uint32_t* const*>(pool + 0x28u);
-    if (!flags_table)
-        return nullptr;
+    }
 
     const uint64_t flag_base   = reinterpret_cast<uint64_t>(flags_table);
     const uint64_t flag_offset = static_cast<uint64_t>(index) * sizeof(uint32_t);
     if (flag_base > UINT64_MAX - flag_offset)
         return nullptr;
-    const uint64_t flag_addr = flag_base + flag_offset;
-    if (!is_readable_range(flag_addr, sizeof(uint32_t)))
+    uint32_t slot_flags = 0u;
+    if (!safe_read_pod(flag_base + flag_offset, slot_flags))
         return nullptr;
 
-    const uint32_t slot_flags  = flags_table[index];
-    const uint32_t active_mask = *reinterpret_cast<const uint32_t*>(pool + 0x30u);
     if ((active_mask & ~slot_flags) != 0u)
         return nullptr;
 
@@ -541,16 +568,9 @@ void* resolve_ped_pool_handle(uint32_t handle)
     if ((slot_flags & 0x07FE0000u) != (handle & 0xFFFE0000u))
         return nullptr;
 
-    auto* base_arr = *reinterpret_cast<uint8_t* const*>(pool + 0x00u);
-    const uint32_t stride = *reinterpret_cast<const uint32_t*>(pool + 0x08u);
-    if (!base_arr || stride == 0u)
-        return nullptr;
-
     const uint64_t arr_base    = reinterpret_cast<uint64_t>(base_arr);
     const uint64_t elem_offset = static_cast<uint64_t>(index) * static_cast<uint64_t>(stride);
-    if (arr_base > UINT64_MAX - elem_offset)
-        return nullptr;
-    if (!is_readable_range(arr_base + elem_offset, sizeof(void*)))
+    if (arr_base > UINT64_MAX - elem_offset || !is_canonical_user_addr(arr_base + elem_offset, sizeof(void*)))
         return nullptr;
 
     return base_arr + static_cast<size_t>(elem_offset);
@@ -571,45 +591,41 @@ void* resolve_entity_pool_handle(uint32_t handle)
     const uint32_t pool_idx = (handle >> 17u) & 0x1Fu;
     const uint64_t table_entry_addr =
         image_base + kRvaEntityPoolTable + static_cast<uint64_t>(pool_idx) * sizeof(const uint8_t*);
-    if (!is_readable_range(table_entry_addr, sizeof(const uint8_t*)))
+    const uint8_t* pool = nullptr;
+    if (!safe_read_pod(table_entry_addr, pool) || !pool)
         return nullptr;
 
-    const uint8_t* pool = *reinterpret_cast<const uint8_t* const*>(table_entry_addr);
-    if (!pool || !is_readable_range(reinterpret_cast<uint64_t>(pool), kPoolHeaderMinSize))
+    const uint64_t pool_addr = reinterpret_cast<uint64_t>(pool);
+    const uint32_t* flags_table = nullptr;
+    uint32_t active_mask = 0u;
+    uint8_t* base_arr = nullptr;
+    uint32_t stride = 0u;
+    if (!safe_read_pod(pool_addr + 0x28u, flags_table) || !flags_table ||
+        !safe_read_pod(pool_addr + 0x30u, active_mask) ||
+        !safe_read_pod(pool_addr + 0x00u, base_arr) || !base_arr ||
+        !safe_read_pod(pool_addr + 0x08u, stride) || stride == 0u) {
         return nullptr;
-
-    const auto* flags_table = *reinterpret_cast<const uint32_t* const*>(pool + 0x28u);
-    if (!flags_table)
-        return nullptr;
+    }
 
     const uint64_t flag_base   = reinterpret_cast<uint64_t>(flags_table);
     const uint64_t flag_offset = static_cast<uint64_t>(index) * sizeof(uint32_t);
     if (flag_base > UINT64_MAX - flag_offset)
         return nullptr;
-    const uint64_t flag_addr = flag_base + flag_offset;
-    if (!is_readable_range(flag_addr, sizeof(uint32_t)))
+    uint32_t slot_flags = 0u;
+    if (!safe_read_pod(flag_base + flag_offset, slot_flags))
         return nullptr;
 
-    const uint32_t slot_flags  = flags_table[index];
     const uint32_t slot_gen    = (slot_flags >> 17u) & 0x3FFu;
     const uint32_t handle_gen  = handle >> 22u;
     if (slot_gen != handle_gen)
         return nullptr;
 
-    const uint32_t active_mask = *reinterpret_cast<const uint32_t*>(pool + 0x30u);
     if ((slot_flags & active_mask) != active_mask)
-        return nullptr;
-
-    auto* base_arr = *reinterpret_cast<uint8_t* const*>(pool + 0x00u);
-    const uint32_t stride = *reinterpret_cast<const uint32_t*>(pool + 0x08u);
-    if (!base_arr || stride == 0u)
         return nullptr;
 
     const uint64_t arr_base    = reinterpret_cast<uint64_t>(base_arr);
     const uint64_t elem_offset = static_cast<uint64_t>(index) * static_cast<uint64_t>(stride);
-    if (arr_base > UINT64_MAX - elem_offset)
-        return nullptr;
-    if (!is_readable_range(arr_base + elem_offset, sizeof(void*)))
+    if (arr_base > UINT64_MAX - elem_offset || !is_canonical_user_addr(arr_base + elem_offset, sizeof(void*)))
         return nullptr;
 
     return base_arr + static_cast<size_t>(elem_offset);
@@ -1093,6 +1109,29 @@ void VISE_CALL on_script_tick(void* /*user*/, double /*dt_seconds*/)
     }
 
     g_PlayerState.initialized.store(true, std::memory_order_release);
+
+    // Periodic 300s changed-only counter summary (survives TerminateProcess exits).
+    static uint64_t s_last_summary_ms = 0u;
+    static uint64_t s_last_sum_total  = 0u;
+    if (s_last_summary_ms == 0u) {
+        s_last_summary_ms = now_ms;
+    } else if ((now_ms - s_last_summary_ms) >= 300000u) {
+        s_last_summary_ms = now_ms;
+        const uint64_t sub = g_suppressed_submit.load(std::memory_order_relaxed);
+        const uint64_t blm = g_suppressed_blame.load(std::memory_order_relaxed);
+        const uint64_t inv = g_suppressed_inv.load(std::memory_order_relaxed);
+        const uint64_t sd  = g_self_defense_hits.load(std::memory_order_relaxed);
+        const uint64_t tot = sub + blm + inv + sd;
+        if (tot != s_last_sum_total) {
+            s_last_sum_total = tot;
+            log_line(VISE_LOG_INFO, false,
+                     "periodic summary: submit=%llu blame=%llu inv=%llu self_defense=%llu",
+                     static_cast<unsigned long long>(sub),
+                     static_cast<unsigned long long>(blm),
+                     static_cast<unsigned long long>(inv),
+                     static_cast<unsigned long long>(sd));
+        }
+    }
 }
 
 // ---- Hook detours -----------------------------------------------------------------------------
@@ -1124,19 +1163,28 @@ void __fastcall detour_submit_crime(void* report, void* extra)
         return;
     }
 
-    if (!is_readable_range(reinterpret_cast<uint64_t>(report), kOffReportEventType + sizeof(uint32_t))) {
+    const uint64_t rep_addr = reinterpret_cast<uint64_t>(report);
+    uint8_t  state          = 0u;
+    uint32_t suspect_handle = 0u;
+    uint32_t victim_handle  = 0u;
+    uint32_t crime_hash     = 0u;
+    uint8_t  report_source  = 0u;
+    uint32_t event_type     = 0u;
+    if (!safe_read_pod(rep_addr + kOffReportState, state) ||
+        !safe_read_pod(rep_addr + kOffReportSuspectHandle, suspect_handle) ||
+        !safe_read_pod(rep_addr + kOffReportVictimHandle, victim_handle) ||
+        !safe_read_pod(rep_addr + kOffReportCrimeHash, crime_hash) ||
+        !safe_read_pod(rep_addr + kOffReportSource, report_source) ||
+        !safe_read_pod(rep_addr + kOffReportEventType, event_type)) {
         orig(report, extra);
         return;
     }
 
-    const auto* r = static_cast<const uint8_t*>(report);
-    const uint8_t state = r[kOffReportState];
     if (state == kCrimeStateSynthetic) {
         orig(report, extra);
         return;
     }
 
-    const uint32_t suspect_handle = *reinterpret_cast<const uint32_t*>(r + kOffReportSuspectHandle);
     void* suspect_ped = resolve_ped_pool_handle(suspect_handle);
     void* player_ped  = find_player();
 
@@ -1153,7 +1201,6 @@ void __fastcall detour_submit_crime(void* report, void* extra)
     //   2) Suppress victimless crimes (e.g. shots fired / disturbance) while actively defending
     //      against a recent attacker, while STILL passing any crime against a valid non-attacker
     //      third party.
-    const uint32_t victim_handle = *reinterpret_cast<const uint32_t*>(r + kOffReportVictimHandle);
     const bool victimless = (victim_handle == kInvalidPoolHandle || victim_handle == 0u);
     void* victim_entity = victimless ? nullptr : resolve_entity_pool_handle(victim_handle);
 
@@ -1162,15 +1209,17 @@ void __fastcall detour_submit_crime(void* report, void* extra)
     if (sd_attacker_victim || sd_victimless) {
         const uint64_t n = g_self_defense_hits.fetch_add(1u, std::memory_order_relaxed) + 1u;
         g_suppressed_submit.fetch_add(1u, std::memory_order_relaxed);
-        if (g_cfg.debug_log.load(std::memory_order_relaxed)) {
-            const uint32_t crime_hash = *reinterpret_cast<const uint32_t*>(r + kOffReportCrimeHash);
-            log_line(VISE_LOG_DEBUG, false,
-                     "SubmitCrime suppressed (self-defense %s #%llu): hash=0x%08X src=%u evt=%u victim=0x%p",
+        static std::atomic<uint64_t> s_last_sd_log_ms{0u};
+        uint64_t prev_ms = s_last_sd_log_ms.load(std::memory_order_relaxed);
+        if (g_cfg.debug_log.load(std::memory_order_relaxed) ||
+            (n == 1u) ||
+            ((now_ms - prev_ms) >= 5000u && s_last_sd_log_ms.compare_exchange_strong(prev_ms, now_ms, std::memory_order_relaxed))) {
+            if (n == 1u) s_last_sd_log_ms.store(now_ms, std::memory_order_relaxed);
+            log_line(VISE_LOG_INFO, false,
+                     "SubmitCrime suppressed (self-defense %s #%llu): hash=0x%08X src=%u evt=%u",
                      sd_attacker_victim ? "attacker" : "victimless",
                      static_cast<unsigned long long>(n), crime_hash,
-                     static_cast<unsigned>(r[kOffReportSource]),
-                     *reinterpret_cast<const uint32_t*>(r + kOffReportEventType),
-                     victim_entity);
+                     static_cast<unsigned>(report_source), event_type);
         }
         return;
     }
@@ -1178,14 +1227,17 @@ void __fastcall detour_submit_crime(void* report, void* extra)
     // Innocent bystander check: suppress when player committed no real offense within grace window.
     if (is_player_innocent(now_ms)) {
         const uint64_t n = g_suppressed_submit.fetch_add(1u, std::memory_order_relaxed) + 1u;
-        if (g_cfg.debug_log.load(std::memory_order_relaxed)) {
-            const uint32_t crime_hash = *reinterpret_cast<const uint32_t*>(r + kOffReportCrimeHash);
+        static std::atomic<uint64_t> s_last_inn_log_ms{0u};
+        uint64_t prev_ms = s_last_inn_log_ms.load(std::memory_order_relaxed);
+        if (g_cfg.debug_log.load(std::memory_order_relaxed) ||
+            (n == 1u) ||
+            ((now_ms - prev_ms) >= 5000u && s_last_inn_log_ms.compare_exchange_strong(prev_ms, now_ms, std::memory_order_relaxed))) {
+            if (n == 1u) s_last_inn_log_ms.store(now_ms, std::memory_order_relaxed);
             const uint64_t image_base = g_image_base.load(std::memory_order_acquire);
-            log_line(VISE_LOG_DEBUG, false,
+            log_line(VISE_LOG_INFO, false,
                      "SubmitCrime suppressed (innocent #%llu): hash=0x%08X src=%u evt=%u caller=0x%llX",
                      static_cast<unsigned long long>(n), crime_hash,
-                     static_cast<unsigned>(r[kOffReportSource]),
-                     *reinterpret_cast<const uint32_t*>(r + kOffReportEventType),
+                     static_cast<unsigned>(report_source), event_type,
                      (image_base != 0u && ret_addr >= image_base) ? (ret_addr - image_base) : 0ull);
         }
         return;

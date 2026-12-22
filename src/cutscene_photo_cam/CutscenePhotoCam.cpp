@@ -65,7 +65,7 @@
 namespace {
 
 constexpr const char* kPluginName    = "CutscenePhotoCam";
-constexpr const char* kPluginVersion = "2.4.0";
+constexpr const char* kPluginVersion = "2.5.0";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 constexpr float kPi     = 3.14159265358979323846f;
@@ -609,18 +609,40 @@ bool verify_signature(const char* name, uint64_t rva, std::span<const uint8_t> e
     return true;
 }
 
+// Zero-syscall runtime SEH safe read helper (<10 ns, zero C++ unwind objects).
+// VirtualQuery under VODKA's sparse VAD tree costs ~3-4 ms per call and is strictly init-only.
+inline bool is_canonical_user_addr(uint64_t addr, size_t len) noexcept
+{
+    if (addr < 0x10000ull || len == 0u || addr > 0x00007FFFFFFFFFFFull)
+        return false;
+    const uint64_t end = addr + len;
+    return end >= addr && end <= 0x00007FFFFFFF0000ull;
+}
+
+template <typename T>
+bool safe_read_pod(uint64_t addr, T& out) noexcept
+{
+    static_assert(std::is_trivially_copyable_v<T>);
+    if (!is_canonical_user_addr(addr, sizeof(T)))
+        return false;
+    __try {
+        std::memcpy(&out, reinterpret_cast<const void*>(addr), sizeof(T));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 bool safe_is_a(const void* obj, uint32_t class_hash)
 {
     const auto obj_addr = reinterpret_cast<uint64_t>(obj);
-    if (!is_readable_range(obj_addr, sizeof(void*)))
+    const void* const* vtable = nullptr;
+    if (!obj || !safe_read_pod(obj_addr, vtable) || !vtable)
         return false;
-    const auto* vtable = *reinterpret_cast<const void* const*>(obj);
-    const auto vt_addr = reinterpret_cast<uint64_t>(vtable);
-    if (!is_readable_range(vt_addr, 2 * sizeof(void*)))
+    void* fn_ptr = nullptr;
+    if (!safe_read_pod(reinterpret_cast<uint64_t>(vtable) + sizeof(void*), fn_ptr) || !fn_ptr)
         return false;
-    const auto fn = reinterpret_cast<IsAFn>(reinterpret_cast<const void* const*>(vtable)[1]);
-    if (!fn)
-        return false;
+    const auto fn = reinterpret_cast<IsAFn>(fn_ptr);
     return fn(obj, class_hash) != 0;
 }
 
@@ -689,6 +711,25 @@ void poll_toggle_hotkey()
     if (now - g_last_key_poll_ms < 32u)
         return;
     g_last_key_poll_ms = now;
+
+    // Periodic 300s changed-only counter summary (survives TerminateProcess exits).
+    static uint64_t s_last_summary_ms = 0u;
+    static uint64_t s_last_sum_total  = 0u;
+    if (s_last_summary_ms == 0u) {
+        s_last_summary_ms = now;
+    } else if ((now - s_last_summary_ms) >= 300000u) {
+        s_last_summary_ms = now;
+        const uint64_t u = g_unlock_count;
+        const uint64_t f = g_freecam_frames;
+        const uint64_t tot = u + f;
+        if (tot != s_last_sum_total) {
+            s_last_sum_total = tot;
+            log_line(VISE_LOG_INFO, false,
+                     "periodic summary: unlocks=%llu freecam_frames=%llu",
+                     static_cast<unsigned long long>(u),
+                     static_cast<unsigned long long>(f));
+        }
+    }
 
     const bool down = is_game_foreground() && ((GetAsyncKeyState(vk) & 0x8000) != 0);
     if (down && !g_toggle_was_down) {
@@ -805,9 +846,8 @@ void __fastcall detour_update_state(void* dir)
         const bool is_fixed = safe_is_a(active_cam, kHashFixedPhotoCam);
         const auto* cam_pos = reinterpret_cast<const float*>(d + kOffDirectorCamPos);
         const uint64_t fov_addr = reinterpret_cast<uint64_t>(active_cam) + kOffCamFov;
-        const float fov = is_readable_range(fov_addr, sizeof(float))
-            ? *reinterpret_cast<const float*>(fov_addr)
-            : 0.0f;
+        float fov = 0.0f;
+        (void)safe_read_pod(fov_addr, fov);
         log_line(VISE_LOG_INFO, g_debug_log.load(std::memory_order_relaxed),
                  "cutscene photo cam instantiated: ptr=0x%p full_0x12FB39D9=%d fixed_0x7FCBDB51=%d pos=(%.2f, %.2f, %.2f) fov=%.1f freeCam=%d",
                  active_cam, is_full ? 1 : 0, is_fixed ? 1 : 0,

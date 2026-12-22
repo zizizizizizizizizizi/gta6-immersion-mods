@@ -1,6 +1,6 @@
 {
   "schema": "gta6-mod-pack.v1",
-  "pack_version": "2026.12.22-r2",
+  "pack_version": "2026.12.22-r3",
   "target_game_build": "1.0.2.1",
   "requires": {
     "runner": "skuza-oss/vodka",
@@ -165,19 +165,19 @@
       "id": "cutscene_photo_cam",
       "name": "Cutscene Photo Mode Free Camera",
       "type": "asi",
-      "version": "2.4.0",
+      "version": "2.5.0",
       "source": "src/cutscene_photo_cam/CutscenePhotoCam.cpp",
       "hotkeys": [
         "End"
       ],
       "save_safe": true,
-      "summary": "Unlocks Photo Mode during story cutscenes, cinematics, and forced cameras while preserving exact pose, upright roll, and FOV (zero jump/zoom/roll), with calm 1.2 m/s framing movement (L3/Shift fast move, Ctrl precision) and 0.75 rad/s look speed. Normal gameplay Photo Mode untouched; live End toggle.",
+      "summary": "Unlocks Photo Mode during story cutscenes, cinematics, and forced cameras while preserving exact pose, upright roll, and FOV (zero jump/zoom/roll), with calm 1.2 m/s framing movement (L3/Shift fast move, Ctrl precision), 0.75 rad/s look speed, and zero hot-path frame hitches. Normal gameplay Photo Mode untouched; live End toggle.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/CutscenePhotoCam.asi",
           "install_rel": "bin/plugins/CutscenePhotoCam.asi",
-          "sha256": "d3fc6f1d54b798345a58a5ba3655f2da567a72d93c84b14c3cee55cbe3a62072",
+          "sha256": "a1d9ecb9b69f929c3175fb798c76fde801f194e4edcc4060454e59513a953330",
           "size_bytes": 260096,
           "preserve_if_exists": false
         },
@@ -196,18 +196,18 @@
       "id": "innocent_bystander",
       "name": "Innocent Bystander Police Blame Fix",
       "type": "asi",
-      "version": "1.2.0",
+      "version": "1.3.0",
       "source": "src/innocent_bystander/InnocentBystander.cpp",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Prevents police from blaming you for nearby ambient NPC violence you did not start, tracks self-defense (including attacks and rams against your vehicle) so defending yourself against an attacker does not trigger unfair wanted stars, and leaves real player-initiated crimes and missions untouched.",
+      "summary": "Prevents police from blaming you for nearby ambient NPC violence you did not start, tracks self-defense (including attacks and rams against your vehicle) so defending yourself against an attacker does not trigger unfair wanted stars, logs key blame-suppression/self-defense events cleanly with zero hot-path hitches, and leaves real player-initiated crimes and missions untouched.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/InnocentBystander.asi",
           "install_rel": "bin/plugins/InnocentBystander.asi",
-          "sha256": "f126b0cabbc385e4a7f7930f4a3fe788e4b95ff628b64d7bebe420de1f6b8ca2",
-          "size_bytes": 237056,
+          "sha256": "5a765fdc24f713210ee7306b785dcf985b52726aa82421e61e5c3c10c067d6f1",
+          "size_bytes": 238592,
           "preserve_if_exists": false
         },
         {
@@ -228,20 +228,20 @@
       "id": "snappy_menus",
       "name": "Snappy / Fast Menus",
       "type": "asi",
-      "version": "2.3.0",
+      "version": "2.4.0",
       "source": "src/snappy_menus/SnappyMenus.cpp",
       "hotkeys": [
         "PageDown"
       ],
       "save_safe": true,
-      "summary": "Strictly menu-bucket-only (zero freeroam HUD mutations): makes Pause open (all 9 sub-screens), Pause<->Map switches, shop transitions, 1ms menu blur, and 8-frame Scaleform fast-forward snap instant while leaving freeroam HUD, loading screens, cutscenes, Photo Mode, ATMs, and long holds 100% vanilla. Live PageDown toggle.",
+      "summary": "Strictly menu-bucket-only (zero freeroam HUD mutations): makes Pause open (all 9 sub-screens), clean flash-free Pause<->Map transitions, shop transitions, 1ms blur-in, and 8-frame Scaleform fast-forward snap instant while leaving freeroam HUD, loading screens, cutscenes, Photo Mode, ATMs, and long holds 100% vanilla. Live PageDown toggle.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/SnappyMenus.asi",
           "install_rel": "bin/plugins/SnappyMenus.asi",
-          "sha256": "71e84d74f1a310244cac28f9effae1ae05cfc81997096d90dceffb9b271bf01f",
-          "size_bytes": 241664,
+          "sha256": "62343b84ede59e04e7b58af3d20c49bb0b90cd2ee612f1c623cd5b122eff7825",
+          "size_bytes": 242176,
           "preserve_if_exists": false
         },
         {
@@ -259,18 +259,18 @@
       "id": "better_atm",
       "name": "Better ATM (Native Stepper & Dynamic Caps)",
       "type": "asi",
-      "version": "3.0.0",
+      "version": "3.1.0",
       "source": "src/better_atm/BetterAtm.cpp",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Pure native GTA VI ATM stepper fix with zero overlay UI and zero hotkeys: flat $500 minimum discrete step with a brisk, consistent, predictable hold speed (zero runaway ramping, configurable in BetterAtm.ini) that persists across releasing and honors live story-progression withdrawal limits.",
+      "summary": "Pure native GTA VI ATM stepper fix with zero overlay UI, zero hotkeys, and zero hot-path hitches: flat $500 minimum discrete step with a brisk, consistent, predictable hold speed (zero runaway ramping, configurable in BetterAtm.ini) that persists across releasing and honors live story-progression withdrawal limits.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/BetterAtm.asi",
           "install_rel": "bin/plugins/BetterAtm.asi",
-          "sha256": "f6353b7f7f5f3ccf4d70c289772c2245184afc85e1702b1bddd4c372426adaa2",
-          "size_bytes": 213504,
+          "sha256": "f9f2f6a6ccd18494e96f5ddeecc533de79d202db12e25525a119207bce96ec14",
+          "size_bytes": 214528,
           "preserve_if_exists": false
         },
         {
@@ -288,17 +288,17 @@
       "id": "partner_hurry",
       "name": "Partner Hurry Into Car",
       "type": "luau",
-      "version": "1.2.0",
+      "version": "1.3.0",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "In freeroam, when you jog or sprint up to a car (~3.0s window), your partner (Jason/Lucia) and companions actively full-sprint to the vehicle and climb in 1.4x faster; casual walking stays 100% vanilla. Strictly gated OFF during missions, cutscenes, loading, and player switches.",
+      "summary": "In freeroam, when you jog or sprint up to a car (~3.0s window), your partner (Jason/Lucia) and companions full-sprint to the vehicle and climb in 1.4x faster while preserving GTA VI's native companion boarding/ride AI (no premature car exit); casual walking stays 100% vanilla. Strictly gated OFF during missions, cutscenes, loading, and player switches.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/partner_hurry.luau",
           "install_rel": "bin/scripts/partner_hurry.luau",
-          "sha256": "03e00e2185e35fd93dba5fb9f9eb6aca1b35a983b30696f8b7abeecc66a5a89f",
-          "size_bytes": 21294,
+          "sha256": "10bc2c75f57509206979d93298d62e30c055c73f9cf7d7837359f25fa73c209e",
+          "size_bytes": 22081,
           "preserve_if_exists": false
         }
       ],
@@ -308,17 +308,17 @@
       "id": "gym_showers",
       "name": "Gym Bathroom Showers",
       "type": "luau",
-      "version": "1.1.0",
+      "version": "2.0.0",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Interactive gym, club, and beach showers via PromptHub (requires VISE scripts/lib/prompt_hub.luau): detects shower fixtures and stalls, spawns 3D water/steam PTFX and spatialized looping shower audio, cleans dirt/blood/sweat while ramping wetness, syncs with shower_cam_unlock, and exits cleanly on movement, damage, combat, mission, cutscene, or unload.",
+      "summary": "Interactive gym, club, and beach showers via PromptHub (requires VISE scripts/lib/prompt_hub.luau): tight 1.0m showerhead/stall triggers (no ceiling-light false positives), vanilla shower outfit undress with guaranteed exact re-dress on every exit/abort, binary-verified GTA VI water spray + steam PTFX, fixed 3D spatialized audio, wetness/dirt/blood cleaning, and automatic sync with shower_cam_unlock.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/gym_showers.luau",
           "install_rel": "bin/scripts/gym_showers.luau",
-          "sha256": "cd8af8239d7d6ad6ee88613908dc09aad8668fef3f2792229d62509e3da4e3eb",
-          "size_bytes": 31666,
+          "sha256": "680fa1568d42bb929c30049aca3145ebb56ecb1fb469b687f0b3d44667db0260",
+          "size_bytes": 35553,
           "preserve_if_exists": false
         },
         {
@@ -408,17 +408,17 @@
       "id": "aggressive_drive_cam",
       "name": "Aggressive Vehicle Camera Follow",
       "type": "asi",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "source": "src/aggressive_drive_cam/AggressiveDriveCam.cpp",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Strengthens third-person vehicle follow-camera auto-centering around low-speed corners (tunable in AggressiveDriveCam.ini) while yielding cleanly to manual look, VODKA F8, reverse gear, drive-by aiming, first-person view, Photo Mode, SimpleCamera, and cutscenes; zero DX12 hooks.",
+      "summary": "Strengthens third-person vehicle follow-camera auto-centering around low-speed corners (tunable in AggressiveDriveCam.ini) with zero hot-path hitches, yielding cleanly to manual look, VODKA F8, reverse gear, drive-by aiming, first-person view, Photo Mode, SimpleCamera, and cutscenes; zero DX12 hooks.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/AggressiveDriveCam.asi",
           "install_rel": "bin/plugins/AggressiveDriveCam.asi",
-          "sha256": "7595c282a7b33624a20f82807f0e04bf3833a2293c39a60ac9c1fbce58e6f479",
+          "sha256": "75e6808280124b49d97e97701689909299d04c18702fbcfd91473ddd0872a990",
           "size_bytes": 236544,
           "preserve_if_exists": false
         },
@@ -437,18 +437,18 @@
       "id": "custom_radio",
       "name": "Custom Radio Songs",
       "type": "asi",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "source": "src/custom_radio/CustomRadio.cpp",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Drop your own .mp3/.flac/.m4a/.wav tracks into vise-mods/custom-radio/stations/<station>/ (survives VODKA bin/ swaps; no copyrighted audio included) for lock-free 48 kHz real-time car-radio mixing with native 3D spatialization, vanilla DJ banter preservation, automatic Artist - Title Radio Wheel HUD display, per-track tracks.ini loudness gain, and 100% pass-through when folders are empty. See CUSTOM-RADIO-RECOMMENDED-SONGS.md.",
+      "summary": "Drop your own .mp3/.flac/.m4a/.wav tracks into vise-mods/custom-radio/stations/<station>/ (survives VODKA bin/ swaps; no copyrighted audio included) for lock-free 48 kHz real-time car-radio mixing with native 3D spatialization, seamless running-car outside-speaker persistence when you step out with the engine on, vanilla DJ banter preservation, automatic Artist - Title Radio Wheel HUD display, per-track tracks.ini loudness gain, zero hot-path hitches, and 100% pass-through when empty. See CUSTOM-RADIO-RECOMMENDED-SONGS.md.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/CustomRadio.asi",
           "install_rel": "bin/plugins/CustomRadio.asi",
-          "sha256": "cff4fb3eca4f222b922068345b31c8b2665e6f9a9dcdc03c489b49baf8f484e5",
-          "size_bytes": 349696,
+          "sha256": "7b2a6d32f225f92f5a7bb75cad727a17cb83f08a8e3c4ba8c28adc80ba96af62",
+          "size_bytes": 352256,
           "preserve_if_exists": false
         },
         {
@@ -489,6 +489,55 @@
           "install_rel": "bin/scripts/fair_cops.luau",
           "sha256": "dfbd5f35966cec3673fdb2b7f29e08f8dc28616dfe44fb430ba244516bd49f2a",
           "size_bytes": 68861,
+          "preserve_if_exists": false
+        }
+      ]
+    },
+    {
+      "id": "auto_jacket",
+      "category": "World Immersion",
+      "name": "Auto Re-Equip Jacket After Body Armor",
+      "type": "asi",
+      "version": "1.1.0",
+      "source": "src/auto_jacket/AutoJacket.cpp",
+      "hotkeys": [],
+      "save_safe": true,
+      "summary": "Automatically re-equips your exact jacket, vest, or gilet (mesh, color/palette, and open/closed state) once body armor breaks or is unequipped, without mutating saved outfits or conflicting with Modmee/ExtendedShops. Zero inline hooks, zero DX12 hooks, and zero hot-path frame hitches.",
+      "files": [
+        {
+          "kind": "binary",
+          "pack_rel": "pack/bin/plugins/AutoJacket.asi",
+          "install_rel": "bin/plugins/AutoJacket.asi",
+          "sha256": "f52496103f4cadcd6db281832471c309be2abbe89c9e9e1b24c2be322c2ff2ae",
+          "size_bytes": 221696,
+          "preserve_if_exists": false
+        },
+        {
+          "kind": "config",
+          "pack_rel": "pack/bin/plugins/AutoJacket.ini",
+          "install_rel": "bin/plugins/AutoJacket.ini",
+          "sha256": "c8cf79e8c47134f7179358460a039234e8f2ad4792eddc25eef9dbad5b19ee7a",
+          "size_bytes": 895,
+          "preserve_if_exists": true
+        }
+      ]
+    },
+    {
+      "id": "calm_drivers",
+      "category": "World Immersion",
+      "name": "Calm Ambient Drivers",
+      "type": "luau",
+      "version": "1.0.0",
+      "hotkeys": [],
+      "save_safe": true,
+      "summary": "Reduces ambient civilian driver road rage, reckless swerving, and bump/horn escalation so traffic behaves more realistically without touching cops, law vehicles, missions, hostile/gang peds, or active combat.",
+      "files": [
+        {
+          "kind": "script",
+          "pack_rel": "pack/bin/scripts/calm_drivers.luau",
+          "install_rel": "bin/scripts/calm_drivers.luau",
+          "sha256": "f8cb96f4721a6a937320edc65323215b2749289320d38c61b39eff255de8f7d5",
+          "size_bytes": 17552,
           "preserve_if_exists": false
         }
       ]

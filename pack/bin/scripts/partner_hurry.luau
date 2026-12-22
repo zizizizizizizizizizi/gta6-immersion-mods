@@ -37,6 +37,8 @@
 --   PED::_CLEAR_PED_MOVE_RATE_OVERRIDE            h->
 --   PED::SET_PED_MIN_MOVE_BLEND_RATIO             h,f32->
 --   PED::_CLEAR_PED_MIN_MOVE_BLEND_RATIO          h->
+--   PED::SET_PED_MAX_MOVE_BLEND_RATIO             h,f32->
+--   PED::_CLEAR_PED_MAX_MOVE_BLEND_RATIO          h->
 --   TASK::IS_PED_RUNNING                          h->b
 --   TASK::IS_PED_SPRINTING                        h->b
 --   TASK::IS_PED_CUFFED                           h->b
@@ -58,12 +60,11 @@ local APPROACH_WINDOW_SEC = 3.0         -- Rolling window (s) of recent player j
 local APPROACH_RUN_SPEED_MPS = 2.25     -- Horizontal speed (m/s) threshold for jogging/running/sprinting
 local SPRINT_BLEND_RATIO = 3.0          -- Move blend ratio (3.0 = full sprint) forced on hurrying partner
 local CLIMB_IN_MOVE_RATE = 1.40         -- Animation playback speed multiplier while entering/climbing in (1.35..1.45)
-local UPGRADE_ENTER_MIN_DIST_M = 2.20   -- Only upgrade an existing vanilla walk-enter task when still >2.2m away (no door stutter)
+local SEATED_FALLBACK_DELAY_SEC = 1.25  -- Give native companion AI 1.25s after player is seated before issuing fallback TASK_ENTER_VEHICLE
 local MAX_PARTNER_DISTANCE_M = 60.0     -- Ignore companions farther than 60m from the vehicle
 local MAX_GROUP_SCAN_SLOTS = 7          -- Safe upper bound for PED::GET_PED_AS_GROUP_MEMBER indices (0..6)
-local ENTER_TIMEOUT_MS = 20000          -- TASK_ENTER_VEHICLE timeout (ms)
+local ENTER_TIMEOUT_MS = 20000          -- Fallback TASK_ENTER_VEHICLE timeout (ms)
 local ENTER_FLAG_RESUME = 1             -- ECF_RESUME_IF_INTERRUPTED
-local TASK_REISSUE_COOLDOWN_SEC = 1.25  -- Minimum interval between TASK_ENTER_VEHICLE re-issues per ped
 local MAX_HURRY_DURATION_SEC = 25.0     -- Hard timeout so a path-blocked ped never stays boosted indefinitely
 local ERROR_LOG_COOLDOWN_SEC = 10.0     -- Rate-limit native error logs so vise.log never floods
 local ZERO_HANDLE = string.rep("\0", 16)
@@ -80,10 +81,10 @@ local tracked_player_veh: string? = nil
 local hurry_active = false
 local hurry_vehicle: string? = nil
 local hurry_started_sec = 0.0
+local player_seated_since_sec: number? = nil
 
 local boosted_peds: { [string]: boolean } = {}
-local last_task_issue_sec: { [string]: number } = {}
-local upgraded_enter_task: { [string]: boolean } = {}
+local issued_fallback_enter: { [string]: boolean } = {}
 
 local function is_finite_number(value: any): boolean
 	return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
@@ -123,12 +124,12 @@ local function clear_ped_overrides(ped: string)
 		if ok_ex and exists then
 			safe_call("PED::_CLEAR_PED_MOVE_RATE_OVERRIDE", "h->", ped)
 			safe_call("PED::_CLEAR_PED_MIN_MOVE_BLEND_RATIO", "h->", ped)
+			safe_call("PED::_CLEAR_PED_MAX_MOVE_BLEND_RATIO", "h->", ped)
 			safe_call("TASK::_CLEAR_PED_DESIRED_MOVE_BLEND_RATIO", "h->", ped)
 		end
 	end
 	boosted_peds[ped] = nil
-	last_task_issue_sec[ped] = nil
-	upgraded_enter_task[ped] = nil
+	issued_fallback_enter[ped] = nil
 end
 
 local function clear_all_overrides()
@@ -140,8 +141,7 @@ local function clear_all_overrides()
 		clear_ped_overrides(ped)
 	end
 	boosted_peds = {}
-	last_task_issue_sec = {}
-	upgraded_enter_task = {}
+	issued_fallback_enter = {}
 end
 
 local function reset_hurry_session(clear_vehicle_latch: boolean)
@@ -149,6 +149,7 @@ local function reset_hurry_session(clear_vehicle_latch: boolean)
 	hurry_active = false
 	hurry_vehicle = nil
 	hurry_started_sec = 0.0
+	player_seated_since_sec = nil
 	if clear_vehicle_latch then
 		tracked_player_veh = nil
 	end
@@ -156,11 +157,11 @@ end
 
 local function clear_transient_state()
 	boosted_peds = {}
-	last_task_issue_sec = {}
-	upgraded_enter_task = {}
+	issued_fallback_enter = {}
 	hurry_active = false
 	hurry_vehicle = nil
 	hurry_started_sec = 0.0
+	player_seated_since_sec = nil
 	tracked_player_ped = nil
 	tracked_player_veh = nil
 	last_hurry_approach_sec = -999.0
@@ -443,6 +444,14 @@ local function tick(dt: number)
 		return
 	end
 
+	-- Track when the player finishes sitting down (never issue fallback TASK_ENTER_VEHICLE while
+	-- player is still mid-entry, which races companion AI and causes instant partner re-exit).
+	if player_entering then
+		player_seated_since_sec = nil
+	elseif player_seated_since_sec == nil then
+		player_seated_since_sec = elapsed_sec
+	end
+
 	-- 5. Hard safety timeout so a path-blocked companion never stays boosted forever.
 	if (elapsed_sec - hurry_started_sec) > MAX_HURRY_DURATION_SEC then
 		reset_hurry_session(false)
@@ -485,7 +494,7 @@ local function tick(dt: number)
 		if not ok_cex or not comp_exists then
 			if boosted_peds[comp] then
 				boosted_peds[comp] = nil
-				last_task_issue_sec[comp] = nil
+				issued_fallback_enter[comp] = nil
 			end
 		else
 			local ok_sit_this, seated_in_veh = safe_call("PED::IS_PED_SITTING_IN_VEHICLE", "h,h->b", comp, veh)
@@ -495,7 +504,7 @@ local function tick(dt: number)
 					clear_ped_overrides(comp)
 				end
 			elseif (function()
-				local elig, comp_dist = get_companion_eligibility(comp, vx :: number, vy :: number, vz :: number)
+				local elig, _comp_dist = get_companion_eligibility(comp, vx :: number, vy :: number, vz :: number)
 				if not elig then
 					return false
 				end
@@ -509,19 +518,23 @@ local function tick(dt: number)
 					end
 				end
 
-				local can_hurry = already_entering_target
-				-- Upgrade vanilla walk-to-car enter tasks ONCE while still >2.2m away so RAGE actually
-				-- runs at full 3.0 sprint blend ratio instead of ignoring SET_PED_MIN_MOVE_BLEND_RATIO.
-				local needs_sprint_upgrade = already_entering_target
-					and not upgraded_enter_task[comp]
-					and comp_dist > UPGRADE_ENTER_MIN_DIST_M
-
-				if (not already_entering_target) or needs_sprint_upgrade then
+				-- CRITICAL: NEVER replace a companion's native enter-vehicle task with standalone
+				-- TASK_ENTER_VEHICLE, and NEVER issue TASK_ENTER_VEHICLE while the player is still
+				-- entering (`player_entering == true`). Doing so desyncs GTA VI's companion AI and
+				-- causes Jason/Lucia to immediately exit the car after climbing in!
+				-- Instead, raise SET_PED_MAX_MOVE_BLEND_RATIO (removes any walk/jog cap in
+				-- CurrentRateClamp_00908680) + MIN/DESIRED blend ratio (3.0 sprint) + 1.40x climb-in
+				-- rate on the companion's own native approach/boarding task from frame 0.
+				local has_seat_or_entering = already_entering_target
+				if not already_entering_target then
 					local seat = pick_free_passenger_seat(veh, claimed_seats)
 					if seat ~= nil then
-						can_hurry = true
-						local last_issue = last_task_issue_sec[comp]
-						if needs_sprint_upgrade or last_issue == nil or (elapsed_sec - last_issue) >= TASK_REISSUE_COOLDOWN_SEC then
+						has_seat_or_entering = true
+						-- Only as a last-resort fallback for a stranded companion who STILL hasn't
+						-- started entering natively >=1.25s AFTER the player is seated, issue
+						-- TASK_ENTER_VEHICLE at most once per hurry session.
+						local seated_elapsed = if player_seated_since_sec ~= nil then (elapsed_sec - (player_seated_since_sec :: number)) else -1.0
+						if not player_entering and seated_elapsed >= SEATED_FALLBACK_DELAY_SEC and not issued_fallback_enter[comp] then
 							if safe_call(
 								"TASK::TASK_ENTER_VEHICLE",
 								"h,h,i32,i32,f32,i32->",
@@ -532,17 +545,14 @@ local function tick(dt: number)
 								SPRINT_BLEND_RATIO,
 								ENTER_FLAG_RESUME
 							) then
-								last_task_issue_sec[comp] = elapsed_sec
-								upgraded_enter_task[comp] = true
+								issued_fallback_enter[comp] = true
 							end
 						end
 					end
-				elseif already_entering_target and comp_dist <= UPGRADE_ENTER_MIN_DIST_M then
-					-- Already right at the door / climbing in: never re-issue TASK_ENTER_VEHICLE (prevents door stutter).
-					upgraded_enter_task[comp] = true
 				end
 
-				if can_hurry then
+				if has_seat_or_entering then
+					safe_call("PED::SET_PED_MAX_MOVE_BLEND_RATIO", "h,f32->", comp, SPRINT_BLEND_RATIO)
 					safe_call("PED::SET_PED_MIN_MOVE_BLEND_RATIO", "h,f32->", comp, SPRINT_BLEND_RATIO)
 					safe_call("TASK::SET_PED_DESIRED_MOVE_BLEND_RATIO", "h,f32->", comp, SPRINT_BLEND_RATIO)
 					safe_call("PED::SET_PED_MOVE_RATE_OVERRIDE", "h,f32->", comp, CLIMB_IN_MOVE_RATE)
