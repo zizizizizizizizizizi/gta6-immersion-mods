@@ -1,25 +1,32 @@
 #pragma once
-// MixFramePacer.hpp — Real-time-safe per-mix-tick audio pacer, headroom compensation,
-// and neutral RadioTrackMixParams helper for CustomRadio.
+// MixFramePacer.hpp — Real-time-safe per-mix-tick audio pacer, sticky primary wave-player owner,
+// headroom compensation, and neutral RadioTrackMixParams helper for CustomRadio v2.2.0.
 //
-// In GTA VI 1.0.2.1, multiple audWavePlayer instances (e.g. cabin speakers, exterior/open-door
-// speakers, subwoofer, reverb sends) can share the SAME WP_SOUND_ID ([wp+0x34]) within a single
-// 5.3333 ms audio mix tick (256 frames @ 48 kHz). audMixerDevice::MixBuffers (0x006D8DA0) calls
-// inc dword ptr [g_AudioMixer + 0x1548] strictly ONCE per mix tick (RVA 0x006D9128; global
-// g_AudioMixer @ RVA 0x0A924088, read directly by audWavePlayer::GenerateFrame @ 0x00035870).
+// Binary-verified GTA VI 1.0.2.1 architecture:
+//   - A single streaming radio track (`audStreamingSound` 0x04FFF770) allocates STRICTLY ONE
+//     `audWavePlayer*` ([rsi+0x12E]) and attaches ALL child `audEnvironmentSound` car/3D
+//     speakers to that exact same `wavePlayerId`.
+//   - However, `[wp+0x34]` (`WP_SOUND_ID`) is the station-level `audSyncId` (e.g. 19 for
+//     Emotion 98.3), which is SHARED simultaneously across:
+//       * Outgoing `TrackType1` + Incoming `TrackType1` during vanilla crossfades
+//       * Main `TrackType1` [+0x340] + Secondary stem [+0x348]
+//       * Music `TrackType1` (music bus +0xB88) + DJ speech `TrackType3` (speech bus +0xE80)
+//   - Duplicating custom PCM into concurrent secondary `audWavePlayer*` instances sharing the
+//     same `WP_SOUND_ID` causes +6.02 dB crossfade surges and speech-bus EQ/volume jumps!
 //
-// MixFramePacer guarantees:
-//   1. pop_for_mixer(256) and FadeEnvelope stepping run STRICTLY ONCE per unique mix_frame,
-//      preventing 2x-3x playback speed-up and alternating-block static when 2+ wave players
-//      share a sound_id.
-//   2. Every secondary wave player sharing sound_id in the same mix_frame reuses the exact
-//      cached 256-sample stereo PCM block & envelopes while applying its own WP_HEADROOM gain
-//      and ch0/ch1 buffer pointers.
-//   3. Soft limiting runs at user-gain scale BEFORE post-limiter WP_HEADROOM pre-compensation
-//      so +6..+12 dB headroom pre-boost is never crushed before audEnvironmentSound applies its
-//      downstream 10^(-headroom_dB / 20) attenuation.
-//   4. Vanilla fade-back (release_env) after EOF / stop / toggle-off is likewise paced once per
-//      unique mix_frame so all speakers ramp cleanly back to 1.0x vanilla at exact 1.0x speed.
+// MixFramePacer v2.2.0 guarantees:
+//   1. Sticky `primary_wp_` pointer identity: strictly ONE `audWavePlayer*` plays custom PCM.
+//   2. Any concurrent secondary `audWavePlayer*` sharing `WP_SOUND_ID` while `primary_wp_` is
+//      still alive (`mix_frame - primary_last_frame_ <= 1`) is cleanly SILENCED (zeroed ch0/ch1),
+//      eliminating +6.02 dB crossfade summation, vanilla DJ leakage, and speech-bus timbre shifts.
+//      (Special promotion: if we initially attached to a mono DJ wave player `num_ch < 2` and a
+//      stereo music wave player `num_ch >= 2` arrives, `primary_wp_` cleanly upgrades to stereo!)
+//   3. When `primary_wp_` genuinely dies (`mix_frame - primary_last_frame_ >= 2`, e.g. outgoing
+//      vanilla track ended after crossfade), the surviving `audWavePlayer*` atomically becomes the
+//      new `primary_wp_` with a 3 ms anti-click ramp and its own exact `WP_HEADROOM` compensation.
+//   4. Soft limiting runs at user-gain scale BEFORE post-limiter `WP_HEADROOM` pre-compensation
+//      so +6..+12 dB headroom pre-boost is never crushed before `audEnvironmentSound` applies its
+//      downstream `min(10^(-headroom_dB/20), 1.25893f)` attenuation.
 //
 // STRICTLY REAL-TIME SAFE: zero locks, zero heap allocations, zero syscalls, zero exceptions.
 
@@ -46,9 +53,9 @@ inline float compute_headroom_comp_linear(float native_headroom_db, bool compens
     return db_to_linear(clamped_db);
 }
 
-// Verified 0x135-byte RadioTrackMixParams layout passed to audRadioTrack::ApplyTransitionMixParams
-// (RVA 0x02458530, VT_RadioTrack 0x061DA040 slot +0xA8) and reset to identity by
-// audRadioTransition::Update (RVA 0x00E0F84E..0x00E0F89B + constants at RVA 0x0615BE80).
+// Verified 0x135-byte RadioTrackMixParams layout passed to TrackType1::ApplyTransitionMixParams
+// (RVA 0x00E0F930, VT_TrackType1 0x061DA120 slot +0xA8, stored at [track+0x110..+0x244]) and
+// TrackType4::ApplyTransitionMixParams (RVA 0x02458530, VT_TrackType4 0x061DA040 slot +0xA8).
 #pragma pack(push, 1)
 struct RadioTrackMixParams {
     uint8_t  sends[0x100];      // +0x000..+0x0FF: wet/reverb/delay sends (0 = dry)
@@ -99,6 +106,13 @@ inline constexpr RadioTrackMixParams make_neutral_radio_track_mix_params() noexc
     return p;
 }
 
+enum class ActiveWaveOutcome : uint8_t {
+    PassThroughDucked = 0, // Primary wp waiting for prebuffer/EOF (vanilla ducked)
+    PrimaryMixed      = 1, // Primary wp mixed custom PCM
+    SecondaryMuted    = 2, // Concurrent overlapping wp (crossfade/DJ/stem) silenced to 0.0
+    PrimaryPromoted   = 3, // Handed off cleanly from dead/mono primary wp to new wp + mixed
+};
+
 class MixFramePacer {
 public:
     void reset_all() noexcept
@@ -112,6 +126,12 @@ public:
         release_sid_          = 0xFFFFu;
         had_audio_            = false;
         recovering_           = false;
+
+        primary_wp_           = 0u;
+        primary_num_ch_       = 0u;
+        primary_last_frame_   = 0u;
+        primary_has_frame_    = false;
+        fallback_miss_count_  = 0u;
 
         cache_valid_          = false;
         cache_mix_frame_      = 0u;
@@ -127,27 +147,97 @@ public:
 
     // Active custom playback path for a single audWavePlayer::GenerateFrame callback.
     // PopFn signature: uint32_t(float* out_l, float* out_r, uint32_t frames, uint64_t gen, bool& out_eof)
-    // Returns true if custom audio was mixed (cache_got_ > 0), false if only vanilla ducking ran.
-    // Sets out_is_primary_tick = true when this call consumed a fresh 256-sample block for a new
-    // mix_frame, and false when reusing the cached block for a secondary speaker in the same tick.
     template <typename PopFn>
-    bool process_active_wave(uint32_t mix_frame,
-                             bool has_mix_frame,
-                             uint64_t cur_gen,
-                             uint16_t sound_id,
-                             uint32_t fade_frames,
-                             float user_gain_lin,
-                             float headroom_comp_lin,
-                             float* ch0,
-                             float* ch1,
-                             PopFn&& pop_fn,
-                             bool& out_is_primary_tick) noexcept
+    ActiveWaveOutcome process_active_wave(uintptr_t wp_ptr,
+                                          uint16_t num_ch,
+                                          uint32_t mix_frame,
+                                          bool has_mix_frame,
+                                          uint64_t cur_gen,
+                                          uint16_t sound_id,
+                                          uint32_t fade_frames,
+                                          float user_gain_lin,
+                                          float headroom_comp_lin,
+                                          float* ch0,
+                                          float* ch1,
+                                          PopFn&& pop_fn) noexcept
     {
-        out_is_primary_tick = false;
         release_sid_        = 0xFFFFu;
         rel_cache_valid_    = false;
         rel_has_seen_frame_ = false;
 
+        // 1. Sticky primary audWavePlayer* arbitration:
+        //    Only ONE wave player per station syncId may output custom PCM; any concurrent
+        //    overlapping wave player (crossfade track, DJ talkover, secondary stem) is silenced.
+        bool promoted = false;
+        if (wp_ptr != 0u) {
+            if (primary_wp_ == 0u || sound_id != last_sid_) {
+                primary_wp_          = wp_ptr;
+                primary_num_ch_      = num_ch;
+                primary_last_frame_  = mix_frame;
+                primary_has_frame_   = has_mix_frame;
+                fallback_miss_count_ = 0u;
+            } else if (wp_ptr != primary_wp_) {
+                bool primary_alive = false;
+                if (has_mix_frame && primary_has_frame_) {
+                    primary_alive = (static_cast<uint32_t>(mix_frame - primary_last_frame_) <= 1u);
+                } else {
+                    // Fallback when mixer frame counter is unavailable: avoid ping-ponging across
+                    // concurrent voices; only treat primary_wp_ as dead after 4 misses in a row.
+                    primary_alive = (++fallback_miss_count_ < 4u);
+                }
+                const bool upgrade_mono_to_stereo = primary_alive && (primary_num_ch_ < 2u) && (num_ch >= 2u);
+
+                if (primary_alive && !upgrade_mono_to_stereo) {
+                    // Concurrent secondary voice (crossfade overlap, DJ talkover, or secondary stem):
+                    // zero it completely so zero vanilla leaks and zero +6.02 dB summation occurs!
+                    for (uint32_t i = 0u; i < kMixerFrameSize; ++i) {
+                        ch0[i] = 0.0f;
+                        if (ch1) ch1[i] = 0.0f;
+                    }
+                    return ActiveWaveOutcome::SecondaryMuted;
+                }
+
+                // Either primary_wp_ genuinely died (>=2 mix frames silent) OR we upgraded from
+                // mono DJ speech to the stereo music wave player: atomically hand off ownership.
+                primary_wp_          = wp_ptr;
+                primary_num_ch_      = num_ch;
+                primary_last_frame_  = mix_frame;
+                primary_has_frame_   = has_mix_frame;
+                fallback_miss_count_ = 0u;
+                promoted             = true;
+
+                // Keep vanilla completely ducked when custom audio was already playing (ZERO 3ms
+                // vanilla burst on handoff!) and apply a clean 3 ms custom anti-click ramp.
+                if (had_audio_) {
+                    vanilla_duck_.reset(0.0f);
+                    fade_custom_.reset(0.0f);
+                    fade_custom_.ramp_to(1.0f, 144u);
+                } else {
+                    vanilla_duck_.reset(1.0f);
+                    vanilla_duck_.ramp_to(0.0f, 144u);
+                }
+
+                // If mono->stereo upgrade happened inside the SAME mix_frame that the mono primary
+                // already emitted, silence this single overlap tick on the new stereo wp so both
+                // voices never double-emit frame M (+6 dB); stereo wp takes over cleanly at M+1!
+                if (upgrade_mono_to_stereo && cache_valid_ && has_mix_frame &&
+                    mix_frame == cache_mix_frame_) {
+                    for (uint32_t i = 0u; i < kMixerFrameSize; ++i) {
+                        ch0[i] = 0.0f;
+                        if (ch1) ch1[i] = 0.0f;
+                    }
+                    return ActiveWaveOutcome::PrimaryPromoted;
+                }
+            } else {
+                // Same primary_wp_: refresh liveness timestamp & channel count.
+                primary_last_frame_  = mix_frame;
+                primary_has_frame_   = has_mix_frame;
+                primary_num_ch_      = num_ch;
+                fallback_miss_count_ = 0u;
+            }
+        }
+
+        // 2. Consume at most ONE 256-sample block per unique mix_frame.
         const bool need_new_block =
             !cache_valid_ ||
             !has_mix_frame ||
@@ -167,11 +257,13 @@ public:
                 }
                 vanilla_duck_.ramp_to(0.0f, fade_frames);
             } else if (sound_id != last_sid_) {
-                // Seamless handoff across an underlying vanilla track boundary on the same station:
-                // short anti-click crossfade onto the new vanilla wave player.
-                constexpr uint32_t kHandoffFrames = 240u; // 5 ms at 48 kHz
-                vanilla_duck_.reset(1.0f);
-                vanilla_duck_.ramp_to(0.0f, kHandoffFrames);
+                if (had_audio_) {
+                    vanilla_duck_.reset(0.0f); // ZERO vanilla burst during mid-song sound_id handoff
+                } else {
+                    constexpr uint32_t kHandoffFrames = 240u; // 5 ms at 48 kHz
+                    vanilla_duck_.reset(1.0f);
+                    vanilla_duck_.ramp_to(0.0f, kHandoffFrames);
+                }
                 fade_custom_.reset(0.0f);
                 fade_custom_.ramp_to(1.0f, 144u); // 3 ms
             }
@@ -206,24 +298,22 @@ public:
                 for (uint32_t i = 0u; i < kMixerFrameSize; ++i) {
                     float tail = 1.0f;
                     if (i < got && got < kMixerFrameSize) {
-                        // Smooth short fade-out across final partial block at EOF
                         tail = 1.0f - (static_cast<float>(i) / static_cast<float>(got));
                     }
                     cache_env_custom_[i]  = fade_custom_.next_sample() * tail;
                     cache_env_vanilla_[i] = vanilla_duck_.next_sample();
                 }
-                out_is_primary_tick = true;
             }
         }
 
-        // Mix cached 256-sample block into THIS wave player's ch0/ch1 using THIS wave player's gain.
+        // 3. Mix into primary_wp_'s planar buffers with soft_limit BEFORE headroom pre-comp.
         if (cache_got_ == 0u) {
             for (uint32_t i = 0u; i < kMixerFrameSize; ++i) {
                 const float g = cache_env_vanilla_[i];
                 ch0[i] *= g;
                 if (ch1) ch1[i] *= g;
             }
-            return false;
+            return ActiveWaveOutcome::PassThroughDucked;
         }
 
         for (uint32_t i = 0u; i < kMixerFrameSize; ++i) {
@@ -242,12 +332,11 @@ public:
                 ch0[i] = ch0[i] * env_v + 0.5f * (sl + sr);
             }
         }
-        return true;
+        return promoted ? ActiveWaveOutcome::PrimaryPromoted : ActiveWaveOutcome::PrimaryMixed;
     }
 
     // Inactive pass-through path with smooth per-mix-frame vanilla fade-back on the previously
     // ducked sound_id so EOF/toggle/error stops never hard-pop back to 100% volume.
-    // Returns true if release ducking was applied to this wave player.
     bool process_inactive_wave(uint32_t mix_frame,
                                bool has_mix_frame,
                                uint16_t sound_id,
@@ -261,6 +350,10 @@ public:
             release_env_.ramp_to(1.0f, fade_frames);
             last_gen_           = 0u;
             last_sid_           = 0xFFFFu;
+            primary_wp_          = 0u;
+            primary_num_ch_      = 0u;
+            primary_has_frame_   = false;
+            fallback_miss_count_ = 0u;
             had_audio_          = false;
             recovering_         = false;
             cache_valid_        = false;
@@ -319,44 +412,51 @@ public:
         return true;
     }
 
-    uint16_t pending_release_sound_id() const noexcept
+    uint16_t  pending_release_sound_id() const noexcept
     {
         return (last_sid_ != 0xFFFFu) ? last_sid_ : release_sid_;
     }
-    bool     needs_inactive_work() const noexcept
+    bool      needs_inactive_work() const noexcept
     {
         return last_sid_ != 0xFFFFu || release_sid_ != 0xFFFFu;
     }
-    uint16_t release_sound_id() const noexcept { return release_sid_; }
-    uint32_t cached_got() const noexcept { return cache_got_; }
-    bool     cached_hit_eof() const noexcept { return cache_hit_eof_; }
+    uint16_t  release_sound_id() const noexcept { return release_sid_; }
+    uintptr_t primary_wp() const noexcept       { return primary_wp_; }
+    uint32_t  cached_got() const noexcept       { return cache_got_; }
+    bool      cached_hit_eof() const noexcept   { return cache_hit_eof_; }
 
 private:
     FadeEnvelope fade_custom_{};
     FadeEnvelope vanilla_duck_{};
     FadeEnvelope release_env_{};
 
-    uint64_t last_gen_            = 0u;
-    uint16_t last_sid_            = 0xFFFFu;
-    uint16_t release_sid_         = 0xFFFFu;
-    bool     had_audio_           = false;
-    bool     recovering_          = false;
+    uint64_t  last_gen_            = 0u;
+    uint16_t  last_sid_            = 0xFFFFu;
+    uint16_t  release_sid_         = 0xFFFFu;
+    bool      had_audio_           = false;
+    bool      recovering_          = false;
 
-    bool     cache_valid_         = false;
-    uint32_t cache_mix_frame_     = 0u;
-    uint64_t cache_gen_           = 0u;
-    uint32_t cache_got_           = 0u;
-    bool     cache_hit_eof_       = false;
-    float    cache_l_[kMixerFrameSize]{};
-    float    cache_r_[kMixerFrameSize]{};
-    float    cache_env_custom_[kMixerFrameSize]{};
-    float    cache_env_vanilla_[kMixerFrameSize]{};
+    uintptr_t primary_wp_          = 0u;
+    uint16_t  primary_num_ch_      = 0u;
+    uint32_t  primary_last_frame_  = 0u;
+    bool      primary_has_frame_   = false;
+    uint32_t  fallback_miss_count_ = 0u;
 
-    bool     rel_cache_valid_     = false;
-    uint32_t rel_cache_mix_frame_ = 0u;
-    uint32_t rel_last_seen_frame_ = 0u;
-    bool     rel_has_seen_frame_  = false;
-    float    rel_cache_env_[kMixerFrameSize]{};
+    bool      cache_valid_         = false;
+    uint32_t  cache_mix_frame_     = 0u;
+    uint64_t  cache_gen_           = 0u;
+    uint32_t  cache_got_           = 0u;
+    bool      cache_hit_eof_       = false;
+    float     cache_l_[kMixerFrameSize]{};
+    float     cache_r_[kMixerFrameSize]{};
+    float     cache_env_custom_[kMixerFrameSize]{};
+    float     cache_env_vanilla_[kMixerFrameSize]{};
+
+    bool      rel_cache_valid_     = false;
+    uint32_t  rel_cache_mix_frame_ = 0u;
+    uint32_t  rel_last_seen_frame_ = 0u;
+    bool      rel_has_seen_frame_  = false;
+    float     rel_cache_env_[kMixerFrameSize]{};
 };
 
 } // namespace custom_radio

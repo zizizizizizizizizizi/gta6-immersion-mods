@@ -30,7 +30,15 @@ public:
     static constexpr uint32_t kDecodeChunk     = 2048u;  // ~42.6 ms per decode step
     static constexpr uint32_t kHighWaterFrames = 49152u; // 75% of 65536 (~1.02 s)
 
-    using LogCallback = std::function<void(bool is_warn, const std::string& msg)>;
+    using LogCallback      = std::function<void(bool is_warn, const std::string& msg)>;
+    using DurationCallback = std::function<void(uint64_t epoch, size_t bank_idx, size_t track_idx, uint64_t duration_ms)>;
+
+    struct DurationProbeJob {
+        uint64_t     epoch     = 0u;
+        size_t       bank_idx  = 0u;
+        size_t       track_idx = 0u;
+        std::wstring path;
+    };
 
     AudioStreamer() = default;
     ~AudioStreamer() { shutdown(); }
@@ -47,6 +55,9 @@ public:
         published_gen_.store(0u, std::memory_order_release);
         eof_gen_.store(0u, std::memory_order_release);
         error_gen_.store(0u, std::memory_order_release);
+        last_opened_duration_ms_.store(0u, std::memory_order_release);
+        last_opened_duration_gen_.store(0u, std::memory_order_release);
+        active_probe_epoch_.store(0u, std::memory_order_release);
         if (!banks_) {
             banks_ = std::make_unique<BankPair>();
         }
@@ -66,6 +77,10 @@ public:
             shutdown_req_.store(true, std::memory_order_release);
             req_gen_.fetch_add(1u, std::memory_order_acq_rel);
             req_path_.clear();
+            req_offset_ms_ = 0u;
+            active_probe_epoch_.fetch_add(1u, std::memory_order_acq_rel);
+            probe_jobs_.clear();
+            probe_cb_ = {};
         }
         req_cv_.notify_all();
         if (worker_.joinable()) {
@@ -82,16 +97,34 @@ public:
         }
     }
 
-    // Control thread: asynchronously begin decoding `path` under new `gen`.
-    void request_track(const std::wstring& path, uint64_t gen)
+    // Control thread: asynchronously begin decoding `path` under new `gen`, optionally seeking to `start_offset_ms`.
+    void request_track(const std::wstring& path, uint64_t gen, uint64_t start_offset_ms = 0u)
     {
         if (!running_.load(std::memory_order_acquire)) return;
         {
             std::lock_guard<std::mutex> lock(req_mutex_);
-            req_path_ = path;
+            req_path_      = path;
+            req_offset_ms_ = start_offset_ms;
             req_gen_.store(gen, std::memory_order_release);
         }
         req_cv_.notify_one();
+    }
+
+    // Control thread: replace queued background duration probes for `epoch` (ALWAYS clears
+    // any stale jobs from earlier epochs even when `jobs` is empty).
+    void enqueue_duration_probes(uint64_t epoch, std::vector<DurationProbeJob> jobs, DurationCallback cb)
+    {
+        if (!running_.load(std::memory_order_acquire)) return;
+        const bool has_jobs = !jobs.empty();
+        {
+            std::lock_guard<std::mutex> lock(req_mutex_);
+            active_probe_epoch_.store(epoch, std::memory_order_release);
+            probe_jobs_ = std::move(jobs);
+            probe_cb_   = has_jobs ? std::move(cb) : DurationCallback{};
+        }
+        if (has_jobs) {
+            req_cv_.notify_one();
+        }
     }
 
     // Control thread: asynchronously stop decoding (leaves mixer fade-out clean).
@@ -101,6 +134,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(req_mutex_);
             req_path_.clear();
+            req_offset_ms_ = 0u;
             req_gen_.store(stop_gen, std::memory_order_release);
         }
         published_gen_.store(0u, std::memory_order_release);
@@ -120,6 +154,12 @@ public:
     uint64_t error_generation() const noexcept
     {
         return error_gen_.load(std::memory_order_acquire);
+    }
+
+    uint64_t last_opened_duration_ms(uint64_t expected_gen) const noexcept
+    {
+        if (last_opened_duration_gen_.load(std::memory_order_acquire) != expected_gen) return 0u;
+        return last_opened_duration_ms_.load(std::memory_order_acquire);
     }
 
     // Real-time audio thread ONLY: strictly wait-free, zero locks, zero allocs.
@@ -172,17 +212,42 @@ private:
 
         while (!shutdown_req_.load(std::memory_order_acquire)) {
             std::wstring path;
-            uint64_t target_gen = 0u;
+            uint64_t target_gen    = 0u;
+            uint64_t target_offset = 0u;
+            bool     do_probe      = false;
+            DurationProbeJob probe_job{};
+            DurationCallback probe_cb;
             {
                 std::unique_lock<std::mutex> lock(req_mutex_);
                 req_cv_.wait(lock, [&]() {
                     return shutdown_req_.load(std::memory_order_acquire) ||
-                           req_gen_.load(std::memory_order_acquire) != handled_gen;
+                           req_gen_.load(std::memory_order_acquire) != handled_gen ||
+                           !probe_jobs_.empty();
                 });
                 if (shutdown_req_.load(std::memory_order_acquire)) break;
-                target_gen = req_gen_.load(std::memory_order_acquire);
-                path = req_path_;
-                handled_gen = target_gen;
+                if (req_gen_.load(std::memory_order_acquire) != handled_gen) {
+                    target_gen    = req_gen_.load(std::memory_order_acquire);
+                    path          = req_path_;
+                    target_offset = req_offset_ms_;
+                    handled_gen   = target_gen;
+                } else if (!probe_jobs_.empty()) {
+                    probe_job = std::move(probe_jobs_.back());
+                    probe_jobs_.pop_back();
+                    probe_cb = probe_cb_;
+                    do_probe = true;
+                }
+            }
+
+            if (do_probe) {
+                if (probe_job.epoch != active_probe_epoch_.load(std::memory_order_acquire)) {
+                    continue;
+                }
+                const uint64_t dur_ms = AudioDecoder::probe_duration_ms(mf, probe_job.path);
+                if (dur_ms > 0u && probe_cb &&
+                    probe_job.epoch == active_probe_epoch_.load(std::memory_order_acquire)) {
+                    probe_cb(probe_job.epoch, probe_job.bank_idx, probe_job.track_idx, dur_ms);
+                }
+                continue;
             }
 
             if (path.empty() || target_gen == 0u) {
@@ -190,11 +255,44 @@ private:
                 continue;
             }
 
+            auto should_abort = [&]() noexcept -> bool {
+                return shutdown_req_.load(std::memory_order_acquire) ||
+                       req_gen_.load(std::memory_order_acquire) != target_gen;
+            };
+            if (should_abort()) continue;
+
             AudioDecoder dec;
             std::string open_err;
             if (!dec.open(mf, path, open_err)) {
-                error_gen_.store(target_gen, std::memory_order_release);
-                emit_log(true, "decoder open failed: " + open_err);
+                if (!should_abort()) {
+                    error_gen_.store(target_gen, std::memory_order_release);
+                    emit_log(true, "decoder open failed: " + open_err);
+                }
+                continue;
+            }
+
+            const uint64_t opened_dur = dec.duration_ms();
+            if (opened_dur > 0u) {
+                last_opened_duration_ms_.store(opened_dur, std::memory_order_relaxed);
+                last_opened_duration_gen_.store(target_gen, std::memory_order_release);
+            }
+
+            if (should_abort()) {
+                dec.close();
+                continue;
+            }
+
+            bool sought = false;
+            if (target_offset > 0u) {
+                if (dec.seek_ms(target_offset)) {
+                    sought = true;
+                } else {
+                    emit_log(false, "stream seek unavailable; starting track from 0ms");
+                }
+            }
+
+            if (should_abort()) {
+                dec.close();
                 continue;
             }
 
@@ -211,29 +309,33 @@ private:
             bool     aborted   = false;
             uint64_t total_frames_decoded = 0u;
 
-            while (!shutdown_req_.load(std::memory_order_acquire)) {
-                if (req_gen_.load(std::memory_order_acquire) != target_gen) {
-                    aborted = true;
-                    break;
-                }
-
+            while (!should_abort()) {
                 // Backpressure: sleep briefly when buffer is >=75% full
                 if (bank.available_read() >= kHighWaterFrames) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(5));
                     continue;
                 }
 
-                const uint32_t got = dec.read_frames_48k(decode_buf.data(), kDecodeChunk);
+                const uint32_t got = dec.read_frames_48k(decode_buf.data(), kDecodeChunk, should_abort);
+                if (should_abort()) {
+                    aborted = true;
+                    break;
+                }
                 if (got == 0u) {
-                    if (total_frames_decoded == 0u) {
+                    if (total_frames_decoded == 0u && !sought && target_offset == 0u) {
                         error_gen_.store(target_gen, std::memory_order_release);
                         emit_log(true, "decoder produced 0 audio frames (corrupt or unsupported stream)");
                     } else {
+                        // Either normal EOF after decoding audio, OR a seek landed near/past EOF on
+                        // a healthy track: NEVER quarantine the track; signal clean EOF rollover!
                         bank.mark_eof();
                         if (!published) {
                             active_bank_.store(next_bank, std::memory_order_release);
                             published_gen_.store(target_gen, std::memory_order_release);
                             published = true;
+                        }
+                        if (total_frames_decoded == 0u) {
+                            eof_gen_.store(target_gen, std::memory_order_release);
                         }
                     }
                     break;
@@ -281,6 +383,12 @@ private:
     std::atomic<bool>            shutdown_req_{false};
     std::atomic<uint64_t>        req_gen_{0u};
     std::wstring                 req_path_;
+    uint64_t                     req_offset_ms_ = 0u;
+    std::atomic<uint64_t>        last_opened_duration_ms_{0u};
+    std::atomic<uint64_t>        last_opened_duration_gen_{0u};
+    std::atomic<uint64_t>        active_probe_epoch_{0u};
+    std::vector<DurationProbeJob> probe_jobs_;
+    DurationCallback             probe_cb_;
     std::mutex                   req_mutex_;
     std::condition_variable      req_cv_;
     std::thread                  worker_;

@@ -270,24 +270,36 @@ local function count_nearby_venue_fixtures(door: ScannedObject, objs: { ScannedO
 end
 
 local function is_eligible_bathroom_door(door: ScannedObject, objs: { ScannedObject }): (boolean, string)
+	local ok_ex, exists = safe_call("ENTITY::DOES_ENTITY_EXIST", "h->b", door.ent)
+	if not ok_ex or exists ~= true then
+		return false, ""
+	end
+
+	local ok_dead, dead = safe_call("ENTITY::IS_ENTITY_DEAD", "h->b", door.ent)
+	if not ok_dead or dead == true then
+		return false, ""
+	end
+
 	local ok_mis, is_mission = safe_call("ENTITY::IS_ENTITY_A_MISSION_ENTITY", "h->b", door.ent)
 	if not ok_mis or is_mission == true then
 		return false, ""
 	end
 
-	-- 1. Confirmed public gender-specific toilet door archetypes always qualify unless mission entity.
-	local pub_name = PUBLIC_TOILET_DOOR_MODELS[door.model]
-	if pub_name ~= nil then
-		return true, pub_name
-	end
-
-	-- 2. Gate interior & KNOWN_PUBLIC_BATHROOM_ROOMS strictly on the DOOR's own interior/room (not the player's).
+	-- Gate ALL candidates (including public toilet archetypes) on door_interior ~= 0 BEFORE
+	-- OBJECT::_GET_DOOR_FROM_ENTITY so broken/unregistered dynamic exterior props never reach 0x3CE2A4F.
 	local ok_int, door_int_raw = safe_call("INTERIOR::GET_INTERIOR_FROM_ENTITY", "h->i32", door.ent)
 	local door_interior = if ok_int and is_finite_number(door_int_raw) then math.floor(door_int_raw :: number) else 0
 	if door_interior == 0 then
 		return false, ""
 	end
 
+	-- 1. Confirmed public gender-specific toilet door archetypes inside an interior.
+	local pub_name = PUBLIC_TOILET_DOOR_MODELS[door.model]
+	if pub_name ~= nil then
+		return true, pub_name
+	end
+
+	-- 2. Gate KNOWN_PUBLIC_BATHROOM_ROOMS strictly on the DOOR's own room (not the player's).
 	local ok_rm, door_rm_raw = safe_call("INTERIOR::GET_ROOM_KEY_FROM_ENTITY", "h->u32", door.ent)
 	local door_room_key = if ok_rm and is_finite_number(door_rm_raw) then math.floor(door_rm_raw :: number) else 0
 	if KNOWN_PUBLIC_BATHROOM_ROOMS[door_room_key] then
@@ -307,23 +319,28 @@ local function scan_and_unlock_doors(px: number, py: number, pz: number)
 	for _, obj in ipairs(objs) do
 		local ok_isd, is_door = safe_call("OBJECT::_IS_PROP_A_DOOR", "h->b", obj.ent)
 		if ok_isd and is_door == true then
-			local ok_dh, door_hash = safe_call("OBJECT::_GET_DOOR_FROM_ENTITY", "h->u64", obj.ent)
-			if ok_dh and is_valid_u64(door_hash) then
-				local eligible, reason = is_eligible_bathroom_door(obj, objs)
-				if eligible then
+			-- Filter eligible living interior bathroom doors BEFORE OBJECT::_GET_DOOR_FROM_ENTITY
+			-- so dynamic/dead/exterior zero-GUID props never reach 0x3CE2A4F's unchecked lookup deref.
+			local eligible, reason = is_eligible_bathroom_door(obj, objs)
+			if eligible then
+				local ok_dh, door_hash = safe_call("OBJECT::_GET_DOOR_FROM_ENTITY", "h->u64", obj.ent)
+				if ok_dh and is_valid_u64(door_hash) then
 					local dh = door_hash :: string
-					local ok_lk, locked = safe_call("OBJECT::_IS_LOCKED_DOOR", "u64->b", dh)
-					local is_locked = ok_lk and locked == true
-					-- Clear gender/group access restrictions via index 0 (nullptr = unrestricted) on ALL eligible
-					-- doors (gender-gated doors can report _IS_LOCKED_DOOR == false while still blocking entry!).
-					safe_call("OBJECT::_SET_DOOR_ACCESS_TYPE", "u64,u32->", dh, 0)
-					safe_call("OBJECT::_SET_DOOR_ACCESS_GROUP", "u64,u32,i32->", dh, 0, 0)
-					if is_locked then
-						safe_call("OBJECT::_SET_DOOR_LOCK_STATE", "u64,i32->", dh, 0)
-					end
-					if unlocked_doors[dh] == nil then
-						unlocked_doors[dh] = { was_locked = is_locked }
-						log_info(string.format("unlocked bathroom door %s (%s, was_locked=%s)", dh, reason, tostring(is_locked)))
+					local ok_reg, registered = safe_call("OBJECT::_HAS_DOOR_BEEN_REGISTERED", "u64->b", dh)
+					if ok_reg and registered == true then
+						local ok_lk, locked = safe_call("OBJECT::_IS_LOCKED_DOOR", "u64->b", dh)
+						local is_locked = ok_lk and locked == true
+						-- Clear gender/group access restrictions via index 0 (nullptr = unrestricted) on ALL eligible
+						-- doors (gender-gated doors can report _IS_LOCKED_DOOR == false while still blocking entry!).
+						safe_call("OBJECT::_SET_DOOR_ACCESS_TYPE", "u64,u32->", dh, 0)
+						safe_call("OBJECT::_SET_DOOR_ACCESS_GROUP", "u64,u32,i32->", dh, 0, 0)
+						if is_locked then
+							safe_call("OBJECT::_SET_DOOR_LOCK_STATE", "u64,i32->", dh, 0)
+						end
+						if unlocked_doors[dh] == nil then
+							unlocked_doors[dh] = { was_locked = is_locked }
+							log_info(string.format("unlocked bathroom door %s (%s, was_locked=%s)", dh, reason, tostring(is_locked)))
+						end
 					end
 				end
 			end
@@ -335,10 +352,10 @@ local function tick(dt: number)
 	local step_dt = if is_finite_number(dt) and dt > 0.0 then math.min(dt, 0.25) else (1.0 / 60.0)
 	elapsed_sec += step_dt
 
-	-- Hard safety gates: never touch doors during loading screens, character switch, cutscenes, or missions.
+	-- Hard safety gates: never touch doors during loading screens (allow_natives=false), character switch, cutscenes, or missions.
 	local ok_load, loading = safe_call("DLC::GET_IS_LOADING_SCREEN_ACTIVE", "->b")
 	if not ok_load or loading == true then
-		reset_state("loading", true)
+		reset_state("loading", false)
 		return
 	end
 

@@ -529,10 +529,11 @@ struct TrackEntry {
     std::string  filename_utf8;
     std::string  artist;
     std::string  title;
-    float        gain_db = 0.0f;
-    float        weight  = 1.0f;
-    int32_t      slot    = -1; // >=0 means user-specified priority/order slot
-    bool         failed  = false; // Set at runtime if decoder rejects corrupt/unreadable file
+    float        gain_db     = 0.0f;
+    float        weight      = 1.0f;
+    int32_t      slot        = -1; // >=0 means user-specified priority/order slot
+    uint64_t     duration_ms = 0u; // Probed exact track duration in ms (0 = unknown/unprobed)
+    bool         failed      = false; // Set at runtime if decoder rejects corrupt/unreadable file
 };
 
 // Lightweight weighted shuffle-bag selector:

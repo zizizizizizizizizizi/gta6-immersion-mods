@@ -58,7 +58,7 @@
 --   PED::IS_PED_IN_ANY_VEHICLE                          h,b,b,b->b
 --   PED::GET_VEHICLE_PED_IS_USING                       h,b->h
 --   PED::GET_RELATIONSHIP_BETWEEN_PEDS                  h,h->i32           (0..2 = allied)
---   PED::_GET_EXTENDED_PED_CUFFED_STATE                 h,b->b
+--   TASK::IS_PED_CUFFED                                 h->b               (NULL-safe comp 0x20 check)
 --   PED::IS_PED_SHOOTING                                h->b
 --   PED::IS_PED_IN_MELEE_COMBAT                         h->b
 --   PED::IS_PED_JACKING                                 h->b
@@ -74,7 +74,8 @@
 --   PED::_CAN_PED_HEAR_TARGET_PED                       h,h->b
 --   PED::SET_IK_TARGET                                  h,i32,h,i32,v3,i32,i32,i32->
 --   PED::SET_PED_ALERTNESS                              h,i32->
---   PED::SET_ENABLE_HANDCUFFS                           h,b,b->
+--   TASK::_CUFF_PED                                     h->                (NULL-safe comp 0x20 cuff)
+--   TASK::UNCUFF_PED                                    h->                (NULL-safe comp 0x20 uncuff)
 --   PED::REGISTER_TARGET                                h,h,b->
 --   WEAPON::IS_PED_ARMED                                h,i32->b           (1=melee, 2=proj, 4=firearm)
 --   VEHICLE::_IS_LAW_ENFORCEMENT_VEHICLE                h->b
@@ -486,8 +487,7 @@ local function release_cop_assignment(cop: string, assign: CopAssignment, allow_
 		safe_call("TASK::CLEAR_PED_TASKS", "h,b->", cop, false)
 	end
 	if assign.enabled_siren and assign.cruiser ~= nil and is_valid_handle(assign.cruiser) then
-		local ok_ex, exists = safe_call("ENTITY::DOES_ENTITY_EXIST", "h->b", assign.cruiser)
-		if ok_ex and exists == true then
+		if is_entity_alive(assign.cruiser) then
 			safe_call("VEHICLE::SET_VEHICLE_SIREN", "h,b->", assign.cruiser, false)
 			safe_call("VEHICLE::_SET_VEHICLE_AI_CAN_USE_SIREN", "h,b->", assign.cruiser, false)
 		end
@@ -503,7 +503,7 @@ local function release_incident(suspect: string, reason: string, allow_natives: 
 		release_cop_assignment(cop, assign, allow_natives)
 	end
 	if allow_natives and inc.cuffed and is_ped_alive(suspect) then
-		safe_call("PED::SET_ENABLE_HANDCUFFS", "h,b,b->", suspect, false, false)
+		safe_call("TASK::UNCUFF_PED", "h->", suspect)
 		safe_call("TASK::CLEAR_PED_TASKS", "h,b->", suspect, false)
 	end
 	active_incidents[suspect] = nil
@@ -530,7 +530,7 @@ local function teardown_all(reason: string, allow_natives: boolean, destroy_pool
 	gaze_cooldowns = {}
 	suspect_cooldowns = {}
 	vehicle_samples = {}
-	if destroy_pools then
+	if allow_natives and destroy_pools then
 		destroy_scan_resources()
 	else
 		scan_volume = -1
@@ -620,15 +620,18 @@ local function collect_cops(
 									local veh_speed = 0.0
 									if ok_iv and in_veh == true then
 										local ok_v, v = safe_call("PED::GET_VEHICLE_PED_IS_USING", "h,b->h", cop_h, false)
-										if ok_v and is_valid_handle(v) then
-											veh = v :: string
-											local ok_drv, drv = safe_call("VEHICLE::GET_DRIVER_OF_VEHICLE", "h->h", veh)
-											is_driver = ok_drv and drv == cop_h
-											local ok_lv, lv = safe_call("VEHICLE::_IS_LAW_ENFORCEMENT_VEHICLE", "h->b", veh)
-											is_cruiser = ok_lv and lv == true
-											local ok_spd, spd = safe_call("ENTITY::GET_ENTITY_SPEED", "h->f32", veh)
-											if ok_spd and is_finite_number(spd) then
-												veh_speed = spd :: number
+										if ok_v and is_valid_handle(v) and is_entity_alive(v :: string) then
+											local ok_isv, is_v = safe_call("ENTITY::IS_ENTITY_A_VEHICLE", "h->b", v)
+											if ok_isv and is_v == true then
+												veh = v :: string
+												local ok_drv, drv = safe_call("VEHICLE::GET_DRIVER_OF_VEHICLE", "h->h", veh)
+												is_driver = ok_drv and drv == cop_h
+												local ok_lv, lv = safe_call("VEHICLE::_IS_LAW_ENFORCEMENT_VEHICLE", "h->b", veh)
+												is_cruiser = ok_lv and lv == true
+												local ok_spd, spd = safe_call("ENTITY::GET_ENTITY_SPEED", "h->f32", veh)
+												if ok_spd and is_finite_number(spd) then
+													veh_speed = spd :: number
+												end
 											end
 										end
 									end
@@ -851,10 +854,15 @@ local function inspect_npc(ped: string, in_veh: boolean, veh: string?, veh_speed
 	local ok_fl, fleeing = safe_call("PED::IS_PED_FLEEING", "h->b", ped)
 	local ok_sp, sprinting = safe_call("TASK::IS_PED_SPRINTING", "h->b", ped)
 	local ok_th, threat = safe_call("PED::IS_PED_RESPONDING_TO_THREAT", "h->b", ped)
-	local ok_cf, cuffed = safe_call("PED::_GET_EXTENDED_PED_CUFFED_STATE", "h,b->b", ped, false)
+	local tracked_inc = active_incidents[ped]
+	local cuffed = tracked_inc ~= nil and tracked_inc.cuffed == true
+	if not cuffed then
+		local ok_cf, native_cuffed = safe_call("TASK::IS_PED_CUFFED", "h->b", ped)
+		cuffed = ok_cf and native_cuffed == true
+	end
 
 	local current_target: string? = nil
-	if (ok_cb and in_combat == true) or (ok_am and aiming == true) or (ok_sh and shooting == true) then
+	if ((ok_cb and in_combat == true) or (ok_am and aiming == true) or (ok_sh and shooting == true)) and is_ped_alive(ped) then
 		local ok_ct, ct = safe_call("PED::GET_CURRENT_TARGET_FOR_PED", "h->h", ped)
 		if ok_ct and is_valid_handle(ct) then
 			current_target = ct :: string
@@ -862,7 +870,7 @@ local function inspect_npc(ped: string, in_veh: boolean, veh: string?, veh_speed
 	end
 
 	local melee_target: string? = nil
-	if (ok_ml and in_melee == true) or (ok_ma and melee_action == true) then
+	if ((ok_ml and in_melee == true) or (ok_ma and melee_action == true)) and is_ped_alive(ped) then
 		local ok_mt, mt = safe_call("PED::GET_MELEE_TARGET_FOR_PED", "h->h", ped)
 		if ok_mt and is_valid_handle(mt) then
 			melee_target = mt :: string
@@ -870,7 +878,7 @@ local function inspect_npc(ped: string, in_veh: boolean, veh: string?, veh_speed
 	end
 
 	local jack_target: string? = nil
-	if ok_jk and jacking == true then
+	if ok_jk and jacking == true and is_ped_alive(ped) then
 		local ok_jt, jt = safe_call("PED::GET_JACK_TARGET", "h->h", ped)
 		if ok_jt and is_valid_handle(jt) then
 			jack_target = jt :: string
@@ -900,7 +908,7 @@ local function inspect_npc(ped: string, in_veh: boolean, veh: string?, veh_speed
 		current_target = current_target,
 		melee_target = melee_target,
 		jack_target = jack_target,
-		cuffed = ok_cf and cuffed == true,
+		cuffed = cuffed,
 	}
 end
 
@@ -1247,23 +1255,34 @@ local function issue_cop_tier1_task(cop: CopInfo, assign: CopAssignment, suspect
 		return
 	end
 	if cop.in_veh and cop.veh ~= nil then
-		if cop.is_cruiser then
-			safe_call("AUDIO::BLIP_SIREN", "h->", cop.veh)
-			assign.cruiser = cop.veh
-		end
-		if dist <= TIER1_DISMOUNT_DIST_M and cop.veh_speed <= TIER1_CRUISER_STOPPED_MPS then
-			safe_call("TASK::TASK_EVERYONE_LEAVE_VEHICLE", "h,b->", cop.veh, false)
-			assign.dismounted = true
-			assign.last_task_sec = elapsed_sec
-			return
-		elseif cop.is_driver then
-			if cop.is_cruiser and not assign.enabled_siren then
-				safe_call("VEHICLE::SET_VEHICLE_SIREN", "h,b->", cop.veh, true)
-				safe_call("VEHICLE::_SET_VEHICLE_AI_CAN_USE_SIREN", "h,b->", cop.veh, true)
-				assign.enabled_siren = true
+		if is_entity_alive(cop.veh) then
+			if cop.is_cruiser then
+				safe_call("AUDIO::BLIP_SIREN", "h->", cop.veh)
+				assign.cruiser = cop.veh
 			end
-			safe_call("TASK::TASK_VEHICLE_CHASE", "h,h,i32->", cop.ped, suspect.ped, 0)
-			safe_call("TASK::SET_TASK_VEHICLE_CHASE_IDEAL_PURSUIT_DISTANCE", "h,f32->", cop.ped, TIER3_PURSUIT_DIST_M)
+			if dist <= TIER1_DISMOUNT_DIST_M and cop.veh_speed <= TIER1_CRUISER_STOPPED_MPS then
+				safe_call("TASK::TASK_EVERYONE_LEAVE_VEHICLE", "h,b->", cop.veh, false)
+				assign.dismounted = true
+				assign.last_task_sec = elapsed_sec
+				return
+			elseif cop.is_driver then
+				if cop.is_cruiser and not assign.enabled_siren then
+					safe_call("VEHICLE::SET_VEHICLE_SIREN", "h,b->", cop.veh, true)
+					safe_call("VEHICLE::_SET_VEHICLE_AI_CAN_USE_SIREN", "h,b->", cop.veh, true)
+					assign.enabled_siren = true
+				end
+				if is_ped_alive(cop.ped) and is_ped_alive(suspect.ped) and is_entity_alive(cop.veh) then
+					safe_call("TASK::TASK_VEHICLE_CHASE", "h,h,i32->", cop.ped, suspect.ped, 0)
+					safe_call("TASK::SET_TASK_VEHICLE_CHASE_IDEAL_PURSUIT_DISTANCE", "h,f32->", cop.ped, TIER3_PURSUIT_DIST_M)
+				end
+				assign.last_task_sec = elapsed_sec
+				return
+			else
+				-- Non-driver passenger cop inside a moving cruiser: do NOT issue on-foot aim task mid-ride.
+				assign.last_task_sec = elapsed_sec
+				return
+			end
+		else
 			assign.last_task_sec = elapsed_sec
 			return
 		end
@@ -1295,7 +1314,9 @@ local function issue_cop_tier2_task(cop: CopInfo, assign: CopAssignment, suspect
 			assign.cruiser = cop.veh
 		end
 		if dist <= TIER2_DISMOUNT_DIST_M and not assign.dismounted then
-			safe_call("TASK::TASK_EVERYONE_LEAVE_VEHICLE", "h,b->", cop.veh, false)
+			if is_entity_alive(cop.veh) then
+				safe_call("TASK::TASK_EVERYONE_LEAVE_VEHICLE", "h,b->", cop.veh, false)
+			end
 			assign.dismounted = true
 			assign.last_task_sec = elapsed_sec
 			return
@@ -1312,15 +1333,17 @@ local function issue_cop_tier3_task(cop: CopInfo, assign: CopAssignment, suspect
 	if (elapsed_sec - assign.last_task_sec) < TASK_REISSUE_COOLDOWN_SEC then
 		return
 	end
-	if cop.in_veh and cop.veh ~= nil and cop.is_driver then
+	if cop.in_veh and cop.veh ~= nil and cop.is_driver and is_entity_alive(cop.veh) then
 		assign.cruiser = cop.veh
 		if cop.is_cruiser and not assign.enabled_siren then
 			safe_call("VEHICLE::SET_VEHICLE_SIREN", "h,b->", cop.veh, true)
 			safe_call("VEHICLE::_SET_VEHICLE_AI_CAN_USE_SIREN", "h,b->", cop.veh, true)
 			assign.enabled_siren = true
 		end
-		safe_call("TASK::TASK_VEHICLE_CHASE", "h,h,i32->", cop.ped, suspect.ped, 0)
-		safe_call("TASK::SET_TASK_VEHICLE_CHASE_IDEAL_PURSUIT_DISTANCE", "h,f32->", cop.ped, TIER3_PURSUIT_DIST_M)
+		if is_ped_alive(cop.ped) and is_ped_alive(suspect.ped) and is_entity_alive(cop.veh) then
+			safe_call("TASK::TASK_VEHICLE_CHASE", "h,h,i32->", cop.ped, suspect.ped, 0)
+			safe_call("TASK::SET_TASK_VEHICLE_CHASE_IDEAL_PURSUIT_DISTANCE", "h,f32->", cop.ped, TIER3_PURSUIT_DIST_M)
+		end
 		assign.last_task_sec = elapsed_sec
 	else
 		-- Foot fallback if cop already exited vehicle
@@ -1513,7 +1536,7 @@ local function update_active_incidents(
 						inc.state = "hands_up"
 					end
 					if inc.state == "hands_up" and min_foot_cop_dist <= TIER1_DETENTION_CUFF_DIST_M then
-						safe_call("PED::SET_ENABLE_HANDCUFFS", "h,b,b->", suspect, true, false)
+						safe_call("TASK::_CUFF_PED", "h->", suspect)
 						inc.cuffed = true
 						inc.state = "detained"
 						inc.detained_sec = elapsed_sec
@@ -1603,7 +1626,9 @@ local function update_active_incidents(
 							local cinfo = cops_by_ped[cop_h]
 							if cinfo ~= nil then
 								if cinfo.in_veh and cinfo.veh ~= nil and not assign.dismounted then
-									safe_call("TASK::TASK_EVERYONE_LEAVE_VEHICLE", "h,b->", cinfo.veh, false)
+									if is_entity_alive(cinfo.veh) then
+										safe_call("TASK::TASK_EVERYONE_LEAVE_VEHICLE", "h,b->", cinfo.veh, false)
+									end
 									assign.dismounted = true
 								else
 									local d = dist_3d(cinfo.x, cinfo.y, cinfo.z, npc.x, npc.y, npc.z)
@@ -1791,7 +1816,7 @@ local function tick(dt: number)
 	-- 1. Strict safety gates FIRST: loading screen, player switch, cutscene, story mission / mission inventory
 	local ok_load, loading = safe_call("DLC::GET_IS_LOADING_SCREEN_ACTIVE", "->b")
 	if not ok_load or loading == true then
-		teardown_all("loading", false, true)
+		teardown_all("loading", false, false)
 		tracked_player_ped = nil
 		next_scan_sec = 0.0
 		return

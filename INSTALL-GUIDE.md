@@ -44,17 +44,17 @@ Optional flags:
 ## 4. Per-Mod File Map & Dependencies
 
 - **World Immersion & Roleplay:**
-  - `custom_radio` (`v2.1.0`): `bin\plugins\CustomRadio.asi`, `bin\plugins\CustomRadio.ini`, `vise-mods\custom-radio\README.txt` (+ creates 25 empty `vise-mods\custom-radio\stations\<station>\` folders without touching existing music). See [`CUSTOM-RADIO-RECOMMENDED-SONGS.md`](CUSTOM-RADIO-RECOMMENDED-SONGS.md).
-  - `world_seating` (`v1.1.0`): `bin\scripts\world_seating.luau` *(requires `vise-luau.asi` + `bin\scripts\lib\prompt_hub.luau`; optional synergy with `motel_sleep`)*.
+  - `custom_radio` (`v2.2.0`): `bin\plugins\CustomRadio.asi`, `bin\plugins\CustomRadio.ini`, `vise-mods\custom-radio\README.txt` (+ creates 25 empty `vise-mods\custom-radio\stations\<station>\` folders without touching existing music). See [`CUSTOM-RADIO-RECOMMENDED-SONGS.md`](CUSTOM-RADIO-RECOMMENDED-SONGS.md).
+  - `world_seating` (`v1.2.0`): `bin\scripts\world_seating.luau` *(requires `vise-luau.asi` + `bin\scripts\lib\prompt_hub.luau`; optional synergy with `motel_sleep`)*.
   - `motel_sleep` (`v1.1.0`): `bin\scripts\motel_sleep.luau` *(requires `vise-luau.asi` + `bin\scripts\lib\prompt_hub.luau`; optional synergy with `world_seating`)*.
-  - `gym_showers` (`v3.0.0`): `bin\scripts\gym_showers.luau`, `bin\scripts\gym_showers\shower_loop.wav` *(requires `vise-luau.asi` + `bin\scripts\lib\prompt_hub.luau`; optional synergy with `shower_cam_unlock`)*.
-  - `unlock_bathrooms` (`v1.1.0`): `bin\scripts\unlock_bathrooms.luau` *(requires `vise-luau.asi`)*.
+  - `gym_showers` (`v3.1.0`): `bin\scripts\gym_showers.luau`, `bin\scripts\gym_showers\shower_loop.wav` *(requires `vise-luau.asi` + `bin\scripts\lib\prompt_hub.luau`; optional synergy with `shower_cam_unlock`)*.
+  - `unlock_bathrooms` (`v1.2.0`): `bin\scripts\unlock_bathrooms.luau` *(requires `vise-luau.asi`)*.
   - `partner_hurry` (`v1.3.0`): `bin\scripts\partner_hurry.luau` *(requires `vise-luau.asi`)*.
   - `auto_jacket` (`v1.1.1`): `bin\plugins\AutoJacket.asi`, `bin\plugins\AutoJacket.ini` *(starts ON, no hotkey by default)*.
   - `calm_drivers` (`v1.0.0`): `bin\scripts\calm_drivers.luau` *(requires `vise-luau.asi`)*.
   - `no_cig_damage` (`v2.1.0`): `bin\scripts\no_cig_damage.luau` *(requires `vise-luau.asi`)*.
 - **Police & Realism:**
-  - `fair_cops` (`v1.0.0`): `bin\scripts\fair_cops.luau` *(requires `vise-luau.asi`; pairs well with `innocent_bystander`)*.
+  - `fair_cops` (`v1.1.0`): `bin\scripts\fair_cops.luau` *(requires `vise-luau.asi`; pairs well with `innocent_bystander`)*.
   - `innocent_bystander` (`v1.3.0`): `bin\plugins\InnocentBystander.asi`, `bin\plugins\InnocentBystander.ini` *(starts ON, no hotkey by default)*.
 - **Camera & Photo Mode:**
   - `cutscene_photo_cam` (`v2.5.0`): `bin\plugins\CutscenePhotoCam.asi`, `bin\plugins\CutscenePhotoCam.ini` *(calm `1.2 m/s` default; live toggle `End`, starts ON)*.

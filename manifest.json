@@ -1,6 +1,6 @@
 {
   "schema": "gta6-mod-pack.v1",
-  "pack_version": "2026.12.22-r6",
+  "pack_version": "2026.12.22-r7",
   "target_game_build": "1.0.2.1",
   "requires": {
     "runner": "skuza-oss/vodka",
@@ -177,8 +177,8 @@
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/CutscenePhotoCam.asi",
           "install_rel": "bin/plugins/CutscenePhotoCam.asi",
-          "sha256": "5966be014099c4402b69bbc7a6370873dbd9e2cac444bf1d983c8e7ab22970dc",
-          "size_bytes": 260096,
+          "sha256": "955321a2f4f1b53c4f00021f20a3d2de32a364e06dc9b4ca80f29fe895f0a2b5",
+          "size_bytes": 262656,
           "preserve_if_exists": false
         },
         {
@@ -206,7 +206,7 @@
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/InnocentBystander.asi",
           "install_rel": "bin/plugins/InnocentBystander.asi",
-          "sha256": "c308b93e0250a0f3575e00ad87cc2137fd1645d7acb6ffe73fff9b4965678207",
+          "sha256": "44039e3e89a0dcb84fb21f11baa1157e455e1d97d8c906d6dd02086598eb1d28",
           "size_bytes": 238592,
           "preserve_if_exists": false
         },
@@ -240,8 +240,8 @@
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/SnappyMenus.asi",
           "install_rel": "bin/plugins/SnappyMenus.asi",
-          "sha256": "64db1949bd3125d2378f8d571101b583d391cd371c7a7173854fca9854fee7d4",
-          "size_bytes": 242176,
+          "sha256": "33f2625418d1ccdf7e996f88b3422aec117e8bb4b8bb83fbdebed4d94d7df6bc",
+          "size_bytes": 246272,
           "preserve_if_exists": false
         },
         {
@@ -269,8 +269,8 @@
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/BetterAtm.asi",
           "install_rel": "bin/plugins/BetterAtm.asi",
-          "sha256": "3b57eece3929092620a48300b783f941554dd2138f206b04940cb5aba4d4c559",
-          "size_bytes": 214528,
+          "sha256": "7df184cae92b507a69643b8c1ae8eb77cee34d72a3258990f32760f6c0562fcd",
+          "size_bytes": 217088,
           "preserve_if_exists": false
         },
         {
@@ -308,17 +308,17 @@
       "id": "gym_showers",
       "name": "Gym Bathroom Showers",
       "type": "luau",
-      "version": "3.0.0",
+      "version": "3.1.0",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Interactive gym, club, and beach showers with vanilla safehouse parity: tight 0.85 m wall-knob/valve prompt anchoring, faucet-focused water stream aligned to the showerhead, native GTA VI SHOWER audio (with looped spatial fallback), Modmee-compatible undress with guaranteed exact re-dress on every exit/abort, showering wash animation with walk-away cancel, blood/dirt/sweat cleaning with wetness ramp, and auto-sync with shower_cam_unlock.",
+      "summary": "Interactive gym, club, and beach showers with true vanilla safehouse parity: wall-snapped chrome mixer-valve prompt anchoring, downward showerhead water stream, native GTA VI SHOWER audio (with looped spatial fallback), real inventory-based Modmee-compatible undress with guaranteed exact re-dress across every exit/interruption/respawn path, verified indoor wash animation with walk-away cancel, blood/dirt/sweat cleaning with wetness ramp, and auto-sync with shower_cam_unlock.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/gym_showers.luau",
           "install_rel": "bin/scripts/gym_showers.luau",
-          "sha256": "8d5fc6e6988c05069ca22d84910f4783cd7f7ddaa7077e646da842402a7fd8f4",
-          "size_bytes": 60356,
+          "sha256": "37af79b15e944872ad9ba107a2be5bc83129fdc1bb49052e3defb9fe3535ae79",
+          "size_bytes": 75166,
           "preserve_if_exists": false
         },
         {
@@ -340,17 +340,17 @@
       "id": "unlock_bathrooms",
       "name": "Unlock Gender-Gated Bathrooms",
       "type": "luau",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Unlocks gender-gated public gym and venue restroom doors for both Jason and Lucia while strictly excluding mission, cutscene, and private/safehouse doors, restoring original lock and access states cleanly on mission entry or unload.",
+      "summary": "Opens gender-gated public gym and venue restrooms for both Jason and Lucia while strictly excluding unregistered dynamic props, dead entities, mission, cutscene, and private/safehouse doors, restoring original door states cleanly on mission entry or unload.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/unlock_bathrooms.luau",
           "install_rel": "bin/scripts/unlock_bathrooms.luau",
-          "sha256": "83cb6c81a9e145087697b3f0ffb5ee211e6e4387732ea7ac22a22f71ea28d2f1",
-          "size_bytes": 16263,
+          "sha256": "c82283496324f96b2c5a2acdb008cf2f8f7fa594930070db6ed732f646eb0d17",
+          "size_bytes": 17065,
           "preserve_if_exists": false
         }
       ],
@@ -360,17 +360,17 @@
       "id": "world_seating",
       "name": "World Seating",
       "type": "luau",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Expands sitting prompts via PromptHub across 242 verified cafe/patio chair, armchair, barstool, bench, sofa, and beach lounger props with LOS and occupancy checks, automatic Partner Auto-Sit, and clean stand-up on movement, aiming, damage, wanted level, mission, or unload.",
+      "summary": "Sit on 242 verified cafe/patio chairs, armchairs, barstools, benches, sofas, and beach loungers with line-of-sight & occupancy checks, automatic Partner Auto-Sit, hardened entity/loading-screen safety, and clean stand-up on movement, aiming, damage, wanted level, or missions.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/world_seating.luau",
           "install_rel": "bin/scripts/world_seating.luau",
-          "sha256": "034b4aebd041558e517bc62a1539600ffa6e5a9f0b8615c6283d30c7e5ff2c12",
-          "size_bytes": 61664,
+          "sha256": "b99b831b56b4b2ae336646e1dda5ecb43874dce9251e75260ff4201a3ae2a3b6",
+          "size_bytes": 61958,
           "preserve_if_exists": false
         }
       ],
@@ -418,8 +418,8 @@
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/AggressiveDriveCam.asi",
           "install_rel": "bin/plugins/AggressiveDriveCam.asi",
-          "sha256": "75e6808280124b49d97e97701689909299d04c18702fbcfd91473ddd0872a990",
-          "size_bytes": 236544,
+          "sha256": "5b73e93a8428a69d4666f5ae371dcd4552dac16103e884ffdd66258e42cfa968",
+          "size_bytes": 237056,
           "preserve_if_exists": false
         },
         {
@@ -437,18 +437,18 @@
       "id": "custom_radio",
       "name": "Custom Radio Songs",
       "type": "asi",
-      "version": "2.1.0",
+      "version": "2.2.0",
       "source": "src/custom_radio/CustomRadio.cpp",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Drop your own .mp3/.flac/.m4a/.wav tracks into vise-mods/custom-radio/stations/<station>/ (survives VODKA bin/ swaps; no copyrighted audio included). Real-time 48 kHz mix-frame-paced car-radio injector (zero 2x-3x speed-up/static) with rock-steady loudness (corrected downstream WP_HEADROOM compensation + Hook #4 neutralizing hidden vanilla transition/DJ dips), native 3D spatialization, seamless outside-speaker playback, instant collision-free Artist/Title HUD, zero dead-air EOF transitions (including idle camera), and 100% pass-through when empty.",
+      "summary": "Drop your own .mp3/.flac/.m4a/.wav tracks into vise-mods/custom-radio/stations/<station>/ (survives VODKA bin/ swaps; no copyrighted audio included). Real-time 48 kHz mix-frame-paced car-radio injector (zero speed-up/static/handoff spikes) with rock-steady loudness (corrected downstream WP_HEADROOM + TrackType1/TrackType3 transition & DJ ducking neutralization), vanilla-style per-station live-broadcast persistence with sample-accurate seeking, native 3D spatialization, seamless outside-speaker playback, instant collision-free Artist/Title HUD, zero dead-air EOF transitions, and 100% pass-through when empty.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/CustomRadio.asi",
           "install_rel": "bin/plugins/CustomRadio.asi",
-          "sha256": "87310ab805f88ab791fcabe503af0d466807085f009b93e05a1e6bcfc31068a4",
-          "size_bytes": 365056,
+          "sha256": "b4801e8d139ec8ecf0caf1fc1f09586df873a329c9ab5240bc8d8bc3d8427c07",
+          "size_bytes": 388096,
           "preserve_if_exists": false
         },
         {
@@ -475,20 +475,20 @@
       "category": "Police & Realism",
       "name": "Fair Cops / Equal Policing",
       "type": "luau",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "hotkeys": [],
       "optional_synergies": [
         "innocent_bystander"
       ],
       "save_safe": true,
-      "summary": "Makes patrolling cops police everyone equally, not just the player: head-tracking/scrutiny toward armed or rowdy NPCs, hands-up + handcuff detention (with escalation) for brawlers/brandishers/carjackers, active engagement against gang shooters & road-ragers, and siren pursuits for hard hit-and-runs/ped strikes. Strictly sight/hearing-gated, capped per incident, and 100% off during missions/cutscenes.",
+      "summary": "Makes patrolling cops police everyone, not just you: equal head-tracking/scrutiny toward armed or rowdy NPCs, hands-up + handcuff detention for brawlers/brandishers/carjackers, active engagement against gang shooters & road-ragers, and siren pursuits for hit-and-runs/ped strikes. Hardened against dead/crashed peds & vehicles (zero faulting cuff natives), strictly sight/hearing-gated, capped per incident, and 100% off during missions/cutscenes.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/fair_cops.luau",
           "install_rel": "bin/scripts/fair_cops.luau",
-          "sha256": "dfbd5f35966cec3673fdb2b7f29e08f8dc28616dfe44fb430ba244516bd49f2a",
-          "size_bytes": 68861,
+          "sha256": "a96cdb2f55d392c58ba1483eddd851b56498868bdd1e9e2da36b6f4faa18dcc4",
+          "size_bytes": 69929,
           "preserve_if_exists": false
         }
       ]
@@ -508,7 +508,7 @@
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/AutoJacket.asi",
           "install_rel": "bin/plugins/AutoJacket.asi",
-          "sha256": "1057c9dfc313677315b0a6a64c2d6400302f2d45b94ebc987ab5d020f8b67988",
+          "sha256": "702aa391cdecd314dde63492ca8fc0c6104b8e91ea9ee3fa0cc42fdcb6da6cfa",
           "size_bytes": 221696,
           "preserve_if_exists": false
         },

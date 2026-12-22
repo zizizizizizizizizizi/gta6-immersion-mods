@@ -733,12 +733,15 @@ local function collect_blocking_peds(px: number, py: number, pz: number, player_
 	local peds = scan_volume_entities(px, py, pz, SCAN_RADIUS_M + 2.0, ENTITY_TYPE_PED)
 	for _, ped in ipairs(peds) do
 		if ped ~= player_ped and ped ~= partner_ped then
-			local ok_et, et = safe_call("ENTITY::GET_ENTITY_TYPE", "h->i32", ped)
-			if ok_et and is_finite_number(et) and math.floor(et :: number) == ENTITY_TYPE_PED then
-				if ped_is_valid_living(ped) then
-					local ok_c, cx, cy, cz = safe_call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", ped, true)
-					if ok_c and is_finite_number(cx) and is_finite_number(cy) and is_finite_number(cz) then
-						table.insert(out, { x = cx :: number, y = cy :: number, z = cz :: number })
+			local ok_ex, exists = safe_call("ENTITY::DOES_ENTITY_EXIST", "h->b", ped)
+			if ok_ex and exists == true then
+				local ok_et, et = safe_call("ENTITY::GET_ENTITY_TYPE", "h->i32", ped)
+				if ok_et and is_finite_number(et) and math.floor(et :: number) == ENTITY_TYPE_PED then
+					if ped_is_valid_living(ped) then
+						local ok_c, cx, cy, cz = safe_call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", ped, true)
+						if ok_c and is_finite_number(cx) and is_finite_number(cy) and is_finite_number(cz) then
+							table.insert(out, { x = cx :: number, y = cy :: number, z = cz :: number })
+						end
 					end
 				end
 			end
@@ -857,18 +860,21 @@ local function scan_seats(ped: string, px: number, py: number, pz: number)
 	-- Filter candidate furniture objects first before spending a second volume scan on nearby peds.
 	local matching: { { obj: string, def: PropDef, spec: KindSpec } } = {}
 	for _, obj in ipairs(objs) do
-		local ok_m, model_raw = safe_call("ENTITY::GET_ENTITY_MODEL", "h->u64", obj)
-		if ok_m and type(model_raw) == "string" then
-			local mh = string.upper(model_raw :: string)
-			if not EXCLUDED_MODELS[mh] then
-				local def = lookup_seating_prop(mh)
-				if def ~= nil then
-					local spec = KIND_SPECS[def.kind]
-					local ok_mis, is_mis = safe_call("ENTITY::IS_ENTITY_A_MISSION_ENTITY", "h->b", obj)
-					local ok_up, up_raw = safe_call("ENTITY::GET_ENTITY_UPRIGHT_VALUE", "h->f32", obj)
-					local upright_ok = not ok_up or not is_finite_number(up_raw) or (up_raw :: number) >= MIN_UPRIGHT_VALUE
-					if spec ~= nil and (not ok_mis or is_mis ~= true) and upright_ok and not has_active_vanilla_scenario(obj) then
-						table.insert(matching, { obj = obj, def = def, spec = spec })
+		local ok_ex, exists = safe_call("ENTITY::DOES_ENTITY_EXIST", "h->b", obj)
+		if ok_ex and exists == true then
+			local ok_m, model_raw = safe_call("ENTITY::GET_ENTITY_MODEL", "h->u64", obj)
+			if ok_m and type(model_raw) == "string" then
+				local mh = string.upper(model_raw :: string)
+				if not EXCLUDED_MODELS[mh] then
+					local def = lookup_seating_prop(mh)
+					if def ~= nil then
+						local spec = KIND_SPECS[def.kind]
+						local ok_mis, is_mis = safe_call("ENTITY::IS_ENTITY_A_MISSION_ENTITY", "h->b", obj)
+						local ok_up, up_raw = safe_call("ENTITY::GET_ENTITY_UPRIGHT_VALUE", "h->f32", obj)
+						local upright_ok = not ok_up or not is_finite_number(up_raw) or (up_raw :: number) >= MIN_UPRIGHT_VALUE
+						if spec ~= nil and (not ok_mis or is_mis ~= true) and upright_ok and not has_active_vanilla_scenario(obj) then
+							table.insert(matching, { obj = obj, def = def, spec = spec })
+						end
 					end
 				end
 			end
@@ -1119,10 +1125,10 @@ local function tick(dt: number)
 	local step_dt = if is_finite_number(dt) and dt > 0.0 then math.min(dt, 0.25) else (1.0 / 60.0)
 	elapsed_sec += step_dt
 
-	-- Hard safety gates (never sit during loading, switch, cutscene, mission, combat, vehicle, wanted).
+	-- Hard safety gates (never sit during loading [allow_natives=false], switch, cutscene, mission, combat, vehicle, wanted).
 	local ok_load, loading = safe_call("DLC::GET_IS_LOADING_SCREEN_ACTIVE", "->b")
 	if not ok_load or loading == true then
-		reset_state("loading", true)
+		reset_state("loading", false)
 		tick_prompt_hub(step_dt)
 		return
 	end
@@ -1255,7 +1261,7 @@ local function tick(dt: number)
 			end
 		end
 
-		local ok_exit, is_exiting = safe_call("TASK::IS_PED_EXITING_SCENARIO", "h->b", ped)
+		local ok_exit, is_exiting = safe_call("TASK::IS_PED_EXITING_SCENARIO", "h,b->b", ped, false)
 		if ok_exit and is_exiting == true then
 			stop_seating("scenario_exiting", true)
 			tick_prompt_hub(step_dt)

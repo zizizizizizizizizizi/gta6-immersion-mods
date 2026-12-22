@@ -231,6 +231,14 @@ using GetSlotConflictMetaFn  = const uint8_t*(__fastcall*)(uint32_t slot_hash);
 vise::Host    g_host{};
 vise_handle_t g_tick_handle{};
 
+std::atomic<bool>     g_shutting_down{false};
+std::atomic<uint32_t> g_tick_in_flight{0u};
+
+struct ActiveTickScope {
+    ActiveTickScope() noexcept  { g_tick_in_flight.fetch_add(1u, std::memory_order_acq_rel); }
+    ~ActiveTickScope() noexcept { g_tick_in_flight.fetch_sub(1u, std::memory_order_release); }
+};
+
 PedOfHandleFn          g_ped_of_handle          = nullptr;
 WearerOfEntityIdFn     g_wearer_of_entity_id    = nullptr;
 LoadOutfitCollectionFn g_load_outfit_coll       = nullptr;
@@ -255,6 +263,8 @@ std::array<CharSlot, 4> g_char_slots{};
 std::vector<uint32_t>   g_armor_conflict_slots{};
 bool                    g_conflict_table_loaded = false;
 bool                    g_initial_clothing_log  = false;
+uint32_t                g_active_char_hash      = 0u;
+uint64_t                g_active_model_hash     = 0u;
 uint64_t                g_last_key_poll_ms      = 0u;
 uint64_t                g_last_tick_poll_ms     = 0u;
 uint64_t                g_last_menu_poll_ms     = 0u;
@@ -885,6 +895,8 @@ void reset_all_slots(const char* reason, bool call_native)
             s.model_hash = 0u;
         }
     }
+    g_active_char_hash  = 0u;
+    g_active_model_hash = 0u;
 }
 
 CharSlot& get_or_create_char_slot(uint32_t char_hash, uint64_t model_hash)
@@ -917,20 +929,24 @@ bool is_activity_outfit_hash(uint32_t h)
 
 bool is_deferred_state(vise::NativeHandle ped)
 {
-    if (invoke_bool_0(kNatIsCutscenePlaying, false)) return true;
-    if (invoke_bool_0(kNatIsScreenFadingOut, false)) return true;
-    if (invoke_bool_0(kNatIsScreenFadingIn, false))  return true;
-    if (invoke_bool_0(kNatIsSaveInProgress, false))  return true;
-    if (invoke_i32_0(kNatGetPauseStateFlags, 0) != 0) return true;
+    if (invoke_bool_0(kNatIsCutscenePlaying, true)) return true;
+    if (invoke_bool_0(kNatIsScreenFadingOut, true)) return true;
+    if (invoke_bool_0(kNatIsScreenFadingIn, true))  return true;
+    if (invoke_bool_0(kNatIsSaveInProgress, true))  return true;
+    if (invoke_i32_0(kNatGetPauseStateFlags, 1) != 0) return true;
     if (is_hud_screen_active(kHashPauseMenu))         return true;
-    if (invoke_bool_handle(kNatIsPedRagdoll, ped, false))           return true;
-    if (invoke_bool_handle(kNatIsPedSwimming, ped, false))          return true;
-    if (invoke_bool_handle(kNatIsPedSwimmingUnderwater, ped, false))return true;
+    if (invoke_bool_handle(kNatIsPedRagdoll, ped, true))           return true;
+    if (invoke_bool_handle(kNatIsPedSwimming, ped, true))          return true;
+    if (invoke_bool_handle(kNatIsPedSwimmingUnderwater, ped, true))return true;
     return false;
 }
 
 void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
 {
+    ActiveTickScope tick_scope{};
+    if (g_shutting_down.load(std::memory_order_acquire))
+        return;
+
     const uint64_t now = GetTickCount64();
 
     // Optional live keyboard toggle (foreground-gated, NONE by default).
@@ -952,15 +968,19 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
     if (!g_cfg.enabled.load(std::memory_order_relaxed))
         return;
 
-    // Throttle steady-state garment polling to 100 ms (33 ms during active transition/stream load)
-    // so AutoJacket stays <0.05 ms/tick with zero frame hitches.
+    // Throttle steady-state garment polling to 100 ms (33 ms ONLY while the currently active
+    // protagonist's slot is in a transient state so switching protagonists never sticks at 33 ms).
     bool fast_poll = false;
-    for (const auto& s : g_char_slots) {
-        if (s.state == JacketState::ArmingConfirm ||
-            s.state == JacketState::WaitingSettle ||
-            s.state == JacketState::LoadingCollection) {
-            fast_poll = true;
-            break;
+    if (g_active_char_hash != 0u && g_active_model_hash != 0u) {
+        for (const auto& s : g_char_slots) {
+            if (s.char_hash == g_active_char_hash && s.model_hash == g_active_model_hash) {
+                if (s.state == JacketState::ArmingConfirm ||
+                    s.state == JacketState::WaitingSettle ||
+                    s.state == JacketState::LoadingCollection) {
+                    fast_poll = true;
+                }
+                break;
+            }
         }
     }
     const uint64_t poll_interval_ms = fast_poll ? 33u : 100u;
@@ -987,10 +1007,10 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
         }
     }
 
-    // Hard save-reload / session transition hygiene (Rule 4): clear ALL slots on loading screen.
+    // Hard save-reload / session transition hygiene (Rule 4): clear ALL slots on loading screen (fail-closed).
     const bool loading =
-        invoke_bool_0(kNatIsLoadingScreenActive, false) ||
-        invoke_bool_0(kNatIsInitLoadingActive, false);
+        invoke_bool_0(kNatIsLoadingScreenActive, true) ||
+        invoke_bool_0(kNatIsInitLoadingActive, true);
     if (loading) {
         if (!g_was_loading_prev) {
             g_was_loading_prev = true;
@@ -1004,7 +1024,7 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
     ensure_armor_conflict_slots_loaded();
 
     // Release any in-flight collection during protagonist switch, preserving ArmedArmorOn per character.
-    if (invoke_bool_0(kNatIsPlayerSwitchInProgress, false)) {
+    if (invoke_bool_0(kNatIsPlayerSwitchInProgress, true)) {
         for (auto& s : g_char_slots) {
             if (s.state == JacketState::LoadingCollection) {
                 invalidate_slot(s, "player_switch_during_load", true);
@@ -1028,15 +1048,18 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
     if (char_hash == 0u || model_hash == 0u)
         return;
 
+    g_active_char_hash  = char_hash;
+    g_active_model_hash = model_hash;
+
     CharSlot& slot = get_or_create_char_slot(char_hash, model_hash);
 
     // Hard per-character invalidation checks (death, busted, screen faded out, wardrobe/Modmee/ExtendedShops, shower/sleep).
     const bool dead_or_busted =
-        invoke_bool_i32(kNatIsPlayerDead, player_idx, false) ||
-        invoke_bool_handle(kNatIsEntityDead, ped, false) ||
-        invoke_bool_handle(kNatIsPedDeadOrDying, ped, false) ||
-        invoke_bool_hb(kNatIsPlayerBeingArrested, ped, true, false) ||
-        invoke_bool_0(kNatIsScreenFadedOut, false);
+        invoke_bool_i32(kNatIsPlayerDead, player_idx, true) ||
+        invoke_bool_handle(kNatIsEntityDead, ped, true) ||
+        invoke_bool_handle(kNatIsPedDeadOrDying, ped, true) ||
+        invoke_bool_hb(kNatIsPlayerBeingArrested, ped, true, true) ||
+        invoke_bool_0(kNatIsScreenFadedOut, true);
     if (dead_or_busted) {
         invalidate_slot(slot, "dead_busted_or_faded", true);
         slot.has_pre_snapshot = false;
@@ -1247,8 +1270,8 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
         uint64_t req_lo = 0u;
         uint32_t req_hi = 0u;
         if (g_host.invoke_native(kNatGetAppearanceOfColl, nc) == VISE_OK) {
-            req_lo = nc.ctx.returns[0];
-            req_hi = static_cast<uint32_t>(nc.ctx.returns[1] & 0xFFFFFFFFu);
+            req_lo = nc.return_u64(0u);
+            req_hi = nc.return_u32(1u);
         }
 
         slot.pending_coll   = coll;
@@ -1334,20 +1357,30 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
 
 void rollback_registrations()
 {
+    g_shutting_down.store(true, std::memory_order_release);
+
     if (vise_handle_valid(g_tick_handle)) {
         g_host.unregister_tick(g_tick_handle);
         g_tick_handle = {};
     }
-    reset_all_slots("shutdown", false);
-    g_armor_conflict_slots.clear();
-    g_conflict_table_loaded = false;
-    g_initial_clothing_log  = false;
-    g_ped_of_handle          = nullptr;
-    g_wearer_of_entity_id    = nullptr;
-    g_load_outfit_coll       = nullptr;
-    g_get_slot_conflict_meta = nullptr;
-    g_image_base            = 0;
-    g_image_size            = 0;
+
+    // Bounded quiesce (~100 ms max) for any in-flight script tick before clearing state or helpers.
+    for (int i = 0; i < 100 && g_tick_in_flight.load(std::memory_order_acquire) != 0u; ++i) {
+        Sleep(1);
+    }
+
+    if (g_tick_in_flight.load(std::memory_order_acquire) == 0u) {
+        reset_all_slots("shutdown", false);
+        g_armor_conflict_slots.clear();
+        g_conflict_table_loaded  = false;
+        g_initial_clothing_log   = false;
+        g_ped_of_handle          = nullptr;
+        g_wearer_of_entity_id    = nullptr;
+        g_load_outfit_coll       = nullptr;
+        g_get_slot_conflict_meta = nullptr;
+        g_image_base             = 0;
+        g_image_size             = 0;
+    }
 }
 
 } // namespace
@@ -1362,6 +1395,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         return st;
 
     g_host = api;
+    g_shutting_down.store(false, std::memory_order_release);
 
     const std::wstring dir = get_plugin_directory();
     open_log_file(dir + L"AutoJacket.log");
@@ -1452,6 +1486,8 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
         log_line(VISE_LOG_INFO, true, "shutdown: inert (no active tick)");
     }
 
-    g_host = vise::Host(nullptr);
+    if (g_tick_in_flight.load(std::memory_order_acquire) == 0u) {
+        g_host = vise::Host(nullptr);
+    }
     close_log_file();
 }

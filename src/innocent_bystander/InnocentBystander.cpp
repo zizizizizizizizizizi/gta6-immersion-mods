@@ -156,15 +156,21 @@ std::atomic<uint64_t> g_image_base{0u};
 std::atomic<uint64_t> g_image_size{0u};
 std::atomic<uint64_t> g_nat_vise_is_mission_active{0u}; // Dynamically resolved: VISE::_IS_MISSION_ACTIVE
 
-// Unload/init race protection: detours enter ActiveHookScope and pass straight through
-// whenever g_shutting_down is true; shutdown drains in-flight hook calls (~100 ms max)
-// before clearing any trampoline or helper pointer.
-std::atomic<bool>    g_shutting_down{false};
-std::atomic<int32_t> g_active_hook_calls{0};
+// Unload/init race protection: detours enter ActiveHookScope and script tick enters
+// ActiveTickScope; both pass straight through / return whenever g_shutting_down is true;
+// shutdown drains in-flight hook & tick calls (~100 ms max) before clearing any pointer.
+std::atomic<bool>     g_shutting_down{false};
+std::atomic<int32_t>  g_active_hook_calls{0};
+std::atomic<uint32_t> g_tick_in_flight{0u};
 
 struct ActiveHookScope {
     ActiveHookScope() noexcept  { g_active_hook_calls.fetch_add(1, std::memory_order_acq_rel); }
     ~ActiveHookScope() noexcept { g_active_hook_calls.fetch_sub(1, std::memory_order_acq_rel); }
+};
+
+struct ActiveTickScope {
+    ActiveTickScope() noexcept  { g_tick_in_flight.fetch_add(1u, std::memory_order_acq_rel); }
+    ~ActiveTickScope() noexcept { g_tick_in_flight.fetch_sub(1u, std::memory_order_release); }
 };
 
 // Config knobs (loaded from InnocentBystander.ini, read atomically from hooks/tick).
@@ -286,7 +292,7 @@ void log_line(vise_log_level_t level, bool mirror_to_host, const char* fmt, ...)
         }
     }
 
-    if (mirror_to_host && g_host) {
+    if (mirror_to_host && !g_shutting_down.load(std::memory_order_acquire) && g_host) {
         std::string prefixed = "[InnocentBystander] ";
         prefixed += body;
         g_host.log(level, prefixed);
@@ -944,10 +950,11 @@ void observe_entity_damager(vise::NativeHandle target_ent,
 
 void VISE_CALL on_script_tick(void* /*user*/, double /*dt_seconds*/)
 {
-    poll_toggle_hotkey();
-
+    ActiveTickScope tick_scope{};
     if (g_shutting_down.load(std::memory_order_acquire))
         return;
+
+    poll_toggle_hotkey();
 
     const FindPlayerPedFn find_player = g_find_player_ped.load(std::memory_order_acquire);
     if (!g_host || !find_player)
@@ -1057,8 +1064,15 @@ void VISE_CALL on_script_tick(void* /*user*/, double /*dt_seconds*/)
     }
 
     // Track last entity that damaged the player (or player's current vehicle) for self-defense.
+    // Strictly gated on enabled && !in_cutscene && !(disable_in_missions && in_mission) so
+    // disabled mode, cutscenes, and missions NEVER mutate CLEAR_ENTITY_LAST_DAMAGE_ENTITY.
     const ResolveEntityHandleFn resolve_entity = g_resolve_entity_ptr.load(std::memory_order_acquire);
-    if (g_cfg.allow_self_defense.load(std::memory_order_relaxed) && resolve_entity) {
+    const bool active_self_defense =
+        g_cfg.enabled.load(std::memory_order_relaxed) &&
+        g_cfg.allow_self_defense.load(std::memory_order_relaxed) &&
+        !in_cutscene &&
+        !(g_cfg.disable_in_missions.load(std::memory_order_relaxed) && in_mission);
+    if (active_self_defense && resolve_entity) {
         void* player_ptr = find_player();
         const bool hp_dropped = have_hp && g_prev_player_hp >= 0 && cur_hp < g_prev_player_hp;
         observe_entity_damager(ped, ped, player_ptr, now_ms, resolve_entity,
@@ -1067,6 +1081,9 @@ void VISE_CALL on_script_tick(void* /*user*/, double /*dt_seconds*/)
             observe_entity_damager(veh, ped, player_ptr, now_ms, resolve_entity,
                                    g_prev_veh_damager_handle, false);
         }
+    } else {
+        g_prev_damager_handle     = {};
+        g_prev_veh_damager_handle = {};
     }
     if (have_hp) {
         g_prev_player_hp = cur_hp;
@@ -1363,15 +1380,19 @@ void rollback_registrations()
         g_hook_submit = {};
     }
 
-    // Keep trampoline & helper pointers valid until any in-flight detour calls drain (~100 ms max).
-    for (int i = 0; i < 100 && g_active_hook_calls.load(std::memory_order_acquire) > 0; ++i) {
+    // Brief grace period to close prologue-preemption window, then quiesce hooks & ticks (~100 ms max).
+    Sleep(2);
+    for (int i = 0; i < 100 && (g_active_hook_calls.load(std::memory_order_acquire) > 0 ||
+                                 g_tick_in_flight.load(std::memory_order_acquire) != 0u); ++i) {
         Sleep(1);
     }
 
-    reset_player_state();
+    g_PlayerState.initialized.store(false, std::memory_order_release);
     g_nat_vise_is_mission_active.store(0u, std::memory_order_release);
 
-    if (g_active_hook_calls.load(std::memory_order_acquire) == 0) {
+    if (g_active_hook_calls.load(std::memory_order_acquire) == 0 &&
+        g_tick_in_flight.load(std::memory_order_acquire) == 0u) {
+        reset_player_state();
         g_orig_submit_crime.store(nullptr, std::memory_order_release);
         g_orig_blame_ped.store(nullptr, std::memory_order_release);
         g_orig_inv_check.store(nullptr, std::memory_order_release);
@@ -1528,11 +1549,9 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
     const bool had_hooks = vise_handle_valid(g_hook_submit) || vise_handle_valid(g_hook_blame) ||
                            vise_handle_valid(g_hook_inv) || vise_handle_valid(g_tick_handle);
 
-    rollback_registrations();
-
     if (had_hooks) {
         log_line(VISE_LOG_INFO, true,
-                 "shutdown: cleanly unregistered all hooks & tick (suppressed: submit=%llu blame=%llu inv=%llu self_defense=%llu)",
+                 "shutdown: unregistering all hooks & tick (suppressed: submit=%llu blame=%llu inv=%llu self_defense=%llu)",
                  static_cast<unsigned long long>(g_suppressed_submit.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_suppressed_blame.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_suppressed_inv.load(std::memory_order_relaxed)),
@@ -1541,6 +1560,11 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
         log_line(VISE_LOG_INFO, true, "shutdown: inert (no active hooks)");
     }
 
-    g_host = vise::Host(nullptr);
+    rollback_registrations();
+
+    if (g_active_hook_calls.load(std::memory_order_acquire) == 0 &&
+        g_tick_in_flight.load(std::memory_order_acquire) == 0u) {
+        g_host = vise::Host(nullptr);
+    }
     close_log_file();
 }

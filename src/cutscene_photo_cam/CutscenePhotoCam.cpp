@@ -225,6 +225,7 @@ struct FreeCamState {
     bool     set_flag_0x04      = false;
 };
 
+// Global hook/lifecycle state.
 vise::Host    g_host{};
 vise_handle_t g_hook_update_state{};
 vise_handle_t g_hook_photo_cam_update{};
@@ -235,9 +236,17 @@ PhotoCamUpdateFn     g_orig_photo_cam_update  = nullptr;
 SettingsOnActivateFn g_orig_settings_activate = nullptr;
 XInputGetStateFn     g_xinput_get_state       = nullptr;
 
-uint64_t g_image_base = 0;
-uint64_t g_image_size = 0;
-double   g_qpc_inv_freq = 0.0;
+std::atomic<bool>     g_shutting_down{false};
+std::atomic<uint32_t> g_hook_in_flight{0u};
+
+struct ActiveHookScope {
+    ActiveHookScope() noexcept  { g_hook_in_flight.fetch_add(1u, std::memory_order_acq_rel); }
+    ~ActiveHookScope() noexcept { g_hook_in_flight.fetch_sub(1u, std::memory_order_release); }
+};
+
+std::atomic<uint64_t> g_image_base{0u};
+std::atomic<uint64_t> g_image_size{0u};
+double                g_qpc_inv_freq = 0.0;
 
 std::atomic<bool>  g_enabled{true};
 std::atomic<bool>  g_override_script_locks{true};
@@ -249,19 +258,20 @@ std::atomic<float> g_min_wide_fov_deg{75.0f};
 std::atomic<bool>  g_debug_log{false};
 std::atomic<int>   g_toggle_vk{VK_END};
 
-bool         g_xinput_resolve_tried   = false;
+std::atomic<bool> g_xinput_resolve_tried{false};
 
-// State accessed on the game's camera update thread.
-void*             g_photo_dir              = nullptr;
-std::atomic<bool> g_cutscene_session{false};
-bool              g_toggle_was_down        = false;
-uint64_t          g_last_key_poll_ms       = 0;
-bool              g_unlocked_this_entry    = false;
-bool              g_logged_cam_this_entry  = false;
-bool              g_logged_disabled_notice = false;
-uint64_t          g_unlock_count           = 0;
-uint64_t          g_freecam_frames         = 0;
-FreeCamState      g_fc{};
+// State accessed on the game's camera update thread (shared fields synchronized via atomics/mutex).
+std::atomic<void*> g_photo_dir{nullptr};
+std::atomic<bool>  g_cutscene_session{false};
+bool               g_toggle_was_down        = false;
+uint64_t           g_last_key_poll_ms       = 0;
+bool               g_unlocked_this_entry    = false;
+bool               g_logged_cam_this_entry  = false;
+bool               g_logged_disabled_notice = false;
+std::atomic<uint64_t> g_unlock_count{0u};
+std::atomic<uint64_t> g_freecam_frames{0u};
+std::mutex         g_fc_roll_mutex;
+FreeCamState       g_fc{};
 
 std::mutex g_log_mutex;
 FILE*      g_log_file = nullptr;
@@ -435,7 +445,7 @@ void log_line(vise_log_level_t level, bool mirror_to_host, const char* fmt, ...)
         }
     }
 
-    if (mirror_to_host && g_host) {
+    if (mirror_to_host && !g_shutting_down.load(std::memory_order_acquire) && g_host) {
         std::string prefixed = "[CutscenePhotoCam] ";
         prefixed += body;
         g_host.log(level, prefixed);
@@ -584,11 +594,13 @@ bool is_readable_range(uint64_t addr, size_t len)
 
 bool verify_signature(const char* name, uint64_t rva, std::span<const uint8_t> expected)
 {
-    if (rva >= g_image_size || expected.size() > g_image_size - rva) {
+    const uint64_t image_base = g_image_base.load(std::memory_order_acquire);
+    const uint64_t image_size = g_image_size.load(std::memory_order_acquire);
+    if (image_base == 0u || rva >= image_size || expected.size() > image_size - rva) {
         log_line(VISE_LOG_WARN, true, "signature check failed: %s RVA 0x%llX out of image range", name, rva);
         return false;
     }
-    const uint64_t addr = g_image_base + rva;
+    const uint64_t addr = image_base + rva;
     if (!is_readable_range(addr, expected.size())) {
         log_line(VISE_LOG_WARN, true, "signature check failed: %s @ 0x%llX unreadable", name, addr);
         return false;
@@ -612,11 +624,11 @@ bool verify_signature(const char* name, uint64_t rva, std::span<const uint8_t> e
     return true;
 }
 
-// Zero-syscall runtime SEH safe read helper (<10 ns, zero C++ unwind objects).
+// Zero-syscall runtime SEH safe read/write helpers (<10 ns, zero C++ unwind objects).
 // VirtualQuery under VODKA's sparse VAD tree costs ~3-4 ms per call and is strictly init-only.
 inline bool is_canonical_user_addr(uint64_t addr, size_t len) noexcept
 {
-    if (addr < 0x10000ull || len == 0u || addr > 0x00007FFFFFFFFFFFull)
+    if (addr < 0x10000ull || len == 0u || addr > 0x00007FFFFFFF0000ull)
         return false;
     const uint64_t end = addr + len;
     return end >= addr && end <= 0x00007FFFFFFF0000ull;
@@ -636,14 +648,35 @@ bool safe_read_pod(uint64_t addr, T& out) noexcept
     }
 }
 
+template <typename T>
+bool safe_write_pod(uint64_t addr, const T& val) noexcept
+{
+    static_assert(std::is_trivially_copyable_v<T>);
+    if (!is_canonical_user_addr(addr, sizeof(T)))
+        return false;
+    __try {
+        std::memcpy(reinterpret_cast<void*>(addr), &val, sizeof(T));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 bool safe_is_a(const void* obj, uint32_t class_hash)
 {
+    const uint64_t image_base = g_image_base.load(std::memory_order_acquire);
+    const uint64_t image_size = g_image_size.load(std::memory_order_acquire);
+    if (!obj || image_base == 0u || image_size == 0u)
+        return false;
     const auto obj_addr = reinterpret_cast<uint64_t>(obj);
     const void* const* vtable = nullptr;
-    if (!obj || !safe_read_pod(obj_addr, vtable) || !vtable)
+    if (!safe_read_pod(obj_addr, vtable) || !vtable)
         return false;
     void* fn_ptr = nullptr;
     if (!safe_read_pod(reinterpret_cast<uint64_t>(vtable) + sizeof(void*), fn_ptr) || !fn_ptr)
+        return false;
+    const uint64_t fn_addr = reinterpret_cast<uint64_t>(fn_ptr);
+    if (fn_addr < image_base || fn_addr >= image_base + image_size)
         return false;
     const auto fn = reinterpret_cast<IsAFn>(fn_ptr);
     return fn(obj, class_hash) != 0;
@@ -651,9 +684,10 @@ bool safe_is_a(const void* obj, uint32_t class_hash)
 
 void resolve_xinput()
 {
-    if (g_xinput_get_state || g_xinput_resolve_tried)
+    if (std::atomic_ref<XInputGetStateFn>(g_xinput_get_state).load(std::memory_order_acquire) ||
+        g_xinput_resolve_tried.exchange(true, std::memory_order_acq_rel)) {
         return;
-    g_xinput_resolve_tried = true;
+    }
 
     // Load real Windows XInput directly from System32 (never VISE's bin\xinput1_4.dll proxy).
     wchar_t sys_dir[MAX_PATH] = {};
@@ -669,13 +703,15 @@ void resolve_xinput()
             HMODULE h = LoadLibraryW(full.c_str());
             if (h) {
                 if (FARPROC p = GetProcAddress(h, "XInputGetState")) {
-                    g_xinput_get_state = reinterpret_cast<XInputGetStateFn>(p);
+                    std::atomic_ref<XInputGetStateFn>(g_xinput_get_state).store(
+                        reinterpret_cast<XInputGetStateFn>(p), std::memory_order_release);
                     char narrow[64] = {};
                     WideCharToMultiByte(CP_UTF8, 0, name, -1, narrow, static_cast<int>(sizeof(narrow) - 1), nullptr, nullptr);
                     log_line(VISE_LOG_INFO, g_debug_log.load(std::memory_order_relaxed),
                              "resolved System32 XInput (%s) for slots 0..3", narrow);
                     return;
                 }
+                FreeLibrary(h);
             }
         }
     }
@@ -722,8 +758,8 @@ void poll_toggle_hotkey()
         s_last_summary_ms = now;
     } else if ((now - s_last_summary_ms) >= 300000u) {
         s_last_summary_ms = now;
-        const uint64_t u = g_unlock_count;
-        const uint64_t f = g_freecam_frames;
+        const uint64_t u = g_unlock_count.load(std::memory_order_relaxed);
+        const uint64_t f = g_freecam_frames.load(std::memory_order_relaxed);
         const uint64_t tot = u + f;
         if (tot != s_last_sum_total) {
             s_last_sum_total = tot;
@@ -752,24 +788,34 @@ bool try_read_ui_roll_deg(const uint8_t* dir, float& out_deg)
 {
     if (!dir)
         return false;
-    if ((dir[kOffDirectorCapFlags] & kDirectorCapParamsReady) == 0u)
+    const uint64_t dir_addr = reinterpret_cast<uint64_t>(dir);
+    // SEH-safe check for (dir[kOffDirectorCapFlags] & kDirectorCapParamsReady) == 0u.
+    uint8_t cap_flags = 0u;
+    if (!safe_read_pod(dir_addr + kOffDirectorCapFlags, cap_flags) ||
+        (cap_flags & kDirectorCapParamsReady) == 0u) {
         return false;
+    }
 
-    const float min_r = *reinterpret_cast<const float*>(dir + kOffDirectorMinRollDeg);
-    const float max_r = *reinterpret_cast<const float*>(dir + kOffDirectorMaxRollDeg);
-    if (!std::isfinite(min_r) || !std::isfinite(max_r) || (max_r - min_r) <= 1e-3f)
+    float min_r = 0.0f;
+    float max_r = 0.0f;
+    if (!safe_read_pod(dir_addr + kOffDirectorMinRollDeg, min_r) ||
+        !safe_read_pod(dir_addr + kOffDirectorMaxRollDeg, max_r) ||
+        !std::isfinite(min_r) || !std::isfinite(max_r) || (max_r - min_r) <= 1e-3f) {
         return false;
+    }
 
-    float t = *reinterpret_cast<const float*>(dir + kOffDirectorParams + 5u * sizeof(float));
-    if (!std::isfinite(t))
+    float t = 0.0f;
+    if (!safe_read_pod(dir_addr + kOffDirectorParams + 5u * sizeof(float), t) || !std::isfinite(t))
         return false;
 
     // Match camPhotoModeDirector::GetParams (0x032237E0, 0x0322384F..0x03223868) blend interpolation.
-    const uint32_t blend_start_ms = *reinterpret_cast<const uint32_t*>(dir + kOffDirectorBlendStartMs);
-    if (blend_start_ms != 0u) {
-        const float b     = *reinterpret_cast<const float*>(dir + kOffDirectorBlendParams + 5u * sizeof(float));
-        const float alpha = *reinterpret_cast<const float*>(dir + kOffDirectorBlendAlpha);
-        if (std::isfinite(b) && std::isfinite(alpha)) {
+    uint32_t blend_start_ms = 0u;
+    if (safe_read_pod(dir_addr + kOffDirectorBlendStartMs, blend_start_ms) && blend_start_ms != 0u) {
+        float b = 0.0f;
+        float alpha = 0.0f;
+        if (safe_read_pod(dir_addr + kOffDirectorBlendParams + 5u * sizeof(float), b) &&
+            safe_read_pod(dir_addr + kOffDirectorBlendAlpha, alpha) &&
+            std::isfinite(b) && std::isfinite(alpha)) {
             const float ac = std::clamp(alpha, 0.0f, 1.0f);
             t = t + (b - t) * ac;
         }
@@ -785,16 +831,21 @@ bool try_read_ui_roll_deg(const uint8_t* dir, float& out_deg)
 
 void* get_live_photo_dir()
 {
-    if (g_image_base == 0)
+    const uint64_t image_base = g_image_base.load(std::memory_order_acquire);
+    if (image_base == 0u)
         return nullptr;
-    void* live = *reinterpret_cast<void* const*>(g_image_base + kRvaPhotoModeDirectorPtr);
-    if (live && live == g_photo_dir)
-        return live;
+    void* live = nullptr;
+    if (!safe_read_pod(image_base + kRvaPhotoModeDirectorPtr, live))
+        return nullptr;
+    if (live != nullptr) {
+        g_photo_dir.store(live, std::memory_order_release);
+    }
     return live;
 }
 
 void reset_freecam_state()
 {
+    std::lock_guard<std::mutex> lock(g_fc_roll_mutex);
     g_fc = FreeCamState{};
 }
 
@@ -802,23 +853,42 @@ void reset_freecam_state()
 
 void __fastcall detour_update_state(void* dir)
 {
-    if (!g_orig_update_state)
+    ActiveHookScope hook_scope{};
+    const auto orig = std::atomic_ref<UpdateStateFn>(g_orig_update_state).load(std::memory_order_acquire);
+    if (!orig)
         return;
 
-    g_orig_update_state(dir);
+    if (g_shutting_down.load(std::memory_order_acquire)) {
+        orig(dir);
+        return;
+    }
+
+    const uint64_t image_base = g_image_base.load(std::memory_order_acquire);
+    const uint64_t dir_addr   = reinterpret_cast<uint64_t>(dir);
+
+    // Binary-verified (1.0.2.1): UpdateState (0x03223910) reads +0x42C/+0x430 ONLY to compute
+    // the output bits of +0x435/+0x436, and UI predicate 0x04614100 reads ONLY ([dir+0x435] & 0x40).
+    // Calling orig(dir) completely untouched avoids both Frame-0 normal-gameplay scope leakage
+    // and any non-atomic write/restore race against script refcounts at +0x42C/+0x430.
+    orig(dir);
 
     poll_toggle_hotkey();
 
-    if (!dir || g_image_base == 0)
+    if (!dir || image_base == 0u)
         return;
 
-    g_photo_dir = dir;
+    g_photo_dir.store(dir, std::memory_order_release);
 
-    auto* d = static_cast<uint8_t*>(dir);
-    const uint8_t photo_flags = *reinterpret_cast<const uint8_t*>(g_image_base + kRvaPhotoModeFlags);
-    const uint8_t flags434    = d[kOffDirectorStateFlags];
-    const int32_t dir_state   = *reinterpret_cast<const int32_t*>(d + kOffDirectorState);
-    const void*   active_cam  = *reinterpret_cast<void* const*>(d + kOffDirectorActiveCam);
+    uint8_t photo_flags = 0u;
+    uint8_t flags434    = 0u;
+    int32_t dir_state   = 0;
+    void*   active_cam  = nullptr;
+    if (!safe_read_pod(image_base + kRvaPhotoModeFlags, photo_flags) ||
+        !safe_read_pod(dir_addr + kOffDirectorStateFlags, flags434) ||
+        !safe_read_pod(dir_addr + kOffDirectorState, dir_state) ||
+        !safe_read_pod(dir_addr + kOffDirectorActiveCam, active_cam)) {
+        return;
+    }
 
     // Reset per-entry latch whenever Photo Mode pause is no longer active.
     // NOTE: Do NOT gate on (dir_state == 3 && active_cam == nullptr): on Frame 0 of entering
@@ -840,14 +910,17 @@ void __fastcall detour_update_state(void* dir)
         return;
     }
 
-    const void* active_dir = *reinterpret_cast<void* const*>(g_image_base + kRvaActiveDirectorPtr);
+    void* active_dir = nullptr;
+    if (!safe_read_pod(image_base + kRvaActiveDirectorPtr, active_dir))
+        return;
 
     // Once EnsureCamera has instantiated the Photo Mode camera after our unlock, log class verification once.
     if (g_unlocked_this_entry && !g_logged_cam_this_entry && active_cam != nullptr) {
         g_logged_cam_this_entry = true;
         const bool is_full  = safe_is_a(active_cam, kHashFullPhotoCam);
         const bool is_fixed = safe_is_a(active_cam, kHashFixedPhotoCam);
-        const auto* cam_pos = reinterpret_cast<const float*>(d + kOffDirectorCamPos);
+        float cam_pos[3] = {};
+        (void)safe_read_pod(dir_addr + kOffDirectorCamPos, cam_pos);
         const uint64_t fov_addr = reinterpret_cast<uint64_t>(active_cam) + kOffCamFov;
         float fov = 0.0f;
         (void)safe_read_pod(fov_addr, fov);
@@ -863,8 +936,12 @@ void __fastcall detour_update_state(void* dir)
     if (active_dir == dir)
         return;
 
-    const uint8_t old435 = d[kOffDirectorCapFlags];
-    const uint8_t old436 = d[kOffDirectorLockFlags];
+    uint8_t old435 = 0u;
+    uint8_t old436 = 0u;
+    if (!safe_read_pod(dir_addr + kOffDirectorCapFlags, old435) ||
+        !safe_read_pod(dir_addr + kOffDirectorLockFlags, old436)) {
+        return;
+    }
 
     // Intervene for Cutscene (0x80), Script (0x40), or Cinematic (0x20) pre-entry directors,
     // or any other non-gameplay director (bit 0x10 clear) that vanilla forced to fixed cam (0x02).
@@ -888,33 +965,34 @@ void __fastcall detour_update_state(void* dir)
         return;
     }
 
+    int32_t cur_ref1 = 0;
+    int32_t cur_ref2 = 0;
+    (void)safe_read_pod(dir_addr + kOffDirectorRestrictRef1, cur_ref1);
+    (void)safe_read_pod(dir_addr + kOffDirectorRestrictRef2, cur_ref2);
+    if (!g_override_script_locks.load(std::memory_order_relaxed) && (cur_ref1 > 0 || cur_ref2 > 0)) {
+        g_cutscene_session.store(false, std::memory_order_release);
+        return;
+    }
+
     g_cutscene_session.store(true, std::memory_order_release);
 
-    auto* ref1 = reinterpret_cast<int32_t*>(d + kOffDirectorRestrictRef1);
-    auto* ref2 = reinterpret_cast<int32_t*>(d + kOffDirectorRestrictRef2);
-    const int32_t old_ref1 = *ref1;
-    const int32_t old_ref2 = *ref2;
-
     // Flip pre-entry capability bits so EnsureCamera instantiates 0x12FB39D9 (full Photo Mode cam)
-    // and UI predicate 0x04614100 keeps camera controls unlocked.
+    // and UI predicate 0x04614100 keeps camera controls unlocked (ref1/ref2 are never mutated).
     const uint8_t new436 = static_cast<uint8_t>(old436 & ~0x03u);
     const uint8_t new435 = static_cast<uint8_t>((old435 & ~0x82u) | 0x44u);
-    d[kOffDirectorLockFlags] = new436;
-    d[kOffDirectorCapFlags]  = new435;
-
-    if (g_override_script_locks.load(std::memory_order_relaxed)) {
-        *ref1 = 0;
-        *ref2 = 0;
+    if (!safe_write_pod(dir_addr + kOffDirectorLockFlags, new436) ||
+        !safe_write_pod(dir_addr + kOffDirectorCapFlags, new435)) {
+        return;
     }
 
     if (!g_unlocked_this_entry) {
         g_unlocked_this_entry = true;
-        ++g_unlock_count;
+        const uint64_t uc = g_unlock_count.fetch_add(1u, std::memory_order_relaxed) + 1u;
         log_line(VISE_LOG_INFO, g_debug_log.load(std::memory_order_relaxed),
-                 "unlocked photo mode #%llu: dirFlags=0x%02X dirState=%d cap=0x%02X->0x%02X lock=0x%02X->0x%02X refs=(%d,%d)->(%d,%d)",
-                 static_cast<unsigned long long>(g_unlock_count),
+                 "unlocked photo mode #%llu: dirFlags=0x%02X dirState=%d cap=0x%02X->0x%02X lock=0x%02X->0x%02X refs=(%d,%d)",
+                 static_cast<unsigned long long>(uc),
                  flags434, dir_state, old435, new435, old436, new436,
-                 old_ref1, old_ref2, *ref1, *ref2);
+                 cur_ref1, cur_ref2);
     }
 }
 
@@ -928,28 +1006,32 @@ void write_cam_frame(uint8_t* c, Vec3 right, Vec3 front, Vec3 up, Vec3 world_pos
     if (!c || !vec_finite(right) || !vec_finite(front) || !vec_finite(up) || !vec_finite(world_pos))
         return;
 
+    const uint64_t cam_addr = reinterpret_cast<uint64_t>(c);
     auto write_slot = [&](size_t base_off) {
-        auto* r = reinterpret_cast<float*>(c + base_off + 0x00u);
-        auto* f = reinterpret_cast<float*>(c + base_off + 0x10u);
-        auto* u = reinterpret_cast<float*>(c + base_off + 0x20u);
-        auto* p = reinterpret_cast<float*>(c + base_off + 0x30u);
-
-        r[0] = right.x; r[1] = right.y; r[2] = right.z; r[3] = 0.0f;
+        const float r4[4] = { right.x, right.y, right.z, 0.0f };
         // Preserve w lanes on Front (+0x30) and Up (+0x40), matching 0x03223133..0x03223146.
-        f[0] = front.x; f[1] = front.y; f[2] = front.z;
-        u[0] = up.x;    u[1] = up.y;    u[2] = up.z;
-        pack_tile_pos(world_pos, p);
+        const float f3[3] = { front.x, front.y, front.z };
+        const float u3[3] = { up.x,    up.y,    up.z };
+        float p4[4] = {};
+        pack_tile_pos(world_pos, p4);
+
+        (void)safe_write_pod(cam_addr + base_off + 0x00u, r4);
+        (void)safe_write_pod(cam_addr + base_off + 0x10u, f3);
+        (void)safe_write_pod(cam_addr + base_off + 0x20u, u3);
+        (void)safe_write_pod(cam_addr + base_off + 0x30u, p4);
     };
 
     write_slot(kOffCamFrameRight);
-    if ((c[kOffCamFrameSelector] & 0x02u) != 0u) {
+    uint8_t frame_sel = 0u;
+    if (safe_read_pod(cam_addr + kOffCamFrameSelector, frame_sel) && (frame_sel & 0x02u) != 0u) {
         write_slot(kOffCamSecFrameRight);
     }
 }
 
 void init_freecam_from_snapshot(void* cam, const uint8_t* dir)
 {
-    auto* c = static_cast<uint8_t*>(cam);
+    const uint64_t cam_addr = reinterpret_cast<uint64_t>(cam);
+    const uint64_t dir_addr = reinterpret_cast<uint64_t>(dir);
     Vec3 init_right{ 1.0f, 0.0f, 0.0f };
     Vec3 init_front{ 0.0f, 1.0f, 0.0f };
     Vec3 init_up{ 0.0f, 0.0f, 1.0f };
@@ -957,33 +1039,37 @@ void init_freecam_from_snapshot(void* cam, const uint8_t* dir)
 
     bool used_snapshot = false;
     if (dir) {
-        const auto* sr = reinterpret_cast<const float*>(dir + kOffDirectorCamRight);
-        const auto* sf = reinterpret_cast<const float*>(dir + kOffDirectorCamFront);
-        const auto* su = reinterpret_cast<const float*>(dir + kOffDirectorCamUp);
-        const auto* sp = reinterpret_cast<const float*>(dir + kOffDirectorCamPos);
-        Vec3 r{ sr[0], sr[1], sr[2] };
-        Vec3 f{ sf[0], sf[1], sf[2] };
-        Vec3 u{ su[0], su[1], su[2] };
-        Vec3 p{ sp[0], sp[1], sp[2] };
-        if (vec_finite(r) && vec_finite(f) && vec_finite(u) && vec_finite(p) &&
-            vec_len(f) > 0.5f && vec_len(r) > 0.5f) {
-            init_right = vec_normalize(r, init_right);
-            init_front = vec_normalize(f, init_front);
-            init_up    = vec_normalize(u, init_up);
-            anchor     = p;
-            used_snapshot = true;
+        float sr[4] = {}, sf[4] = {}, su[4] = {}, sp[4] = {};
+        if (safe_read_pod(dir_addr + kOffDirectorCamRight, sr) &&
+            safe_read_pod(dir_addr + kOffDirectorCamFront, sf) &&
+            safe_read_pod(dir_addr + kOffDirectorCamUp, su) &&
+            safe_read_pod(dir_addr + kOffDirectorCamPos, sp)) {
+            Vec3 r{ sr[0], sr[1], sr[2] };
+            Vec3 f{ sf[0], sf[1], sf[2] };
+            Vec3 u{ su[0], su[1], su[2] };
+            Vec3 p{ sp[0], sp[1], sp[2] };
+            if (vec_finite(r) && vec_finite(f) && vec_finite(u) && vec_finite(p) &&
+                vec_len(f) > 0.5f && vec_len(r) > 0.5f) {
+                init_right = vec_normalize(r, init_right);
+                init_front = vec_normalize(f, init_front);
+                init_up    = vec_normalize(u, init_up);
+                anchor     = p;
+                used_snapshot = true;
+            }
         }
     }
 
     if (!used_snapshot) {
-        const auto* cr = reinterpret_cast<const float*>(c + kOffCamFrameRight);
-        const auto* cf = reinterpret_cast<const float*>(c + kOffCamFrameFront);
-        const auto* cu = reinterpret_cast<const float*>(c + kOffCamFrameUp);
-        const auto* cp = reinterpret_cast<const float*>(c + kOffCamFramePos);
-        init_right = vec_normalize({ cr[0], cr[1], cr[2] }, init_right);
-        init_front = vec_normalize({ cf[0], cf[1], cf[2] }, init_front);
-        init_up    = vec_normalize({ cu[0], cu[1], cu[2] }, init_up);
-        anchor     = unpack_tile_pos(cp);
+        float cr[4] = {}, cf[4] = {}, cu[4] = {}, cp[4] = {};
+        if (safe_read_pod(cam_addr + kOffCamFrameRight, cr) &&
+            safe_read_pod(cam_addr + kOffCamFrameFront, cf) &&
+            safe_read_pod(cam_addr + kOffCamFrameUp, cu) &&
+            safe_read_pod(cam_addr + kOffCamFramePos, cp)) {
+            init_right = vec_normalize({ cr[0], cr[1], cr[2] }, init_right);
+            init_front = vec_normalize({ cf[0], cf[1], cf[2] }, init_front);
+            init_up    = vec_normalize({ cu[0], cu[1], cu[2] }, init_up);
+            anchor     = unpack_tile_pos(cp);
+        }
     }
 
     const float init_yaw   = std::atan2(-init_front.x, init_front.y);
@@ -1003,27 +1089,40 @@ void init_freecam_from_snapshot(void* cam, const uint8_t* dir)
     float ui_roll_deg = 0.0f;
     const bool ui_roll_ready = try_read_ui_roll_deg(dir, ui_roll_deg);
 
-    g_fc.active_cam         = cam;
+    float prev_orbit_yaw   = 0.0f;
+    float prev_orbit_pitch = 0.0f;
+    (void)safe_read_pod(cam_addr + kOffCamOrbitYaw, prev_orbit_yaw);
+    (void)safe_read_pod(cam_addr + kOffCamOrbitPitch, prev_orbit_pitch);
+
+    const float latched_ui_roll = ui_roll_ready ? ui_roll_deg : 0.0f;
+    {
+        std::lock_guard<std::mutex> lock(g_fc_roll_mutex);
+        g_fc.active_cam       = cam;
+        g_fc.init_ui_roll_deg = latched_ui_roll;
+        g_fc.ui_roll_latched  = ui_roll_ready;
+    }
     g_fc.anchor_pos         = anchor;
     g_fc.free_pos           = anchor;
     g_fc.vel_world          = {};
     g_fc.init_yaw           = init_yaw;
     g_fc.init_pitch         = init_pitch;
     g_fc.init_roll          = init_roll;
-    g_fc.init_ui_roll_deg   = ui_roll_ready ? ui_roll_deg : 0.0f;
-    g_fc.ui_roll_latched    = ui_roll_ready;
     g_fc.yaw                = init_yaw;
     g_fc.pitch              = init_pitch;
-    g_fc.prev_orbit_yaw     = *reinterpret_cast<const float*>(c + kOffCamOrbitYaw);
-    g_fc.prev_orbit_pitch   = *reinterpret_cast<const float*>(c + kOffCamOrbitPitch);
+    g_fc.prev_orbit_yaw     = prev_orbit_yaw;
+    g_fc.prev_orbit_pitch   = prev_orbit_pitch;
     g_fc.orbit_active_timer = 0.0f;
     g_fc.smooth_look_x      = 0.0f;
     g_fc.smooth_look_y      = 0.0f;
     g_fc.last_tick_qpc      = static_cast<uint64_t>(qpc.QuadPart);
     g_fc.reset_key_down     = false;
 
-    const float fov = *reinterpret_cast<const float*>(c + kOffCamFov);
-    const uint8_t cap435 = dir ? dir[kOffDirectorCapFlags] : 0u;
+    float fov = 0.0f;
+    (void)safe_read_pod(cam_addr + kOffCamFov, fov);
+    uint8_t cap435 = 0u;
+    if (dir) {
+        (void)safe_read_pod(dir_addr + kOffDirectorCapFlags, cap435);
+    }
     log_line(VISE_LOG_INFO, g_debug_log.load(std::memory_order_relaxed),
              "freecam latched (snapshot=%d): anchor=(%.2f, %.2f, %.2f) yaw=%.1fdeg pitch=%.1fdeg roll=%.1fdeg fov=%.1f radius=%.1fm cap435=0x%02X uiRollLatched=%d uiRoll=%.1fdeg",
              used_snapshot ? 1 : 0,
@@ -1035,41 +1134,74 @@ void init_freecam_from_snapshot(void* cam, const uint8_t* dir)
              static_cast<double>(g_free_cam_radius.load(std::memory_order_relaxed)),
              static_cast<unsigned>(cap435),
              ui_roll_ready ? 1 : 0,
-             static_cast<double>(g_fc.init_ui_roll_deg));
+             static_cast<double>(latched_ui_roll));
 }
 
 void __fastcall detour_photo_cam_update(void* cam)
 {
-    if (!g_orig_photo_cam_update)
+    ActiveHookScope hook_scope{};
+    const auto orig = std::atomic_ref<PhotoCamUpdateFn>(g_orig_photo_cam_update).load(std::memory_order_acquire);
+    if (!orig)
         return;
+
+    if (g_shutting_down.load(std::memory_order_acquire)) {
+        orig(cam);
+        return;
+    }
 
     // Normal on-foot gameplay Photo Mode: 100% untouched pass-through.
     if (!cam || !g_cutscene_session.load(std::memory_order_acquire) ||
         !g_enabled.load(std::memory_order_relaxed) ||
         !g_preserve_cutscene_pose.load(std::memory_order_relaxed)) {
-        if (cam && g_fc.active_cam == cam) {
-            if (g_fc.set_flag_0x04) {
-                *reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(cam) + kOffCamUpdateFlags) &= ~0x0004u;
+        bool was_our_cam = false;
+        bool had_set_flag = false;
+        {
+            std::lock_guard<std::mutex> lock(g_fc_roll_mutex);
+            if (cam && g_fc.active_cam == cam) {
+                was_our_cam  = true;
+                had_set_flag = g_fc.set_flag_0x04;
+            }
+        }
+        if (was_our_cam) {
+            if (had_set_flag) {
+                const uint64_t cam_addr = reinterpret_cast<uint64_t>(cam);
+                uint16_t upd_flags = 0u;
+                if (safe_read_pod(cam_addr + kOffCamUpdateFlags, upd_flags)) {
+                    upd_flags = static_cast<uint16_t>(upd_flags & ~0x0004u);
+                    (void)safe_write_pod(cam_addr + kOffCamUpdateFlags, upd_flags);
+                }
             }
             reset_freecam_state();
         }
-        g_orig_photo_cam_update(cam);
+        orig(cam);
         return;
     }
 
     auto* c = static_cast<uint8_t*>(cam);
     auto* d = static_cast<uint8_t*>(get_live_photo_dir());
+    const uint64_t cam_addr = reinterpret_cast<uint64_t>(c);
+    const uint64_t dir_addr = reinterpret_cast<uint64_t>(d);
 
     // Suppress distant-player-ped collision pull-in / spherecast / orbit rewind in 0x03222D50
     // while keeping native Photo Mode UI FOV, DOF/Aperture/Focus, Roll, Filters & Capture intact.
-    auto* upd_flags = reinterpret_cast<uint16_t*>(c + kOffCamUpdateFlags);
-    const bool had_flag_0x04 = (*upd_flags & 0x0004u) != 0u;
-    *upd_flags |= 0x0004u;
+    uint16_t upd_flags = 0u;
+    bool had_flag_0x04 = true;
+    if (safe_read_pod(cam_addr + kOffCamUpdateFlags, upd_flags)) {
+        had_flag_0x04 = (upd_flags & 0x0004u) != 0u;
+        const uint16_t patched_flags = static_cast<uint16_t>(upd_flags | 0x0004u);
+        (void)safe_write_pod(cam_addr + kOffCamUpdateFlags, patched_flags);
+    }
 
-    g_orig_photo_cam_update(cam);
+    orig(cam);
 
-    if (g_fc.active_cam != cam) {
+    void* cur_active_cam = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_fc_roll_mutex);
+        cur_active_cam = g_fc.active_cam;
+    }
+    if (cur_active_cam != cam) {
         init_freecam_from_snapshot(cam, d);
+        std::lock_guard<std::mutex> lock(g_fc_roll_mutex);
         g_fc.set_flag_0x04 = !had_flag_0x04;
     }
 
@@ -1105,7 +1237,8 @@ void __fastcall detour_photo_cam_update(void* cam)
 
     if (pad_ok) {
         resolve_xinput();
-        if (g_xinput_get_state) {
+        const auto xinput_fn = std::atomic_ref<XInputGetStateFn>(g_xinput_get_state).load(std::memory_order_acquire);
+        if (xinput_fn) {
             auto norm_stick = [](int16_t v) -> float {
                 const float f = std::clamp(static_cast<float>(v) / 32767.0f, -1.0f, 1.0f);
                 const float a = std::fabs(f);
@@ -1125,7 +1258,7 @@ void __fastcall detour_photo_cam_update(void* cam)
 
             for (uint32_t slot = 0u; slot < 4u; ++slot) {
                 XInputState pad{};
-                if (g_xinput_get_state(slot, &pad) != 0u)
+                if (xinput_fn(slot, &pad) != 0u)
                     continue;
                 move_right += norm_stick(pad.Gamepad.sThumbLX);
                 move_up    += norm_stick(pad.Gamepad.sThumbLY);
@@ -1157,9 +1290,11 @@ void __fastcall detour_photo_cam_update(void* cam)
     //    (automatically respects native Photo Mode sensitivity, inversion, deadzone, and mouse/pad look),
     //    with hysteresis-gated XInput Right Stick fallback + always-on Arrow-Key fallback.
     bool orbit_moved = false;
-    const float orbit_yaw   = *reinterpret_cast<const float*>(c + kOffCamOrbitYaw);
-    const float orbit_pitch = *reinterpret_cast<const float*>(c + kOffCamOrbitPitch);
-    if (std::isfinite(orbit_yaw) && std::isfinite(orbit_pitch)) {
+    float orbit_yaw   = 0.0f;
+    float orbit_pitch = 0.0f;
+    if (safe_read_pod(cam_addr + kOffCamOrbitYaw, orbit_yaw) &&
+        safe_read_pod(cam_addr + kOffCamOrbitPitch, orbit_pitch) &&
+        std::isfinite(orbit_yaw) && std::isfinite(orbit_pitch)) {
         const float dyaw   = wrap_pi(orbit_yaw - g_fc.prev_orbit_yaw);
         const float dpitch = orbit_pitch - g_fc.prev_orbit_pitch;
         // Guard against sudden discontinuities (e.g., native Reset Camera jump).
@@ -1206,7 +1341,9 @@ void __fastcall detour_photo_cam_update(void* cam)
     const bool kb_reset_down = fg && ((GetAsyncKeyState('R') & 0x8000) != 0);
     const bool kb_reset_edge = kb_reset_down && !g_fc.reset_key_down;
     g_fc.reset_key_down = kb_reset_down;
-    const bool native_reset = d != nullptr && ((d[kOffDirectorLockFlags] & 0x08u) != 0u);
+    uint8_t lock436 = 0u;
+    const bool native_reset = d != nullptr && safe_read_pod(dir_addr + kOffDirectorLockFlags, lock436) &&
+                              ((lock436 & 0x08u) != 0u);
     if (kb_reset_edge || native_reset) {
         g_fc.free_pos           = g_fc.anchor_pos;
         g_fc.vel_world          = {};
@@ -1222,6 +1359,7 @@ void __fastcall detour_photo_cam_update(void* cam)
     float ui_roll_delta_rad = 0.0f;
     float cur_ui_roll_deg   = 0.0f;
     if (try_read_ui_roll_deg(d, cur_ui_roll_deg)) {
+        std::lock_guard<std::mutex> lock(g_fc_roll_mutex);
         if (!g_fc.ui_roll_latched) {
             g_fc.init_ui_roll_deg = cur_ui_roll_deg;
             g_fc.ui_roll_latched  = true;
@@ -1271,7 +1409,7 @@ void __fastcall detour_photo_cam_update(void* cam)
         return;
     }
     write_cam_frame(c, right, front, up, g_fc.free_pos);
-    ++g_freecam_frames;
+    g_freecam_frames.fetch_add(1u, std::memory_order_relaxed);
 }
 
 // ---- Hook 3: camPhotoModeSettingsBehavior::OnActivate (RVA 0x0425CBA0) ------------------------
@@ -1280,10 +1418,17 @@ void __fastcall detour_photo_cam_update(void* cam)
 
 void __fastcall detour_settings_on_activate(void* beh)
 {
-    if (!g_orig_settings_activate)
+    ActiveHookScope hook_scope{};
+    const auto orig = std::atomic_ref<SettingsOnActivateFn>(g_orig_settings_activate).load(std::memory_order_acquire);
+    if (!orig)
         return;
 
-    g_orig_settings_activate(beh);
+    if (g_shutting_down.load(std::memory_order_acquire)) {
+        orig(beh);
+        return;
+    }
+
+    orig(beh);
 
     void* live_dir = get_live_photo_dir();
     if (!beh || !live_dir || !g_cutscene_session.load(std::memory_order_acquire) ||
@@ -1292,42 +1437,45 @@ void __fastcall detour_settings_on_activate(void* beh)
         return;
     }
 
-    auto* b = static_cast<uint8_t*>(beh);
+    const uint64_t beh_addr = reinterpret_cast<uint64_t>(beh);
+    const uint64_t dir_addr = reinterpret_cast<uint64_t>(live_dir);
     auto* d = static_cast<uint8_t*>(live_dir);
 
-    auto* beh_max_fov = reinterpret_cast<float*>(b + kOffBehMaxFov);
-    auto* dir_min_fov = reinterpret_cast<float*>(d + kOffDirectorMinFov);
-    auto* dir_max_fov = reinterpret_cast<float*>(d + kOffDirectorMaxFov);
-    auto* param_fov   = reinterpret_cast<float*>(d + kOffDirectorParams + 4u * sizeof(float));
-    auto* blend_fov   = reinterpret_cast<float*>(d + kOffDirectorBlendParams + 4u * sizeof(float));
-
-    const float init_fov = *beh_max_fov;
-    const float min_fov  = *dir_min_fov;
+    float init_fov = 0.0f;
+    float min_fov  = 0.0f;
     const float target_max = g_min_wide_fov_deg.load(std::memory_order_relaxed);
 
-    if (std::isfinite(init_fov) && std::isfinite(min_fov) &&
+    if (safe_read_pod(beh_addr + kOffBehMaxFov, init_fov) &&
+        safe_read_pod(dir_addr + kOffDirectorMinFov, min_fov) &&
+        std::isfinite(init_fov) && std::isfinite(min_fov) &&
         init_fov > min_fov && init_fov < target_max && target_max <= 120.0f) {
-        *beh_max_fov = target_max;
-        *dir_max_fov = target_max;
         const float norm = std::clamp((init_fov - min_fov) / (target_max - min_fov), 0.0f, 1.0f);
-        *param_fov = norm;
-        *blend_fov = norm;
+        (void)safe_write_pod(beh_addr + kOffBehMaxFov, target_max);
+        (void)safe_write_pod(dir_addr + kOffDirectorMaxFov, target_max);
+        (void)safe_write_pod(dir_addr + kOffDirectorParams + 4u * sizeof(float), norm);
+        (void)safe_write_pod(dir_addr + kOffDirectorBlendParams + 4u * sizeof(float), norm);
     }
 
     // Re-latch UI Roll baseline right after OnActivate populates [dir + 0x3A4] & sets [dir + 0x435] |= 0x08.
-    if (g_fc.active_cam != nullptr) {
-        float ui_roll_deg = 0.0f;
-        if (try_read_ui_roll_deg(d, ui_roll_deg)) {
-            g_fc.init_ui_roll_deg = ui_roll_deg;
-            g_fc.ui_roll_latched  = true;
-        } else {
-            g_fc.ui_roll_latched = false;
+    float ui_roll_deg = 0.0f;
+    const bool have_ui_roll = try_read_ui_roll_deg(d, ui_roll_deg);
+    {
+        std::lock_guard<std::mutex> lock(g_fc_roll_mutex);
+        if (g_fc.active_cam != nullptr) {
+            if (have_ui_roll) {
+                g_fc.init_ui_roll_deg = ui_roll_deg;
+                g_fc.ui_roll_latched  = true;
+            } else {
+                g_fc.ui_roll_latched = false;
+            }
         }
     }
 }
 
 void rollback_registrations()
 {
+    g_shutting_down.store(true, std::memory_order_release);
+
     auto unhook = [](vise_handle_t& h) {
         if (vise_handle_valid(h)) {
             g_host.unregister_hook(h);
@@ -1338,19 +1486,28 @@ void rollback_registrations()
     unhook(g_hook_photo_cam_update);
     unhook(g_hook_update_state);
 
-    g_orig_settings_activate = nullptr;
-    g_orig_photo_cam_update  = nullptr;
-    g_orig_update_state      = nullptr;
-    g_xinput_get_state       = nullptr;
-    g_xinput_resolve_tried   = false;
-    g_photo_dir              = nullptr;
+    // Brief grace period to close prologue-preemption window, then bounded quiesce (~100 ms max).
+    Sleep(2);
+    for (int i = 0; i < 100 && g_hook_in_flight.load(std::memory_order_acquire) != 0u; ++i) {
+        Sleep(1);
+    }
+
     g_cutscene_session.store(false, std::memory_order_release);
-    g_unlocked_this_entry    = false;
-    g_logged_cam_this_entry  = false;
-    g_logged_disabled_notice = false;
-    reset_freecam_state();
-    g_image_base             = 0;
-    g_image_size             = 0;
+    g_photo_dir.store(nullptr, std::memory_order_release);
+
+    if (g_hook_in_flight.load(std::memory_order_acquire) == 0u) {
+        std::atomic_ref<SettingsOnActivateFn>(g_orig_settings_activate).store(nullptr, std::memory_order_release);
+        std::atomic_ref<PhotoCamUpdateFn>(g_orig_photo_cam_update).store(nullptr, std::memory_order_release);
+        std::atomic_ref<UpdateStateFn>(g_orig_update_state).store(nullptr, std::memory_order_release);
+        std::atomic_ref<XInputGetStateFn>(g_xinput_get_state).store(nullptr, std::memory_order_release);
+        g_xinput_resolve_tried.store(false, std::memory_order_release);
+        g_unlocked_this_entry    = false;
+        g_logged_cam_this_entry  = false;
+        g_logged_disabled_notice = false;
+        reset_freecam_state();
+        g_image_base.store(0u, std::memory_order_release);
+        g_image_size.store(0u, std::memory_order_release);
+    }
 }
 
 } // namespace
@@ -1404,8 +1561,9 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         return VISE_OK;
     }
 
-    g_image_base = img.base_address;
-    g_image_size = img.image_size;
+    g_image_base.store(img.base_address, std::memory_order_release);
+    g_image_size.store(img.image_size, std::memory_order_release);
+    g_shutting_down.store(false, std::memory_order_release);
 
     // Verify all binary signatures before installing any hook (fail-closed on any mismatch).
     const bool sigs_ok =
@@ -1422,9 +1580,9 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         return VISE_OK;
     }
 
-    if (!is_readable_range(g_image_base + kRvaPhotoModeDirectorPtr, sizeof(void*)) ||
-        !is_readable_range(g_image_base + kRvaActiveDirectorPtr, sizeof(void*)) ||
-        !is_readable_range(g_image_base + kRvaPhotoModeFlags, sizeof(uint8_t))) {
+    if (!is_readable_range(img.base_address + kRvaPhotoModeDirectorPtr, sizeof(void*)) ||
+        !is_readable_range(img.base_address + kRvaActiveDirectorPtr, sizeof(void*)) ||
+        !is_readable_range(img.base_address + kRvaPhotoModeFlags, sizeof(uint8_t))) {
         log_line(VISE_LOG_WARN, true, "global camera data RVAs unreadable — staying inert");
         rollback_registrations();
         return VISE_OK;
@@ -1456,7 +1614,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
              kRvaUpdateState, g_hook_update_state.id,
              kRvaPhotoCamUpdate, g_hook_photo_cam_update.id,
              kRvaSettingsOnActivate, g_hook_settings_activate.id,
-             g_image_base);
+             img.base_address);
     return VISE_OK;
 }
 
@@ -1469,17 +1627,19 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
                            vise_handle_valid(g_hook_photo_cam_update) ||
                            vise_handle_valid(g_hook_settings_activate);
 
-    rollback_registrations();
-
     if (had_hooks) {
         log_line(VISE_LOG_INFO, true,
-                 "shutdown: cleanly unregistered all 3 hooks (total_unlocks=%llu freecam_frames=%llu)",
-                 static_cast<unsigned long long>(g_unlock_count),
-                 static_cast<unsigned long long>(g_freecam_frames));
+                 "shutdown: unregistering all 3 hooks (total_unlocks=%llu freecam_frames=%llu)",
+                 static_cast<unsigned long long>(g_unlock_count.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_freecam_frames.load(std::memory_order_relaxed)));
     } else {
         log_line(VISE_LOG_INFO, true, "shutdown: inert (no active hooks)");
     }
 
-    g_host = vise::Host(nullptr);
+    rollback_registrations();
+
+    if (g_hook_in_flight.load(std::memory_order_acquire) == 0u) {
+        g_host = vise::Host(nullptr);
+    }
     close_log_file();
 }

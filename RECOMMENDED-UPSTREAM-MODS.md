@@ -21,7 +21,7 @@ These mods and runtimes are maintained by their original authors and are **not**
 ## 2. ExtendedShops by `iMex6K` *(Optional)*
 
 - **Official repo:** <https://github.com/iMex6K/ExtendedShops>
-- **Recommended tested version:** `v1.1.2` *(note: upstream `v1.2.1` currently has a boot-time `COULDN'T LOAD` save regression tracked in `iMex6K/ExtendedShops#668` — stay on `v1.1.2` until upstream fixes it, and prefer the official `.zip` over `.exe`)*
+- **Recommended tested version:** `v1.1.2` *(note: upstream `v1.2.1` adds a ~40s cold-start stall + 3× `COULDN'T LOAD` boot save error tracked in `iMex6K/ExtendedShops#668`; `v1.1.2` avoids the stall and reduces it to at most a single quick confirm on autosave boot. Prefer the official `.zip` over `.exe`.)*
 - **What it does:** Unlocks expanded clothing, NPC/locked styles, and barber/wardrobe shop items in-game.
 - **Recommended config (`bin/plugins/ExtendedShops.ini`):**
   - For clean Modmee coexistence with **zero** HUD cards/toasts on `v1.1.2`: set `other_look_mods=0`, `redress_after_load=0`, `body_fit=0`, and under `[Developer]` set `companion_look=0` (in `v1.1.2`, `other_look_mods=1` posts a HUD logo card that bypasses `notifications=0`).

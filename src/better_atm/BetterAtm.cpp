@@ -47,6 +47,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
@@ -57,6 +58,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -223,8 +225,8 @@ GetItemMaxCountFn   g_get_item_max_count        = nullptr;
 HudScreenVisibleFn  g_hud_screen_visible        = nullptr;
 XInputGetStateFn    g_xinput_get_state          = nullptr;
 
-uint64_t g_image_base = 0;
-uint64_t g_image_size = 0;
+std::atomic<uint64_t> g_image_base{0u};
+std::atomic<uint64_t> g_image_size{0u};
 
 struct Config {
     std::atomic<bool>     enabled{true};
@@ -243,9 +245,22 @@ struct Config {
 Config g_cfg{};
 
 // Live gameplay & dynamic inventory cap state.
-std::atomic<bool>    g_shutting_down{false};
-std::atomic<bool>    g_in_cutscene{false};
-std::atomic<bool>    g_in_loading{false};
+std::atomic<bool>     g_shutting_down{false};
+std::atomic<uint32_t> g_hook_in_flight{0u};
+std::atomic<uint32_t> g_tick_in_flight{0u};
+
+struct ActiveHookScope {
+    ActiveHookScope() noexcept  { g_hook_in_flight.fetch_add(1u, std::memory_order_acq_rel); }
+    ~ActiveHookScope() noexcept { g_hook_in_flight.fetch_sub(1u, std::memory_order_release); }
+};
+
+struct ActiveTickScope {
+    ActiveTickScope() noexcept  { g_tick_in_flight.fetch_add(1u, std::memory_order_acq_rel); }
+    ~ActiveTickScope() noexcept { g_tick_in_flight.fetch_sub(1u, std::memory_order_release); }
+};
+
+std::atomic<bool>    g_in_cutscene{true};
+std::atomic<bool>    g_in_loading{true};
 std::atomic<bool>    g_atm_screen_active{false};
 std::atomic<int64_t> g_cash_balance{0};
 std::atomic<int64_t> g_bank_balance{0};
@@ -370,7 +385,7 @@ void log_line(vise_log_level_t level, bool mirror_to_host, const char* fmt, ...)
         }
     }
 
-    if (mirror_to_host && g_host) {
+    if (mirror_to_host && !g_shutting_down.load(std::memory_order_acquire) && g_host) {
         std::string prefixed = "[BetterAtm] ";
         prefixed += body;
         g_host.log(level, prefixed);
@@ -493,11 +508,13 @@ bool safe_write_pod(uint64_t addr, const T& val) noexcept
 
 bool verify_signature(const char* name, uint64_t rva, std::span<const uint8_t> expected)
 {
-    if (rva >= g_image_size || expected.size() > g_image_size - rva) {
+    const uint64_t img_base = g_image_base.load(std::memory_order_acquire);
+    const uint64_t img_size = g_image_size.load(std::memory_order_acquire);
+    if (rva >= img_size || expected.size() > img_size - rva) {
         log_line(VISE_LOG_WARN, true, "signature check failed: %s RVA 0x%llX out of image range", name, rva);
         return false;
     }
-    const uint64_t addr = g_image_base + rva;
+    const uint64_t addr = img_base + rva;
     if (!is_readable_range(addr, expected.size())) {
         log_line(VISE_LOG_WARN, true, "signature check failed: %s @ 0x%llX unreadable", name, addr);
         return false;
@@ -545,7 +562,7 @@ bool is_gamepad_allowed()
 
 void resolve_xinput()
 {
-    if (g_xinput_get_state || g_xinput_resolve_tried)
+    if (std::atomic_ref<XInputGetStateFn>(g_xinput_get_state).load(std::memory_order_acquire) || g_xinput_resolve_tried)
         return;
     g_xinput_resolve_tried = true;
 
@@ -563,9 +580,11 @@ void resolve_xinput()
             HMODULE h = LoadLibraryW(full.c_str());
             if (h) {
                 if (FARPROC p = GetProcAddress(h, "XInputGetState")) {
-                    g_xinput_get_state = reinterpret_cast<XInputGetStateFn>(p);
+                    std::atomic_ref<XInputGetStateFn>(g_xinput_get_state).store(
+                        reinterpret_cast<XInputGetStateFn>(p), std::memory_order_release);
                     return;
                 }
+                FreeLibrary(h);
             }
         }
     }
@@ -575,10 +594,11 @@ bool is_left_input_held()
 {
     if (is_gamepad_allowed()) {
         resolve_xinput();
-        if (g_xinput_get_state) {
+        const auto xinput_fn = std::atomic_ref<XInputGetStateFn>(g_xinput_get_state).load(std::memory_order_acquire);
+        if (xinput_fn) {
             for (uint32_t slot = 0u; slot < 4u; ++slot) {
                 XInputState pad{};
-                if (g_xinput_get_state(slot, &pad) != 0u)
+                if (xinput_fn(slot, &pad) != 0u)
                     continue;
                 if ((pad.Gamepad.wButtons & kPadDpadLeft) != 0u || pad.Gamepad.sThumbLX <= -18000)
                     return true;
@@ -596,10 +616,12 @@ bool is_left_input_held()
 
 bool is_hud_screen_visible(uint32_t screen_hash)
 {
-    if (g_shutting_down.load(std::memory_order_acquire) || !g_hud_screen_visible || g_image_base == 0)
+    const auto hud_vis_fn = std::atomic_ref<HudScreenVisibleFn>(g_hud_screen_visible).load(std::memory_order_acquire);
+    const uint64_t img_base = g_image_base.load(std::memory_order_acquire);
+    if (g_shutting_down.load(std::memory_order_acquire) || !hud_vis_fn || img_base == 0u)
         return false;
     const uint8_t* hud_mgr = nullptr;
-    if (!safe_read_pod(g_image_base + kRvaHudMgrPtr, hud_mgr) || !hud_mgr)
+    if (!safe_read_pod(img_base + kRvaHudMgrPtr, hud_mgr) || !hud_mgr)
         return false;
     const uint64_t hm_addr = reinterpret_cast<uint64_t>(hud_mgr);
     const void* entries = nullptr;
@@ -609,7 +631,12 @@ bool is_hud_screen_visible(uint32_t screen_hash)
         !entries || count == 0u || count > 2048u) {
         return false;
     }
-    return g_hud_screen_visible(entries, count, screen_hash) != 0u;
+    constexpr size_t kHudScreenEntrySize = 16u;
+    if (!is_canonical_user_addr(reinterpret_cast<uint64_t>(entries),
+                                static_cast<size_t>(count) * kHudScreenEntrySize)) {
+        return false;
+    }
+    return hud_vis_fn(entries, count, screen_hash) != 0u;
 }
 
 // Authoritative ATM HUD screen check (0x81B00DFB, HudScreenVisible state == 2 visible).
@@ -620,14 +647,17 @@ bool is_atm_hud_screen_active()
 
 bool is_alert_screen_active()
 {
-    if (g_image_base == 0)
+    const uint64_t img_base = g_image_base.load(std::memory_order_acquire);
+    if (img_base == 0u)
         return true;
     const uint8_t* alert_mgr = nullptr;
-    if (!safe_read_pod(g_image_base + kRvaAlertScreenMgrPtr, alert_mgr) || !alert_mgr)
+    if (!safe_read_pod(img_base + kRvaAlertScreenMgrPtr, alert_mgr))
+        return true;
+    if (!alert_mgr)
         return false;
     uint32_t active = 0u;
     if (!safe_read_pod(reinterpret_cast<uint64_t>(alert_mgr) + kOffAlertScreenActive, active))
-        return false;
+        return true;
     return active != 0u;
 }
 
@@ -638,11 +668,12 @@ bool is_hard_blocked_state()
         is_alert_screen_active()) {
         return true;
     }
-    if (g_image_base != 0) {
-        const uint8_t photo_flags = *reinterpret_cast<const uint8_t*>(g_image_base + kRvaPhotoModeFlags);
-        if ((photo_flags & 0x20u) != 0u)
-            return true;
-    }
+    const uint64_t img_base = g_image_base.load(std::memory_order_acquire);
+    if (img_base == 0u)
+        return true;
+    uint8_t photo_flags = 0u;
+    if (!safe_read_pod(img_base + kRvaPhotoModeFlags, photo_flags) || (photo_flags & 0x20u) != 0u)
+        return true;
     return is_hud_screen_visible(kHashPauseMenu) ||
            is_hud_screen_visible(kHashMapScreen) ||
            is_hud_screen_visible(kHashPhotoModeScreen) ||
@@ -735,11 +766,14 @@ bool write_typed_int(void* ptr, uint8_t field_type_enum, int64_t val)
 bool reflect_script_field(void* field_ptr, void*& out_obj_start, void*& out_owner_type,
                           ReflectedField& out_field, std::vector<ReflectedField>* out_int_siblings)
 {
-    if (!g_gc_find_obj || !field_ptr || g_image_base == 0)
+    const auto gc_find_obj = std::atomic_ref<GcFindObjFn>(g_gc_find_obj).load(std::memory_order_acquire);
+    const uint64_t img_base = g_image_base.load(std::memory_order_acquire);
+    const uint64_t img_size = g_image_size.load(std::memory_order_acquire);
+    if (!gc_find_obj || !field_ptr || img_base == 0u || img_size == 0u)
         return false;
 
     uint8_t found = 0u;
-    void* obj_start = g_gc_find_obj(field_ptr, &found);
+    void* obj_start = gc_find_obj(field_ptr, &found);
     if (found == 0u || !obj_start)
         return false;
 
@@ -755,13 +789,16 @@ bool reflect_script_field(void* field_ptr, void*& out_obj_start, void*& out_owne
     const uint64_t target_off = field_addr - obj_addr - 8u;
 
     void* reg = nullptr;
-    if (!safe_read_pod(g_image_base + kRvaScriptDbTypeRegistry, reg) || !reg)
+    if (!safe_read_pod(img_base + kRvaScriptDbTypeRegistry, reg) || !reg)
         return false;
     void* const* vtbl = nullptr;
     if (!safe_read_pod(reinterpret_cast<uint64_t>(reg), vtbl) || !vtbl)
         return false;
     void* lookup_ptr = nullptr;
     if (!safe_read_pod(reinterpret_cast<uint64_t>(vtbl) + 6u * sizeof(void*), lookup_ptr) || !lookup_ptr)
+        return false;
+    const uint64_t lookup_addr = reinterpret_cast<uint64_t>(lookup_ptr);
+    if (lookup_addr < img_base || (lookup_addr - img_base) >= img_size)
         return false;
     const auto lookup_type = reinterpret_cast<LookupTypeFn>(lookup_ptr);
 
@@ -795,7 +832,8 @@ bool reflect_script_field(void* field_ptr, void*& out_obj_start, void*& out_owne
                             if (!safe_read_pod(slot_addr + 0x00u, rf.field_hash) ||
                                 !safe_read_pod(slot_addr + 0x10u, rf.field_offset) ||
                                 !safe_read_pod(slot_addr + 0x1Eu, rf.field_type_enum) ||
-                                !safe_read_pod(slot_addr + 0x1Fu, rf.byte_size)) {
+                                !safe_read_pod(slot_addr + 0x1Fu, rf.byte_size) ||
+                                rf.field_offset > 0x4000u) {
                                 continue;
                             }
                             if (rf.field_offset == target_off && !matched_target) {
@@ -837,22 +875,26 @@ struct LiveCaps {
 LiveCaps query_live_caps_now(void* inv_override = nullptr)
 {
     LiveCaps out{};
-    if (!g_get_currency_qty)
+    const auto get_currency_qty   = std::atomic_ref<GetCurrencyQtyFn>(g_get_currency_qty).load(std::memory_order_acquire);
+    const auto get_player_inv     = std::atomic_ref<GetPlayerInvFn>(g_get_player_inv).load(std::memory_order_acquire);
+    const auto get_slot_def       = std::atomic_ref<GetSlotDefFn>(g_get_slot_def).load(std::memory_order_acquire);
+    const auto get_item_max_count = std::atomic_ref<GetItemMaxCountFn>(g_get_item_max_count).load(std::memory_order_acquire);
+    if (!get_currency_qty)
         return out;
 
-    void* inv = inv_override ? inv_override : (g_get_player_inv ? g_get_player_inv() : nullptr);
+    void* inv = inv_override ? inv_override : (get_player_inv ? get_player_inv() : nullptr);
     if (!inv)
         return out;
 
-    out.cash = std::max<int64_t>(0, g_get_currency_qty(inv, kHashCurrencyCash, kHashSlotCash));
-    out.bank = std::max<int64_t>(0, g_get_currency_qty(inv, kHashCurrencyCash, kHashSlotBank));
+    out.cash = std::max<int64_t>(0, get_currency_qty(inv, kHashCurrencyCash, kHashSlotCash));
+    out.bank = std::max<int64_t>(0, get_currency_qty(inv, kHashCurrencyCash, kHashSlotBank));
 
-    if (g_get_slot_def && g_get_item_max_count) {
-        if (void* bank_def = g_get_slot_def(kHashSlotBank)) {
-            out.bank_cap = std::max<int64_t>(0, g_get_item_max_count(inv, kHashCurrencyCash, bank_def));
+    if (get_slot_def && get_item_max_count) {
+        if (void* bank_def = get_slot_def(kHashSlotBank)) {
+            out.bank_cap = std::max<int64_t>(0, get_item_max_count(inv, kHashCurrencyCash, bank_def));
         }
-        if (void* cash_def = g_get_slot_def(kHashSlotCash)) {
-            out.wallet_cap = std::max<int64_t>(0, g_get_item_max_count(inv, kHashCurrencyCash, cash_def));
+        if (void* cash_def = get_slot_def(kHashSlotCash)) {
+            out.wallet_cap = std::max<int64_t>(0, get_item_max_count(inv, kHashCurrencyCash, cash_def));
         }
     }
 
@@ -1004,10 +1046,12 @@ void reset_all_caches_on_transition(const char* reason)
 
 void refresh_balances_main_thread()
 {
-    if (!g_get_player_inv || !g_get_currency_qty)
+    const auto get_player_inv   = std::atomic_ref<GetPlayerInvFn>(g_get_player_inv).load(std::memory_order_acquire);
+    const auto get_currency_qty = std::atomic_ref<GetCurrencyQtyFn>(g_get_currency_qty).load(std::memory_order_acquire);
+    if (!get_player_inv || !get_currency_qty)
         return;
 
-    void* inv = g_get_player_inv();
+    void* inv = get_player_inv();
     if (!inv) {
         if (g_last_inv_ptr != nullptr) {
             reset_all_caches_on_transition("player_inv_null");
@@ -1059,15 +1103,22 @@ void refresh_balances_main_thread()
 
 void __fastcall detour_ui_notify_field(void* field_ptr)
 {
-    if (!g_orig_ui_notify_field)
+    ActiveHookScope hook_scope;
+    const auto orig_fn = std::atomic_ref<UiNotifyFieldFn>(g_orig_ui_notify_field).load(std::memory_order_acquire);
+    if (!orig_fn)
         return;
+
+    if (g_shutting_down.load(std::memory_order_acquire)) {
+        orig_fn(field_ptr);
+        return;
+    }
 
     // Rule 1: Strict ATM-screen-only gate — 100% pass-through during normal freeroam gameplay!
     if (!field_ptr ||
         !g_cfg.enabled.load(std::memory_order_relaxed) ||
         !is_atm_hud_screen_active() ||
         is_hard_blocked_state()) {
-        g_orig_ui_notify_field(field_ptr);
+        orig_fn(field_ptr);
         return;
     }
 
@@ -1076,20 +1127,20 @@ void __fastcall detour_ui_notify_field(void* field_ptr)
     ReflectedField rf{};
     std::vector<ReflectedField> int_siblings;
     if (!reflect_script_field(field_ptr, obj_start, owner_type, rf, &int_siblings)) {
-        g_orig_ui_notify_field(field_ptr);
+        orig_fn(field_ptr);
         return;
     }
 
     // Rule 2 & Bug 1 fix: ONLY accept true integer fields (int32/uint32/int64/uint64).
     // Strictly rejects bool (0x00), int8/uint8, float, string, struct — eliminating 65792 clobbering.
     if (!is_supported_int_type(rf.field_type_enum)) {
-        g_orig_ui_notify_field(field_ptr);
+        orig_fn(field_ptr);
         return;
     }
 
     int64_t cur_val = 0;
     if (!read_typed_int(field_ptr, rf.field_type_enum, cur_val)) {
-        g_orig_ui_notify_field(field_ptr);
+        orig_fn(field_ptr);
         return;
     }
 
@@ -1098,7 +1149,7 @@ void __fastcall detour_ui_notify_field(void* field_ptr)
         caps = read_cached_caps();
     }
     if (!caps.valid) {
-        g_orig_ui_notify_field(field_ptr);
+        orig_fn(field_ptr);
         return;
     }
 
@@ -1152,160 +1203,158 @@ void __fastcall detour_ui_notify_field(void* field_ptr)
         }
         const int64_t effective_cap = compute_effective_stepper_cap(caps, g_session.vm_native_max);
 
-        if (effective_cap <= 0 || cur_val < 0 || cur_val > std::max(caps.cash, caps.bank)) {
-            g_orig_ui_notify_field(field_ptr);
-            return;
-        }
-
-        // Case A: Field is not yet latched as the active ATM stepper.
-        if (g_session.latched_field_ptr != field_ptr) {
-            ObservedField* slot = nullptr;
-            ObservedField* oldest = &g_session.observed[0];
-            for (auto& o : g_session.observed) {
-                if (o.field_ptr == field_ptr) {
-                    slot = &o;
-                    break;
+        // CRITICAL: Never invoke orig_fn(field_ptr) while holding g_stepper_mutex (prevents nested self-deadlock).
+        if (effective_cap > 0 && cur_val >= 0 && cur_val <= std::max(caps.cash, caps.bank)) {
+            // Case A: Field is not yet latched as the active ATM stepper.
+            if (g_session.latched_field_ptr != field_ptr) {
+                ObservedField* slot = nullptr;
+                ObservedField* oldest = &g_session.observed[0];
+                for (auto& o : g_session.observed) {
+                    if (o.field_ptr == field_ptr) {
+                        slot = &o;
+                        break;
+                    }
+                    if (o.field_ptr == nullptr || o.last_ms < oldest->last_ms) {
+                        oldest = &o;
+                    }
                 }
-                if (o.field_ptr == nullptr || o.last_ms < oldest->last_ms) {
-                    oldest = &o;
-                }
-            }
 
-            if (!slot) {
-                // First observation: record baseline and pass through untouched.
-                *oldest = ObservedField{ field_ptr, obj_start, rf.field_hash, rf.field_offset, rf.field_type_enum, cur_val, now };
-                // Also support instant latch if initial value already jumped from 0 -> 1..100 on first notify.
-                if (cur_val >= 1 && cur_val <= 100 && cur_val != caps.cash && cur_val != caps.bank && cur_val <= effective_cap) {
-                    const int64_t next = quantize_step_amount(0, +1, min_step, effective_cap);
-                    if (write_typed_int(field_ptr, rf.field_type_enum, next)) {
-                        g_session.latched_field_ptr  = field_ptr;
-                        g_session.latched_field_hash = rf.field_hash;
-                        g_session.latched_field_off  = rf.field_offset;
-                        g_session.latched_field_type = rf.field_type_enum;
-                        g_session.backing_mode       = BackingMode::Unknown;
-                        g_session.desired_amount     = next;
-                        g_session.last_raw           = cur_val;
-                        g_session.last_out           = next;
-                        g_session.last_dir           = +1;
-                        g_session.hold_start_ms      = now;
-                        g_session.last_step_ms       = now;
-                        const uint64_t qn = g_stepper_quantized.fetch_add(1u, std::memory_order_relaxed) + 1u;
-                        log_line(VISE_LOG_INFO, g_cfg.debug_log.load(std::memory_order_relaxed),
-                                 "stepper latched #%llu (hash=0x%08X off=0x%llX type=0x%02X): raw=$%lld -> calm=$%lld (cap=$%lld)",
-                                 static_cast<unsigned long long>(qn), rf.field_hash,
-                                 static_cast<unsigned long long>(rf.field_offset),
-                                 static_cast<unsigned>(rf.field_type_enum),
-                                 static_cast<long long>(cur_val), static_cast<long long>(next),
-                                 static_cast<long long>(effective_cap));
+                if (!slot) {
+                    // First observation: record baseline and pass through untouched.
+                    *oldest = ObservedField{ field_ptr, obj_start, rf.field_hash, rf.field_offset, rf.field_type_enum, cur_val, now };
+                    // Also support instant latch if initial value already jumped from 0 -> 1..100 on first notify.
+                    if (cur_val >= 1 && cur_val <= 100 && cur_val != caps.cash && cur_val != caps.bank && cur_val <= effective_cap) {
+                        const int64_t next = quantize_step_amount(0, +1, min_step, effective_cap);
+                        if (write_typed_int(field_ptr, rf.field_type_enum, next)) {
+                            g_session.latched_field_ptr  = field_ptr;
+                            g_session.latched_field_hash = rf.field_hash;
+                            g_session.latched_field_off  = rf.field_offset;
+                            g_session.latched_field_type = rf.field_type_enum;
+                            g_session.backing_mode       = BackingMode::Unknown;
+                            g_session.desired_amount     = next;
+                            g_session.last_raw           = cur_val;
+                            g_session.last_out           = next;
+                            g_session.last_dir           = +1;
+                            g_session.hold_start_ms      = now;
+                            g_session.last_step_ms       = now;
+                            const uint64_t qn = g_stepper_quantized.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                            log_line(VISE_LOG_INFO, g_cfg.debug_log.load(std::memory_order_relaxed),
+                                     "stepper latched #%llu (hash=0x%08X off=0x%llX type=0x%02X): raw=$%lld -> calm=$%lld (cap=$%lld)",
+                                     static_cast<unsigned long long>(qn), rf.field_hash,
+                                     static_cast<unsigned long long>(rf.field_offset),
+                                     static_cast<unsigned>(rf.field_type_enum),
+                                     static_cast<long long>(cur_val), static_cast<long long>(next),
+                                     static_cast<long long>(effective_cap));
+                        }
+                    }
+                } else {
+                    const int64_t delta = cur_val - slot->last_raw;
+                    const int64_t prev_raw = slot->last_raw;
+                    slot->last_raw = cur_val;
+                    slot->last_ms  = now;
+
+                    // Latch when an integer field steps by 1..100 (e.g., $1/$5/$10/$50/$100) and isn't a balance mirror.
+                    if (delta != 0 && std::llabs(delta) <= 100 &&
+                        !(cur_val == caps.cash && prev_raw == caps.cash) &&
+                        !(cur_val == caps.bank && prev_raw == caps.bank) &&
+                        cur_val <= effective_cap) {
+                        const int dir = (delta > 0) ? +1 : -1;
+                        const int64_t next = quantize_step_amount(prev_raw, dir, min_step, effective_cap);
+                        if (write_typed_int(field_ptr, rf.field_type_enum, next)) {
+                            g_session.latched_field_ptr  = field_ptr;
+                            g_session.latched_field_hash = rf.field_hash;
+                            g_session.latched_field_off  = rf.field_offset;
+                            g_session.latched_field_type = rf.field_type_enum;
+                            g_session.backing_mode       = BackingMode::Unknown;
+                            g_session.desired_amount     = next;
+                            g_session.last_raw           = cur_val;
+                            g_session.last_out           = next;
+                            g_session.last_dir           = dir;
+                            g_session.hold_start_ms      = now;
+                            g_session.last_step_ms       = now;
+                            const uint64_t qn = g_stepper_quantized.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                            log_line(VISE_LOG_INFO, g_cfg.debug_log.load(std::memory_order_relaxed),
+                                     "stepper latched #%llu (hash=0x%08X off=0x%llX type=0x%02X): raw=$%lld -> calm=$%lld (cap=$%lld)",
+                                     static_cast<unsigned long long>(qn), rf.field_hash,
+                                     static_cast<unsigned long long>(rf.field_offset),
+                                     static_cast<unsigned>(rf.field_type_enum),
+                                     static_cast<long long>(cur_val), static_cast<long long>(next),
+                                     static_cast<long long>(effective_cap));
+                        }
                     }
                 }
             } else {
-                const int64_t delta = cur_val - slot->last_raw;
-                const int64_t prev_raw = slot->last_raw;
-                slot->last_raw = cur_val;
-                slot->last_ms  = now;
+                // Case B: Already latched onto the exact ATM stepper integer field!
+                const uint64_t dt_ms = (now >= g_session.last_step_ms) ? (now - g_session.last_step_ms) : 0u;
 
-                // Latch when an integer field steps by 1..100 (e.g., $1/$5/$10/$50/$100) and isn't a balance mirror.
-                if (delta != 0 && std::llabs(delta) <= 100 &&
-                    !(cur_val == caps.cash && prev_raw == caps.cash) &&
-                    !(cur_val == caps.bank && prev_raw == caps.bank) &&
-                    cur_val <= effective_cap) {
-                    const int dir = (delta > 0) ? +1 : -1;
-                    const int64_t next = quantize_step_amount(prev_raw, dir, min_step, effective_cap);
-                    if (write_typed_int(field_ptr, rf.field_type_enum, next)) {
-                        g_session.latched_field_ptr  = field_ptr;
-                        g_session.latched_field_hash = rf.field_hash;
-                        g_session.latched_field_off  = rf.field_offset;
-                        g_session.latched_field_type = rf.field_type_enum;
-                        g_session.backing_mode       = BackingMode::Unknown;
-                        g_session.desired_amount     = next;
-                        g_session.last_raw           = cur_val;
-                        g_session.last_out           = next;
-                        g_session.last_dir           = dir;
-                        g_session.hold_start_ms      = now;
-                        g_session.last_step_ms       = now;
-                        const uint64_t qn = g_stepper_quantized.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                if (cur_val == g_session.last_out) {
+                    // Duplicate notification with our exact quantized value; pass through cleanly.
+                } else if (cur_val == 0 && g_session.last_raw > 1 && g_session.desired_amount > min_step && dt_ms > 150u) {
+                    // Explicit script reset to 0 (e.g. Deposit <-> Withdraw tab switch or Cancel).
+                    reset_stepper_transaction_locked();
+                } else {
+                    // Auto-detect InPlaceSticky vs SeparateBacking on the very first step after divergence.
+                    const int64_t d_out = cur_val - g_session.last_out;
+                    const int64_t d_raw = cur_val - g_session.last_raw;
+                    if (g_session.backing_mode == BackingMode::Unknown && g_session.last_out != g_session.last_raw) {
+                        if (d_out != 0 && std::llabs(d_out) < std::llabs(d_raw)) {
+                            g_session.backing_mode = BackingMode::InPlaceSticky;
+                        } else if (d_raw != 0) {
+                            g_session.backing_mode = BackingMode::SeparateBacking;
+                        }
                         log_line(VISE_LOG_INFO, g_cfg.debug_log.load(std::memory_order_relaxed),
-                                 "stepper latched #%llu (hash=0x%08X off=0x%llX type=0x%02X): raw=$%lld -> calm=$%lld (cap=$%lld)",
-                                 static_cast<unsigned long long>(qn), rf.field_hash,
-                                 static_cast<unsigned long long>(rf.field_offset),
-                                 static_cast<unsigned>(rf.field_type_enum),
-                                 static_cast<long long>(cur_val), static_cast<long long>(next),
-                                 static_cast<long long>(effective_cap));
+                                 "stepper backing mode detected: %s (cur=%lld last_out=%lld last_raw=%lld)",
+                                 g_session.backing_mode == BackingMode::InPlaceSticky ? "InPlaceSticky" : "SeparateBacking",
+                                 static_cast<long long>(cur_val),
+                                 static_cast<long long>(g_session.last_out),
+                                 static_cast<long long>(g_session.last_raw));
                     }
-                }
-            }
-        } else {
-            // Case B: Already latched onto the exact ATM stepper integer field!
-            const uint64_t dt_ms = (now >= g_session.last_step_ms) ? (now - g_session.last_step_ms) : 0u;
 
-            if (cur_val == g_session.last_out) {
-                // Duplicate notification with our exact quantized value; pass through cleanly.
-            } else if (cur_val == 0 && g_session.last_raw > 1 && g_session.desired_amount > min_step && dt_ms > 150u) {
-                // Explicit script reset to 0 (e.g. Deposit <-> Withdraw tab switch or Cancel).
-                reset_stepper_transaction_locked();
-            } else {
-                // Auto-detect InPlaceSticky vs SeparateBacking on the very first step after divergence.
-                const int64_t d_out = cur_val - g_session.last_out;
-                const int64_t d_raw = cur_val - g_session.last_raw;
-                if (g_session.backing_mode == BackingMode::Unknown && g_session.last_out != g_session.last_raw) {
-                    if (d_out != 0 && std::llabs(d_out) < std::llabs(d_raw)) {
-                        g_session.backing_mode = BackingMode::InPlaceSticky;
-                    } else if (d_raw != 0) {
-                        g_session.backing_mode = BackingMode::SeparateBacking;
+                    int64_t delta = 0;
+                    if (g_session.backing_mode == BackingMode::InPlaceSticky) {
+                        delta = d_out;
+                    } else if (g_session.backing_mode == BackingMode::SeparateBacking) {
+                        delta = d_raw;
+                    } else {
+                        delta = (d_out != 0 && std::llabs(d_out) <= std::llabs(d_raw)) ? d_out : d_raw;
                     }
-                    log_line(VISE_LOG_INFO, g_cfg.debug_log.load(std::memory_order_relaxed),
-                             "stepper backing mode detected: %s (cur=%lld last_out=%lld last_raw=%lld)",
-                             g_session.backing_mode == BackingMode::InPlaceSticky ? "InPlaceSticky" : "SeparateBacking",
-                             static_cast<long long>(cur_val),
-                             static_cast<long long>(g_session.last_out),
-                             static_cast<long long>(g_session.last_raw));
-                }
 
-                int64_t delta = 0;
-                if (g_session.backing_mode == BackingMode::InPlaceSticky) {
-                    delta = d_out;
-                } else if (g_session.backing_mode == BackingMode::SeparateBacking) {
-                    delta = d_raw;
-                } else {
-                    delta = (d_out != 0 && std::llabs(d_out) <= std::llabs(d_raw)) ? d_out : d_raw;
-                }
-
-                if (delta == 0) {
-                    // Script re-notified unchanged raw value; preserve desired_amount display.
-                    (void)write_typed_int(field_ptr, rf.field_type_enum, g_session.desired_amount);
-                } else if (dt_ms > 400u && std::llabs(delta) > 1000 && cur_val == effective_cap) {
-                    // Explicit single-press jump to exact cap (e.g. native Max button if present).
-                    g_session.desired_amount = effective_cap;
-                    g_session.last_raw       = cur_val;
-                    g_session.last_out       = effective_cap;
-                    g_session.last_dir       = +1;
-                    g_session.hold_start_ms  = now;
-                    g_session.last_step_ms   = now;
-                    (void)write_typed_int(field_ptr, rf.field_type_enum, effective_cap);
-                } else {
-                    const int dir = (delta > 0) ? +1 : -1;
-                    // CRITICAL BUG 2 FIX: Only reset the hold-ramp timer on pause (>450ms) or
-                    // direction flip — NEVER reset desired_amount on release + re-press!
-                    if (dir != g_session.last_dir || dt_ms > 450u) {
-                        g_session.hold_start_ms = now;
-                    }
-                    const int32_t step = compute_calm_step_dollars(now - g_session.hold_start_ms);
-                    const int64_t next = quantize_step_amount(g_session.desired_amount, dir, step, effective_cap);
-                    if (write_typed_int(field_ptr, rf.field_type_enum, next)) {
-                        g_session.desired_amount = next;
+                    if (delta == 0) {
+                        // Script re-notified unchanged raw value; preserve desired_amount display.
+                        (void)write_typed_int(field_ptr, rf.field_type_enum, g_session.desired_amount);
+                    } else if (dt_ms > 400u && std::llabs(delta) > 1000 && cur_val == effective_cap) {
+                        // Explicit single-press jump to exact cap (e.g. native Max button if present).
+                        g_session.desired_amount = effective_cap;
                         g_session.last_raw       = cur_val;
-                        g_session.last_out       = next;
-                        g_session.last_dir       = dir;
+                        g_session.last_out       = effective_cap;
+                        g_session.last_dir       = +1;
+                        g_session.hold_start_ms  = now;
                         g_session.last_step_ms   = now;
-                        const uint64_t qn = g_stepper_quantized.fetch_add(1u, std::memory_order_relaxed) + 1u;
-                        if (g_cfg.debug_log.load(std::memory_order_relaxed)) {
-                            log_line(VISE_LOG_DEBUG, false,
-                                     "stepper #%llu: raw=$%lld -> calm=$%lld (dir=%+d step=$%d cap=$%lld)",
-                                     static_cast<unsigned long long>(qn),
-                                     static_cast<long long>(cur_val),
-                                     static_cast<long long>(next),
-                                     dir, step, static_cast<long long>(effective_cap));
+                        (void)write_typed_int(field_ptr, rf.field_type_enum, effective_cap);
+                    } else {
+                        const int dir = (delta > 0) ? +1 : -1;
+                        // CRITICAL BUG 2 FIX: Only reset the hold-ramp timer on pause (>450ms) or
+                        // direction flip — NEVER reset desired_amount on release + re-press!
+                        if (dir != g_session.last_dir || dt_ms > 450u) {
+                            g_session.hold_start_ms = now;
+                        }
+                        const int32_t step = compute_calm_step_dollars(now - g_session.hold_start_ms);
+                        const int64_t next = quantize_step_amount(g_session.desired_amount, dir, step, effective_cap);
+                        if (write_typed_int(field_ptr, rf.field_type_enum, next)) {
+                            g_session.desired_amount = next;
+                            g_session.last_raw       = cur_val;
+                            g_session.last_out       = next;
+                            g_session.last_dir       = dir;
+                            g_session.last_step_ms   = now;
+                            const uint64_t qn = g_stepper_quantized.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                            if (g_cfg.debug_log.load(std::memory_order_relaxed)) {
+                                log_line(VISE_LOG_DEBUG, false,
+                                         "stepper #%llu: raw=$%lld -> calm=$%lld (dir=%+d step=$%d cap=$%lld)",
+                                         static_cast<unsigned long long>(qn),
+                                         static_cast<long long>(cur_val),
+                                         static_cast<long long>(next),
+                                         dir, step, static_cast<long long>(effective_cap));
+                            }
                         }
                     }
                 }
@@ -1313,7 +1362,7 @@ void __fastcall detour_ui_notify_field(void* field_ptr)
         }
     }
 
-    g_orig_ui_notify_field(field_ptr);
+    orig_fn(field_ptr);
 }
 
 // ---- Hook 2: Inventory_MoveItem_Impl (RVA 0x02ED6290) -----------------------------------------
@@ -1322,22 +1371,29 @@ void __fastcall detour_ui_notify_field(void* field_ptr)
 
 void __fastcall detour_move_item(void* inv, uint32_t* out_tx_id, const MoveItemRequest* req, uint8_t flags)
 {
-    if (!g_orig_move_item)
+    ActiveHookScope hook_scope;
+    const auto orig_fn = std::atomic_ref<InventoryMoveItemFn>(g_orig_move_item).load(std::memory_order_acquire);
+    if (!orig_fn)
         return;
+
+    if (g_shutting_down.load(std::memory_order_acquire)) {
+        orig_fn(inv, out_tx_id, req, flags);
+        return;
+    }
 
     MoveItemRequest local_req{};
     if (!inv || !req ||
         !g_cfg.enabled.load(std::memory_order_relaxed) ||
         !is_atm_hud_screen_active() ||
         !safe_read_pod(reinterpret_cast<uint64_t>(req), local_req)) {
-        g_orig_move_item(inv, out_tx_id, req, flags);
+        orig_fn(inv, out_tx_id, req, flags);
         return;
     }
 
     const bool is_deposit  = (local_req.dst_slot_hash == kHashSlotBank);
     const bool is_withdraw = (local_req.dst_slot_hash == kHashSlotCash);
     if (!is_deposit && !is_withdraw) {
-        g_orig_move_item(inv, out_tx_id, req, flags);
+        orig_fn(inv, out_tx_id, req, flags);
         return;
     }
 
@@ -1356,7 +1412,7 @@ void __fastcall detour_move_item(void* inv, uint32_t* out_tx_id, const MoveItemR
 
         if (g_session.active && g_session.desired_amount > 0 && dir_cap > 0) {
             if (g_session.backing_mode == BackingMode::SeparateBacking &&
-                req->quantity == g_session.last_raw) {
+                local_req.quantity == g_session.last_raw) {
                 local_req.quantity = std::clamp<int64_t>(g_session.desired_amount, 1, dir_cap);
                 modified = (local_req.quantity != orig_qty);
             } else if (local_req.quantity > dir_cap) {
@@ -1367,7 +1423,7 @@ void __fastcall detour_move_item(void* inv, uint32_t* out_tx_id, const MoveItemR
         reset_stepper_transaction_locked();
     }
 
-    g_orig_move_item(inv, out_tx_id, modified ? &local_req : req, flags);
+    orig_fn(inv, out_tx_id, modified ? &local_req : req, flags);
 
     if (modified) {
         const uint64_t cn = g_commits_synced.fetch_add(1u, std::memory_order_relaxed) + 1u;
@@ -1386,12 +1442,17 @@ void __fastcall detour_move_item(void* inv, uint32_t* out_tx_id, const MoveItemR
 
 void __fastcall detour_ui_notify_obj(void* obj_ptr)
 {
-    if (g_orig_ui_notify_obj) {
-        g_orig_ui_notify_obj(obj_ptr);
-    }
-
-    if (!obj_ptr || !g_cfg.enabled.load(std::memory_order_relaxed) || !is_atm_hud_screen_active())
+    ActiveHookScope hook_scope;
+    const auto orig_fn = std::atomic_ref<UiNotifyObjFn>(g_orig_ui_notify_obj).load(std::memory_order_acquire);
+    if (!orig_fn)
         return;
+
+    orig_fn(obj_ptr);
+
+    if (g_shutting_down.load(std::memory_order_acquire) ||
+        !obj_ptr || !g_cfg.enabled.load(std::memory_order_relaxed) || !is_atm_hud_screen_active()) {
+        return;
+    }
 
     std::lock_guard<std::mutex> lock(g_stepper_mutex);
     if (g_session.active && g_session.vm_obj == obj_ptr && g_session.latched_field_ptr != nullptr) {
@@ -1404,12 +1465,17 @@ void __fastcall detour_ui_notify_obj(void* obj_ptr)
 
 void __fastcall detour_ui_notify_field_hash(uint32_t field_hash, void* obj_ptr)
 {
-    if (g_orig_ui_notify_field_hash) {
-        g_orig_ui_notify_field_hash(field_hash, obj_ptr);
-    }
-
-    if (!obj_ptr || !g_cfg.enabled.load(std::memory_order_relaxed) || !is_atm_hud_screen_active())
+    ActiveHookScope hook_scope;
+    const auto orig_fn = std::atomic_ref<UiNotifyFieldHashFn>(g_orig_ui_notify_field_hash).load(std::memory_order_acquire);
+    if (!orig_fn)
         return;
+
+    orig_fn(field_hash, obj_ptr);
+
+    if (g_shutting_down.load(std::memory_order_acquire) ||
+        !obj_ptr || !g_cfg.enabled.load(std::memory_order_relaxed) || !is_atm_hud_screen_active()) {
+        return;
+    }
 
     std::lock_guard<std::mutex> lock(g_stepper_mutex);
     if (g_session.active && g_session.vm_obj == obj_ptr &&
@@ -1433,15 +1499,17 @@ bool invoke_bool_0(uint64_t hash, bool fallback)
 
 void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
 {
+    ActiveTickScope tick_scope;
     if (g_shutting_down.load(std::memory_order_acquire))
         return;
 
+    // Fail-closed: default to loading=true / cutscene=true if invoke_native fails.
     const bool loading =
-        invoke_bool_0(kNatIsLoadingScreenActive, false) ||
-        invoke_bool_0(kNatIsInitLoadingActive, false) ||
-        invoke_bool_0(kNatIsScreenFadedOut, false) ||
-        invoke_bool_0(kNatIsPlayerSwitchInProgress, false);
-    const bool cutscene = invoke_bool_0(kNatIsCutscenePlaying, false);
+        invoke_bool_0(kNatIsLoadingScreenActive, true) ||
+        invoke_bool_0(kNatIsInitLoadingActive, true) ||
+        invoke_bool_0(kNatIsScreenFadedOut, true) ||
+        invoke_bool_0(kNatIsPlayerSwitchInProgress, true);
+    const bool cutscene = invoke_bool_0(kNatIsCutscenePlaying, true);
 
     g_in_loading.store(loading, std::memory_order_relaxed);
     g_in_cutscene.store(cutscene, std::memory_order_relaxed);
@@ -1475,14 +1543,20 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
 
         // SeparateBacking edge-case guard: if the script's raw counter hit 0 while desired_amount > 0,
         // allow Left presses on controller (System32 XInput slots 0..3) / keyboard to keep stepping down cleanly.
-        void* notify_ptr = nullptr;
+        void*    cand_ptr    = nullptr;
+        void*    cand_vm_obj = nullptr;
+        uint8_t  cand_type   = 0xFFu;
+        int64_t  cand_next   = 0;
+        uint64_t cand_now    = 0u;
+        bool     should_fire = false;
         {
             std::lock_guard<std::mutex> lock(g_stepper_mutex);
             if (g_session.active &&
                 g_session.backing_mode == BackingMode::SeparateBacking &&
                 g_session.last_raw == 0 &&
                 g_session.desired_amount > 0 &&
-                g_session.latched_field_ptr != nullptr) {
+                g_session.latched_field_ptr != nullptr &&
+                g_session.vm_obj != nullptr) {
                 const bool left_now = is_left_input_held();
                 const uint64_t now  = GetTickCount64();
                 bool fire = false;
@@ -1507,21 +1581,57 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
                     const LiveCaps caps = read_cached_caps();
                     const int64_t eff_cap = compute_effective_stepper_cap(caps, g_session.vm_native_max);
                     const int32_t step = compute_calm_step_dollars(now - g_session.left_hold_start_ms);
-                    const int64_t next = quantize_step_amount(g_session.desired_amount, -1, step, eff_cap);
-                    if (write_typed_int(g_session.latched_field_ptr, g_session.latched_field_type, next)) {
-                        g_session.desired_amount = next;
-                        g_session.last_out       = next;
-                        g_session.last_dir       = -1;
-                        g_session.last_step_ms   = now;
-                        notify_ptr               = g_session.latched_field_ptr;
-                    }
+                    cand_ptr    = g_session.latched_field_ptr;
+                    cand_vm_obj = g_session.vm_obj;
+                    cand_type   = g_session.latched_field_type;
+                    cand_next   = quantize_step_amount(g_session.desired_amount, -1, step, eff_cap);
+                    cand_now    = now;
+                    should_fire = true;
                 }
             } else {
                 g_session.left_held_prev = false;
             }
         }
-        if (notify_ptr && g_orig_ui_notify_field) {
-            g_orig_ui_notify_field(notify_ptr);
+
+        if (should_fire) {
+            const auto gc_find_obj = std::atomic_ref<GcFindObjFn>(g_gc_find_obj).load(std::memory_order_acquire);
+            const auto orig_notify = std::atomic_ref<UiNotifyFieldFn>(g_orig_ui_notify_field).load(std::memory_order_acquire);
+            void* notify_ptr = nullptr;
+
+            // Re-validate latched_field_ptr via GC_FindObj before writing or notifying.
+            uint8_t found = 0u;
+            void* obj = (gc_find_obj && cand_ptr && cand_vm_obj) ? gc_find_obj(cand_ptr, &found) : nullptr;
+            if (found != 0u && obj == cand_vm_obj) {
+                if (!g_shutting_down.load(std::memory_order_acquire) && is_atm_hud_screen_active()) {
+                    std::lock_guard<std::mutex> lock(g_stepper_mutex);
+                    if (g_session.active &&
+                        g_session.latched_field_ptr == cand_ptr &&
+                        g_session.vm_obj == cand_vm_obj &&
+                        write_typed_int(cand_ptr, cand_type, cand_next)) {
+                        g_session.desired_amount = cand_next;
+                        g_session.last_out       = cand_next;
+                        g_session.last_dir       = -1;
+                        g_session.last_step_ms   = cand_now;
+                        notify_ptr               = cand_ptr;
+                    }
+                }
+            } else {
+                // GC object no longer owns latched_field_ptr — drop stale session cleanly.
+                std::lock_guard<std::mutex> lock(g_stepper_mutex);
+                if (g_session.latched_field_ptr == cand_ptr) {
+                    reset_stepper_session_locked();
+                }
+            }
+
+            if (notify_ptr && orig_notify &&
+                !g_shutting_down.load(std::memory_order_acquire) &&
+                is_atm_hud_screen_active()) {
+                uint8_t notify_found = 0u;
+                void* notify_obj = gc_find_obj ? gc_find_obj(notify_ptr, &notify_found) : nullptr;
+                if (notify_found != 0u && notify_obj == cand_vm_obj) {
+                    orig_notify(notify_ptr);
+                }
+            }
         }
     } else if (atm_prev) {
         {
@@ -1558,7 +1668,7 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
     }
 }
 
-void rollback_registrations()
+bool rollback_registrations()
 {
     g_shutting_down.store(true, std::memory_order_release);
 
@@ -1577,28 +1687,55 @@ void rollback_registrations()
     unhook(g_hook_move_item);
     unhook(g_hook_ui_notify_field);
 
-    g_orig_ui_notify_field      = nullptr;
-    g_orig_move_item            = nullptr;
-    g_orig_ui_notify_obj        = nullptr;
-    g_orig_ui_notify_field_hash = nullptr;
-    g_gc_find_obj               = nullptr;
-    g_get_player_inv            = nullptr;
-    g_get_currency_qty          = nullptr;
-    g_get_slot_def              = nullptr;
-    g_get_item_max_count        = nullptr;
-    g_hud_screen_visible        = nullptr;
-    g_xinput_get_state          = nullptr;
-    g_xinput_resolve_tried      = false;
+    // Brief grace period to close prologue-preemption window, then bounded 100ms quiesce.
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    bool drained = false;
+    for (int i = 0; i < 100; ++i) {
+        if (g_hook_in_flight.load(std::memory_order_acquire) == 0u &&
+            g_tick_in_flight.load(std::memory_order_acquire) == 0u) {
+            drained = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (!drained) {
+        drained = (g_hook_in_flight.load(std::memory_order_acquire) == 0u &&
+                   g_tick_in_flight.load(std::memory_order_acquire) == 0u);
+    }
+
+    g_in_loading.store(true, std::memory_order_relaxed);
+    g_in_cutscene.store(true, std::memory_order_relaxed);
     g_atm_screen_active.store(false, std::memory_order_relaxed);
     g_balances_valid.store(false, std::memory_order_relaxed);
-    g_last_inv_ptr              = nullptr;
-    g_was_loading_prev          = false;
     {
         std::lock_guard<std::mutex> lock(g_stepper_mutex);
         reset_stepper_session_locked();
     }
-    g_image_base                = 0;
-    g_image_size                = 0;
+
+    if (drained) {
+        g_last_inv_ptr         = nullptr;
+        g_was_loading_prev     = false;
+        g_xinput_resolve_tried = false;
+        std::atomic_ref<UiNotifyFieldFn>(g_orig_ui_notify_field).store(nullptr, std::memory_order_release);
+        std::atomic_ref<InventoryMoveItemFn>(g_orig_move_item).store(nullptr, std::memory_order_release);
+        std::atomic_ref<UiNotifyObjFn>(g_orig_ui_notify_obj).store(nullptr, std::memory_order_release);
+        std::atomic_ref<UiNotifyFieldHashFn>(g_orig_ui_notify_field_hash).store(nullptr, std::memory_order_release);
+        std::atomic_ref<GcFindObjFn>(g_gc_find_obj).store(nullptr, std::memory_order_release);
+        std::atomic_ref<GetPlayerInvFn>(g_get_player_inv).store(nullptr, std::memory_order_release);
+        std::atomic_ref<GetCurrencyQtyFn>(g_get_currency_qty).store(nullptr, std::memory_order_release);
+        std::atomic_ref<GetSlotDefFn>(g_get_slot_def).store(nullptr, std::memory_order_release);
+        std::atomic_ref<GetItemMaxCountFn>(g_get_item_max_count).store(nullptr, std::memory_order_release);
+        std::atomic_ref<HudScreenVisibleFn>(g_hud_screen_visible).store(nullptr, std::memory_order_release);
+        std::atomic_ref<XInputGetStateFn>(g_xinput_get_state).store(nullptr, std::memory_order_release);
+        g_image_base.store(0u, std::memory_order_release);
+        g_image_size.store(0u, std::memory_order_release);
+    } else {
+        log_line(VISE_LOG_WARN, false,
+                 "rollback_registrations: in-flight drain timed out (hooks=%u tick=%u) — preserving pointers",
+                 g_hook_in_flight.load(std::memory_order_acquire),
+                 g_tick_in_flight.load(std::memory_order_acquire));
+    }
+    return drained;
 }
 
 } // namespace
@@ -1672,8 +1809,8 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         return VISE_OK;
     }
 
-    g_image_base = img.base_address;
-    g_image_size = img.image_size;
+    g_image_base.store(img.base_address, std::memory_order_release);
+    g_image_size.store(img.image_size, std::memory_order_release);
 
     const bool sigs_ok =
         verify_signature("UI_NotifyField", kRvaUiNotifyField, kSigUiNotifyField) &&
@@ -1691,21 +1828,27 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         return VISE_OK;
     }
 
-    if (!is_readable_range(g_image_base + kRvaScriptDbTypeRegistry, sizeof(void*)) ||
-        !is_readable_range(g_image_base + kRvaHudMgrPtr, sizeof(void*)) ||
-        !is_readable_range(g_image_base + kRvaAlertScreenMgrPtr, sizeof(void*)) ||
-        !is_readable_range(g_image_base + kRvaPhotoModeFlags, sizeof(uint8_t))) {
+    if (!is_readable_range(img.base_address + kRvaScriptDbTypeRegistry, sizeof(void*)) ||
+        !is_readable_range(img.base_address + kRvaHudMgrPtr, sizeof(void*)) ||
+        !is_readable_range(img.base_address + kRvaAlertScreenMgrPtr, sizeof(void*)) ||
+        !is_readable_range(img.base_address + kRvaPhotoModeFlags, sizeof(uint8_t))) {
         log_line(VISE_LOG_WARN, true, "global ATM/HUD/TypeRegistry RVAs unreadable — staying inert");
         rollback_registrations();
         return VISE_OK;
     }
 
-    g_gc_find_obj        = reinterpret_cast<GcFindObjFn>(g_image_base + kRvaGcFindObj);
-    g_get_player_inv     = reinterpret_cast<GetPlayerInvFn>(g_image_base + kRvaGetPlayerInv);
-    g_get_currency_qty   = reinterpret_cast<GetCurrencyQtyFn>(g_image_base + kRvaGetCurrencyQty);
-    g_get_slot_def       = reinterpret_cast<GetSlotDefFn>(g_image_base + kRvaGetSlotDef);
-    g_get_item_max_count = reinterpret_cast<GetItemMaxCountFn>(g_image_base + kRvaGetItemMaxCount);
-    g_hud_screen_visible = reinterpret_cast<HudScreenVisibleFn>(g_image_base + kRvaHudScreenVisible);
+    std::atomic_ref<GcFindObjFn>(g_gc_find_obj).store(
+        reinterpret_cast<GcFindObjFn>(img.base_address + kRvaGcFindObj), std::memory_order_release);
+    std::atomic_ref<GetPlayerInvFn>(g_get_player_inv).store(
+        reinterpret_cast<GetPlayerInvFn>(img.base_address + kRvaGetPlayerInv), std::memory_order_release);
+    std::atomic_ref<GetCurrencyQtyFn>(g_get_currency_qty).store(
+        reinterpret_cast<GetCurrencyQtyFn>(img.base_address + kRvaGetCurrencyQty), std::memory_order_release);
+    std::atomic_ref<GetSlotDefFn>(g_get_slot_def).store(
+        reinterpret_cast<GetSlotDefFn>(img.base_address + kRvaGetSlotDef), std::memory_order_release);
+    std::atomic_ref<GetItemMaxCountFn>(g_get_item_max_count).store(
+        reinterpret_cast<GetItemMaxCountFn>(img.base_address + kRvaGetItemMaxCount), std::memory_order_release);
+    std::atomic_ref<HudScreenVisibleFn>(g_hud_screen_visible).store(
+        reinterpret_cast<HudScreenVisibleFn>(img.base_address + kRvaHudScreenVisible), std::memory_order_release);
 
     auto install = [&]<typename Fn>(const char* name, uint64_t rva, Fn* detour, Fn** orig,
                                     vise_handle_t* handle, std::span<const uint8_t> sig) -> bool {
@@ -1753,11 +1896,9 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
                            vise_handle_valid(g_hook_move_item) ||
                            vise_handle_valid(g_tick_handle);
 
-    rollback_registrations();
-
     if (had_hooks) {
         log_line(VISE_LOG_INFO, true,
-                 "shutdown: cleanly unregistered all 4 hooks & tick (sessions=%llu quantized=%llu synced=%llu)",
+                 "shutdown: unregistering all 4 hooks & tick (sessions=%llu quantized=%llu synced=%llu)",
                  static_cast<unsigned long long>(g_sessions_detected.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_stepper_quantized.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_commits_synced.load(std::memory_order_relaxed)));
@@ -1765,6 +1906,10 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
         log_line(VISE_LOG_INFO, true, "shutdown: inert (no active hooks)");
     }
 
-    g_host = vise::Host(nullptr);
+    const bool drained = rollback_registrations();
+
+    if (drained) {
+        g_host = vise::Host(nullptr);
+    }
     close_log_file();
 }

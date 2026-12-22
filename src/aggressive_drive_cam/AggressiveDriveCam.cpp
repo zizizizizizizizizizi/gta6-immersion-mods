@@ -41,6 +41,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cctype>
 #include <cmath>
 #include <cstdarg>
@@ -176,6 +177,7 @@ constexpr uint64_t kNatGetPlayerIndex           = 0x26A8372BB81C7A4Full; // ()->
 constexpr uint64_t kNatIsPlayerPlaying          = 0x93551A734004CA67ull; // (i32)->b PLAYER::IS_PLAYER_PLAYING
 constexpr uint64_t kNatPlayerPedId              = 0x6471F11FF69D8A77ull; // ()->h   PLAYER::PLAYER_PED_ID
 constexpr uint64_t kNatDoesEntityExist          = 0xD1F0E9882BD42914ull; // (h)->b  ENTITY::DOES_ENTITY_EXIST
+constexpr uint64_t kNatIsEntityDead             = 0x18AFB44582A4E077ull; // (h)->b  ENTITY::IS_ENTITY_DEAD
 constexpr uint64_t kNatGetVehiclePedIsUsing     = 0xE5D157829F6B52FEull; // (h,b)->h PED::GET_VEHICLE_PED_IS_USING
 constexpr uint64_t kNatGetPedInVehicleSeat      = 0x8F49AC9944BF22DDull; // (h,i32)->h VEHICLE::GET_PED_IN_VEHICLE_SEAT
 constexpr uint64_t kNatIsGameplayCamRendering   = 0xB7CB1BED799F158Eull; // ()->b   CAMERA::IS_GAMEPLAY_CAM_RENDERING
@@ -224,6 +226,7 @@ std::atomic<GetGameplayDirectorFn>  g_get_gameplay_director{nullptr};
 std::atomic<GetCameraGlobalFlagsFn> g_get_cam_global_flags{nullptr};
 
 std::atomic<uint32_t> g_active_hook_calls{0u};
+std::atomic<uint32_t> g_active_tick_calls{0u};
 std::atomic<bool>     g_shutting_down{false};
 
 struct ScopedHookCall {
@@ -231,6 +234,13 @@ struct ScopedHookCall {
     ~ScopedHookCall() noexcept { g_active_hook_calls.fetch_sub(1u, std::memory_order_acq_rel); }
     ScopedHookCall(const ScopedHookCall&) = delete;
     ScopedHookCall& operator=(const ScopedHookCall&) = delete;
+};
+
+struct ScopedTickCall {
+    ScopedTickCall() noexcept { g_active_tick_calls.fetch_add(1u, std::memory_order_acq_rel); }
+    ~ScopedTickCall() noexcept { g_active_tick_calls.fetch_sub(1u, std::memory_order_acq_rel); }
+    ScopedTickCall(const ScopedTickCall&) = delete;
+    ScopedTickCall& operator=(const ScopedTickCall&) = delete;
 };
 
 UpdateSuppressionFn load_orig_update_suppression() noexcept
@@ -278,15 +288,29 @@ struct Config {
 
 Config g_cfg{};
 
-// Double-buffered wait-free snapshot published by on_script_tick, consumed by camera hooks.
+// Tear-free atomic packed snapshot of {forward_speed_mps, low_speed_factor} published by
+// on_script_tick and consumed by camera hooks (single 64-bit atomic load/store -> zero torn reads).
 struct DriveStateSnapshot {
-    uint64_t epoch             = 0u;
-    float    forward_speed_mps = 0.0f;
-    float    low_speed_factor  = 0.0f;
+    float forward_speed_mps = 0.0f;
+    float low_speed_factor  = 0.0f;
 };
 
-DriveStateSnapshot    g_state_slots[2]{};
-std::atomic<uint32_t> g_state_idx{0u};
+uint64_t pack_drive_state(float fwd_mps, float low_speed_factor) noexcept
+{
+    const uint32_t lo = std::bit_cast<uint32_t>(fwd_mps);
+    const uint32_t hi = std::bit_cast<uint32_t>(low_speed_factor);
+    return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32u);
+}
+
+DriveStateSnapshot unpack_drive_state(uint64_t packed) noexcept
+{
+    DriveStateSnapshot snap{};
+    snap.forward_speed_mps = std::bit_cast<float>(static_cast<uint32_t>(packed & 0xFFFFFFFFull));
+    snap.low_speed_factor  = std::bit_cast<float>(static_cast<uint32_t>(packed >> 32u));
+    return snap;
+}
+
+std::atomic<uint64_t> g_packed_drive_state{0ull};
 std::atomic<bool>     g_drive_eligible{false};
 std::atomic<uint64_t> g_state_epoch{1u};
 
@@ -373,7 +397,7 @@ void log_line(vise_log_level_t level, bool mirror_to_host, const char* fmt, ...)
             std::fflush(g_log_file);
         }
     }
-    if (mirror_to_host && g_host.get()) {
+    if (mirror_to_host && !g_shutting_down.load(std::memory_order_acquire) && g_host.get()) {
         g_host.log(level, body);
     }
 }
@@ -608,114 +632,39 @@ bool is_readable_range(uint64_t addr, size_t len)
 
 // Zero-syscall runtime SEH safe memory helpers (<10 ns, zero C++ unwind objects).
 // VirtualQuery under VODKA's sparse VAD tree costs ~3-4 ms per call and is strictly init-only.
+// Replaces legacy probe_readable_seh / probe_writable_seh (avoiding non-atomic RMW) and
+// ValidatedRangeCache (is_readable_cached / is_writable_cached) with direct per-access SEH reads/writes.
 inline bool is_canonical_user_addr(uint64_t addr, size_t len) noexcept
 {
-    if (addr < 0x10000ull || len == 0u || addr > 0x00007FFFFFFFFFFFull) return false;
+    if (addr < 0x10000ull || len == 0u || addr > 0x00007FFFFFFF0000ull) return false;
     const uint64_t end = addr + len;
     return end >= addr && end <= 0x00007FFFFFFF0000ull;
 }
 
-bool probe_readable_seh(uint64_t addr, size_t len) noexcept
+template <typename T>
+bool safe_read_pod(uint64_t addr, T& out) noexcept
 {
-    if (!is_canonical_user_addr(addr, len)) return false;
+    static_assert(std::is_trivially_copyable_v<T>);
+    if (!is_canonical_user_addr(addr, sizeof(T))) return false;
     __try {
-        volatile uint8_t acc = 0u;
-        const auto* p = reinterpret_cast<const volatile uint8_t*>(addr);
-        acc ^= p[0];
-        for (size_t off = 4096u; off < len; off += 4096u) {
-            acc ^= p[off];
-        }
-        acc ^= p[len - 1u];
-        (void)acc;
+        std::memcpy(&out, reinterpret_cast<const void*>(addr), sizeof(T));
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
 }
 
-bool probe_writable_seh(uint64_t addr, size_t len) noexcept
+template <typename T>
+bool safe_write_pod(uint64_t addr, const T& val) noexcept
 {
-    if (!is_canonical_user_addr(addr, len)) return false;
+    static_assert(std::is_trivially_copyable_v<T>);
+    if (!is_canonical_user_addr(addr, sizeof(T))) return false;
     __try {
-        auto* p = reinterpret_cast<volatile uint8_t*>(addr);
-        p[0] = p[0];
-        for (size_t off = 4096u; off < len; off += 4096u) {
-            p[off] = p[off];
-        }
-        p[len - 1u] = p[len - 1u];
+        std::memcpy(reinterpret_cast<void*>(addr), &val, sizeof(T));
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
-}
-
-// Per-(helper, epoch) validated pointer range cache backed by zero-syscall SEH probes
-// (zero VirtualQuery at runtime, flushing automatically on any helper change or state epoch bump).
-struct ValidatedRangeEntry {
-    uint64_t addr     = 0u;
-    size_t   len      = 0u;
-    bool     writable = false;
-};
-
-struct ValidatedRangeCache {
-    void*    helper = nullptr;
-    uint64_t epoch  = 0u;
-    size_t   count  = 0u;
-    std::array<ValidatedRangeEntry, 24> entries{};
-
-    void sync(void* h, uint64_t ep) noexcept
-    {
-        if (helper != h || epoch != ep) {
-            helper = h;
-            epoch  = ep;
-            count  = 0u;
-        }
-    }
-};
-
-thread_local ValidatedRangeCache g_tls_range_cache{};
-
-bool is_readable_cached(ValidatedRangeCache& cache, uint64_t addr, size_t len)
-{
-    if (addr < 0x10000ull || len == 0) return false;
-    const uint64_t end = addr + len;
-    if (end < addr) return false;
-    for (size_t i = 0; i < cache.count; ++i) {
-        const auto& e = cache.entries[i];
-        if (e.addr <= addr && end <= (e.addr + e.len)) {
-            return true;
-        }
-    }
-    if (!probe_readable_seh(addr, len)) return false;
-    if (cache.count < cache.entries.size()) {
-        cache.entries[cache.count++] = ValidatedRangeEntry{addr, len, false};
-    }
-    return true;
-}
-
-bool is_writable_cached(ValidatedRangeCache& cache, uint64_t addr, size_t len)
-{
-    if (addr < 0x10000ull || len == 0) return false;
-    const uint64_t end = addr + len;
-    if (end < addr) return false;
-    for (size_t i = 0; i < cache.count; ++i) {
-        const auto& e = cache.entries[i];
-        if (e.writable && e.addr <= addr && end <= (e.addr + e.len)) {
-            return true;
-        }
-    }
-    if (!probe_writable_seh(addr, len)) return false;
-    for (size_t i = 0; i < cache.count; ++i) {
-        auto& e = cache.entries[i];
-        if (e.addr == addr && e.len == len) {
-            e.writable = true;
-            return true;
-        }
-    }
-    if (cache.count < cache.entries.size()) {
-        cache.entries[cache.count++] = ValidatedRangeEntry{addr, len, true};
-    }
-    return true;
 }
 
 bool is_game_foreground()
@@ -889,6 +838,7 @@ bool is_vehicle_model_allowed(vise::NativeHandle veh)
 
 void invalidate_drive_state(bool clear_cached_veh)
 {
+    g_packed_drive_state.store(0ull, std::memory_order_release);
     const bool was_eligible = g_drive_eligible.exchange(false, std::memory_order_acq_rel);
     if (was_eligible) {
         g_state_epoch.fetch_add(1u, std::memory_order_acq_rel);
@@ -901,14 +851,7 @@ void invalidate_drive_state(bool clear_cached_veh)
 
 void publish_drive_state(float fwd_mps, float low_speed_factor)
 {
-    const uint32_t cur = g_state_idx.load(std::memory_order_relaxed);
-    const uint32_t nxt = 1u - cur;
-    DriveStateSnapshot snap{};
-    snap.epoch             = g_state_epoch.load(std::memory_order_acquire);
-    snap.forward_speed_mps = fwd_mps;
-    snap.low_speed_factor  = low_speed_factor;
-    g_state_slots[nxt] = snap;
-    g_state_idx.store(nxt, std::memory_order_release);
+    g_packed_drive_state.store(pack_drive_state(fwd_mps, low_speed_factor), std::memory_order_release);
     g_drive_eligible.store(true, std::memory_order_release);
 }
 
@@ -924,22 +867,20 @@ bool is_gameplay_director_active()
     return active != nullptr && gameplay != nullptr && active == gameplay;
 }
 
-bool is_cam_orbit_locked(ValidatedRangeCache& cache)
+bool is_cam_orbit_locked()
 {
     const auto get_flags = g_get_cam_global_flags.load(std::memory_order_acquire);
     if (!get_flags) return true; // fail closed
     void* const flags_ptr = get_flags();
-    if (!flags_ptr || !is_readable_cached(cache, reinterpret_cast<uint64_t>(flags_ptr), kOffCamGlobalFlagsByte + 1u)) {
+    uint8_t flags = 0u;
+    if (!flags_ptr || !safe_read_pod(reinterpret_cast<uint64_t>(flags_ptr) + kOffCamGlobalFlagsByte, flags)) {
         return true;
     }
-    const uint8_t flags = *reinterpret_cast<const uint8_t*>(
-        static_cast<const uint8_t*>(flags_ptr) + kOffCamGlobalFlagsByte);
     return (flags & kCamFlagOrbitLockBit) != 0u;
 }
 
 struct ResolvedProfile {
-    uint8_t*       helper_bytes  = nullptr;
-    const uint8_t* top_item      = nullptr;
+    uint64_t       helper_addr   = 0u;
     const uint8_t* meta          = nullptr;
     void*          input_ctx     = nullptr;
     float          head_scale    = 0.0f;
@@ -947,48 +888,62 @@ struct ResolvedProfile {
     uint8_t        linear_dt     = 0u;
 };
 
-bool resolve_helper_profile(void* helper, ValidatedRangeCache& cache, ResolvedProfile& out)
+bool resolve_helper_profile(void* helper, ResolvedProfile& out)
 {
     if (!helper) return false;
     const uint64_t h_addr = reinterpret_cast<uint64_t>(helper);
-    if (!is_readable_cached(cache, h_addr, kHelperMinSize)) return false;
+    if (!is_canonical_user_addr(h_addr, kHelperMinSize)) return false;
 
-    auto* const hb = static_cast<uint8_t*>(helper);
-    const uint32_t count = *reinterpret_cast<const uint32_t*>(hb + kOffHelperProfileCount);
-    if (count == 0u || count > 64u) return false;
-
-    void* const* const stack = *reinterpret_cast<void* const* const*>(hb + kOffHelperProfileStack);
-    if (!stack || !is_readable_cached(cache, reinterpret_cast<uint64_t>(stack), static_cast<size_t>(count) * sizeof(void*))) {
+    uint32_t count = 0u;
+    if (!safe_read_pod(h_addr + kOffHelperProfileCount, count) || count == 0u || count > 64u) {
         return false;
     }
 
-    const void* const top_ptr = stack[count - 1u];
-    if (!top_ptr || !is_readable_cached(cache, reinterpret_cast<uint64_t>(top_ptr), kProfileItemMinSize)) {
+    void* const* stack = nullptr;
+    if (!safe_read_pod(h_addr + kOffHelperProfileStack, stack) || !stack) {
         return false;
     }
 
-    const auto* const top = static_cast<const uint8_t*>(top_ptr);
-    const auto* const meta = *reinterpret_cast<const uint8_t* const*>(top + kOffProfileItemMeta);
-    if (!meta || !is_readable_cached(cache, reinterpret_cast<uint64_t>(meta), kMetaMinSize)) {
+    const void* top_ptr = nullptr;
+    if (!safe_read_pod(reinterpret_cast<uint64_t>(stack) + static_cast<size_t>(count - 1u) * sizeof(void*), top_ptr) ||
+        !top_ptr) {
+        return false;
+    }
+    const uint64_t top_addr = reinterpret_cast<uint64_t>(top_ptr);
+    if (!is_canonical_user_addr(top_addr, kProfileItemMinSize)) return false;
+
+    const uint8_t* meta = nullptr;
+    if (!safe_read_pod(top_addr + kOffProfileItemMeta, meta) || !meta) {
+        return false;
+    }
+    const uint64_t meta_addr = reinterpret_cast<uint64_t>(meta);
+    if (!is_canonical_user_addr(meta_addr, kMetaMinSize)) return false;
+
+    uint8_t linear_dt = 0u;
+    if (!safe_read_pod(meta_addr + kOffMetaLinearDtFlag, linear_dt)) {
         return false;
     }
 
-    void* const input_ctx = *reinterpret_cast<void* const*>(hb + kOffHelperInputCtx);
-    if (!input_ctx || reinterpret_cast<uintptr_t>(input_ctx) < 0x10000u) {
+    void* input_ctx = nullptr;
+    if (!safe_read_pod(h_addr + kOffHelperInputCtx, input_ctx) ||
+        !is_canonical_user_addr(reinterpret_cast<uint64_t>(input_ctx), sizeof(void*))) {
         return false;
     }
 
-    const float head_scale  = *reinterpret_cast<const float*>(top + kOffProfileItemHeadScale);
-    const float pitch_scale = *reinterpret_cast<const float*>(top + kOffProfileItemPitchScl);
-    if (!std::isfinite(head_scale) || !std::isfinite(pitch_scale)) return false;
+    float head_scale  = 0.0f;
+    float pitch_scale = 0.0f;
+    if (!safe_read_pod(top_addr + kOffProfileItemHeadScale, head_scale) ||
+        !safe_read_pod(top_addr + kOffProfileItemPitchScl, pitch_scale) ||
+        !std::isfinite(head_scale) || !std::isfinite(pitch_scale)) {
+        return false;
+    }
 
-    out.helper_bytes = hb;
-    out.top_item     = top;
-    out.meta         = meta;
-    out.input_ctx    = input_ctx;
-    out.head_scale   = head_scale;
-    out.pitch_scale  = pitch_scale;
-    out.linear_dt    = meta[kOffMetaLinearDtFlag];
+    out.helper_addr = h_addr;
+    out.meta        = meta;
+    out.input_ctx   = input_ctx;
+    out.head_scale  = head_scale;
+    out.pitch_scale = pitch_scale;
+    out.linear_dt   = linear_dt;
     return true;
 }
 
@@ -1012,38 +967,31 @@ void __fastcall detour_update_suppression(void* helper)
         return;
     }
 
-    const uint64_t cur_epoch = g_state_epoch.load(std::memory_order_acquire);
-    auto& cache = g_tls_range_cache;
-    cache.sync(helper, cur_epoch);
-
+    const uint64_t h_addr = reinterpret_cast<uint64_t>(helper);
     uint32_t prev_resume_ms = 0u;
-    const bool pre_readable = is_readable_cached(cache, reinterpret_cast<uint64_t>(helper), kHelperMinSize);
-    if (pre_readable) {
-        prev_resume_ms = *reinterpret_cast<const uint32_t*>(
-            static_cast<const uint8_t*>(helper) + kOffHelperResumeTimeMs);
-    }
+    const bool pre_readable = safe_read_pod(h_addr + kOffHelperResumeTimeMs, prev_resume_ms);
 
     orig(helper);
 
-    if (!pre_readable || !is_gameplay_director_active() || is_cam_orbit_locked(cache)) {
+    if (!pre_readable || !g_drive_eligible.load(std::memory_order_acquire) ||
+        !is_gameplay_director_active() || is_cam_orbit_locked()) {
         return;
     }
 
     ResolvedProfile prof{};
-    if (!resolve_helper_profile(helper, cache, prof)) return;
-    if (!is_writable_cached(cache, reinterpret_cast<uint64_t>(helper) + kOffHelperSuppression, sizeof(float) + sizeof(uint32_t))) {
-        return;
-    }
+    if (!resolve_helper_profile(helper, prof)) return;
 
-    const DriveStateSnapshot snap = g_state_slots[g_state_idx.load(std::memory_order_acquire)];
-    if (snap.epoch != cur_epoch || snap.epoch != g_state_epoch.load(std::memory_order_acquire) || snap.low_speed_factor <= 0.0001f) {
+    const DriveStateSnapshot snap = unpack_drive_state(g_packed_drive_state.load(std::memory_order_acquire));
+    if (!std::isfinite(snap.forward_speed_mps) || !std::isfinite(snap.low_speed_factor) ||
+        snap.low_speed_factor <= 0.0001f || !g_drive_eligible.load(std::memory_order_acquire)) {
         return;
     }
 
     const uint32_t now_ms = get_time_ms(1);
-    auto* const p_supp = reinterpret_cast<float*>(prof.helper_bytes + kOffHelperSuppression);
-    auto* const p_resume = reinterpret_cast<uint32_t*>(prof.helper_bytes + kOffHelperResumeTimeMs);
-    const uint32_t after_resume_ms = *p_resume;
+    uint32_t after_resume_ms = 0u;
+    if (!safe_read_pod(prof.helper_addr + kOffHelperResumeTimeMs, after_resume_ms)) {
+        return;
+    }
 
     // Never fight active manual right-stick or mouse camera movement.
     if (is_manual_look(prof.input_ctx, prof.meta) != 0u) {
@@ -1055,7 +1003,8 @@ void __fastcall detour_update_suppression(void* helper)
                 const float min_ms = g_cfg.min_manual_look_delay_sec.load(std::memory_order_relaxed) * 1000.0f;
                 const float max_ms = g_cfg.max_manual_look_delay_sec.load(std::memory_order_relaxed) * 1000.0f;
                 const float scaled_ms = std::clamp(static_cast<float>(orig_delay_ms) * delay_scale, min_ms, max_ms);
-                *p_resume = now_ms + static_cast<uint32_t>(scaled_ms);
+                const uint32_t next_resume_ms = now_ms + static_cast<uint32_t>(scaled_ms);
+                (void)safe_write_pod(prof.helper_addr + kOffHelperResumeTimeMs, next_resume_ms);
             }
         }
         return;
@@ -1068,8 +1017,9 @@ void __fastcall detour_update_suppression(void* helper)
     }
 
     // Cooldown expired while driving forward -> cap slow low-speed ramp-in duration.
-    const float cur_supp = *p_supp;
-    if (!std::isfinite(cur_supp) || cur_supp <= 0.0001f) {
+    float cur_supp = 0.0f;
+    if (!safe_read_pod(prof.helper_addr + kOffHelperSuppression, cur_supp) ||
+        !std::isfinite(cur_supp) || cur_supp <= 0.0001f) {
         return;
     }
 
@@ -1077,9 +1027,10 @@ void __fastcall detour_update_suppression(void* helper)
     const float elapsed_s = static_cast<float>(since_resume_ms) * 0.001f;
     const float target_max_supp = std::clamp(1.0f - (elapsed_s / ramp_s), 0.0f, 1.0f);
     if (cur_supp > target_max_supp) {
-        const float next_supp = cur_supp + (target_max_supp - cur_supp) * snap.low_speed_factor;
-        *p_supp = std::clamp(next_supp, 0.0f, 1.0f);
-        g_supp_ramps.fetch_add(1u, std::memory_order_relaxed);
+        const float next_supp = std::clamp(cur_supp + (target_max_supp - cur_supp) * snap.low_speed_factor, 0.0f, 1.0f);
+        if (std::isfinite(next_supp) && safe_write_pod(prof.helper_addr + kOffHelperSuppression, next_supp)) {
+            g_supp_ramps.fetch_add(1u, std::memory_order_relaxed);
+        }
     }
 }
 
@@ -1101,29 +1052,28 @@ void __fastcall detour_update_orientation(void* helper)
         return;
     }
 
-    const DriveStateSnapshot snap = g_state_slots[g_state_idx.load(std::memory_order_acquire)];
     const uint64_t cur_epoch = g_state_epoch.load(std::memory_order_acquire);
-    if (snap.epoch != cur_epoch || snap.low_speed_factor <= 0.0001f) {
+    const DriveStateSnapshot snap = unpack_drive_state(g_packed_drive_state.load(std::memory_order_acquire));
+    if (!std::isfinite(snap.forward_speed_mps) || !std::isfinite(snap.low_speed_factor) ||
+        snap.low_speed_factor <= 0.0001f || !g_drive_eligible.load(std::memory_order_acquire)) {
         orig(helper);
         return;
     }
 
-    auto& cache = g_tls_range_cache;
-    cache.sync(helper, cur_epoch);
-
-    if (is_cam_orbit_locked(cache)) {
+    if (is_cam_orbit_locked()) {
         orig(helper);
         return;
     }
 
     ResolvedProfile prof{};
-    if (!resolve_helper_profile(helper, cache, prof)) {
+    if (!resolve_helper_profile(helper, prof)) {
         orig(helper);
         return;
     }
 
-    const float supp = *reinterpret_cast<const float*>(prof.helper_bytes + kOffHelperSuppression);
-    if (!std::isfinite(supp) || supp >= 0.999f || prof.head_scale <= 0.0001f) {
+    float supp = 1.0f;
+    if (!safe_read_pod(prof.helper_addr + kOffHelperSuppression, supp) ||
+        !std::isfinite(supp) || supp >= 0.999f || prof.head_scale <= 0.0001f) {
         orig(helper);
         return;
     }
@@ -1133,37 +1083,60 @@ void __fastcall detour_update_orientation(void* helper)
         return;
     }
 
-    // Validate all required channel float pointers before touching anything (cached per helper/epoch).
-    auto* const p_cur_heading  = *reinterpret_cast<float* const*>(prof.helper_bytes + kOffHelperCurHeadingPtr);
-    auto* const p_out_angles   = *reinterpret_cast<float* const*>(prof.helper_bytes + kOffHelperOutAnglesPtr);
-    auto* const p_target_head  = *reinterpret_cast<float* const*>(prof.helper_bytes + kOffHelperTargetHeadPtr);
-    auto* const p_global_str   = *reinterpret_cast<float* const*>(prof.helper_bytes + kOffHelperGlobalStrPtr);
-    auto* const p_head_rate_k  = *reinterpret_cast<float* const*>(prof.helper_bytes + kOffHelperHeadRateKPtr);
-    auto* const p_head_rate    = *reinterpret_cast<float* const*>(prof.helper_bytes + kOffHelperHeadRateTgtPtr);
-    auto* const p_head_spr_k   = *reinterpret_cast<float* const*>(prof.helper_bytes + kOffHelperHeadSpringKPtr);
-    auto* const p_head_damp    = *reinterpret_cast<float* const*>(prof.helper_bytes + kOffHelperHeadDampPtr);
-
-    if (!p_cur_heading || !p_out_angles || !p_target_head ||
-        !p_global_str || !p_head_rate_k || !p_head_rate || !p_head_spr_k || !p_head_damp ||
-        !is_readable_cached(cache, reinterpret_cast<uint64_t>(p_cur_heading), sizeof(float)) ||
-        !is_writable_cached(cache, reinterpret_cast<uint64_t>(p_out_angles), sizeof(float) * 4u) ||
-        !is_readable_cached(cache, reinterpret_cast<uint64_t>(p_target_head), sizeof(float)) ||
-        !is_writable_cached(cache, reinterpret_cast<uint64_t>(p_global_str), sizeof(float)) ||
-        !is_writable_cached(cache, reinterpret_cast<uint64_t>(p_head_rate_k), sizeof(float)) ||
-        !is_writable_cached(cache, reinterpret_cast<uint64_t>(p_head_rate), sizeof(float)) ||
-        !is_writable_cached(cache, reinterpret_cast<uint64_t>(p_head_spr_k), sizeof(float)) ||
-        !is_writable_cached(cache, reinterpret_cast<uint64_t>(p_head_damp), sizeof(float))) {
+    // Read all required channel float pointers safely via zero-syscall SEH POD helpers.
+    float* p_cur_heading = nullptr;
+    float* p_out_angles  = nullptr;
+    float* p_target_head = nullptr;
+    float* p_global_str  = nullptr;
+    float* p_head_rate_k = nullptr;
+    float* p_head_rate   = nullptr;
+    float* p_head_spr_k  = nullptr;
+    float* p_head_damp   = nullptr;
+    if (!safe_read_pod(prof.helper_addr + kOffHelperCurHeadingPtr, p_cur_heading) ||
+        !safe_read_pod(prof.helper_addr + kOffHelperOutAnglesPtr,  p_out_angles)  ||
+        !safe_read_pod(prof.helper_addr + kOffHelperTargetHeadPtr, p_target_head) ||
+        !safe_read_pod(prof.helper_addr + kOffHelperGlobalStrPtr,  p_global_str)  ||
+        !safe_read_pod(prof.helper_addr + kOffHelperHeadRateKPtr,  p_head_rate_k) ||
+        !safe_read_pod(prof.helper_addr + kOffHelperHeadRateTgtPtr, p_head_rate)  ||
+        !safe_read_pod(prof.helper_addr + kOffHelperHeadSpringKPtr, p_head_spr_k) ||
+        !safe_read_pod(prof.helper_addr + kOffHelperHeadDampPtr,   p_head_damp)   ||
+        !p_cur_heading || !p_out_angles || !p_target_head ||
+        !p_global_str || !p_head_rate_k || !p_head_rate || !p_head_spr_k || !p_head_damp) {
         orig(helper);
         return;
     }
 
-    const float orig_str    = *p_global_str;
-    const float orig_rate_k = *p_head_rate_k;
-    const float orig_rate   = *p_head_rate;
-    const float orig_spr_k  = *p_head_spr_k;
-    const float orig_damp   = *p_head_damp;
-    const float cur_heading = *p_cur_heading;
-    float       tgt_heading = *p_target_head;
+    const uint64_t addr_cur_heading = reinterpret_cast<uint64_t>(p_cur_heading);
+    const uint64_t addr_out_angles  = reinterpret_cast<uint64_t>(p_out_angles);
+    const uint64_t addr_target_head = reinterpret_cast<uint64_t>(p_target_head);
+    const uint64_t addr_global_str  = reinterpret_cast<uint64_t>(p_global_str);
+    const uint64_t addr_head_rate_k = reinterpret_cast<uint64_t>(p_head_rate_k);
+    const uint64_t addr_head_rate   = reinterpret_cast<uint64_t>(p_head_rate);
+    const uint64_t addr_head_spr_k  = reinterpret_cast<uint64_t>(p_head_spr_k);
+    const uint64_t addr_head_damp   = reinterpret_cast<uint64_t>(p_head_damp);
+
+    if (!is_canonical_user_addr(addr_out_angles, sizeof(float) * 4u)) {
+        orig(helper);
+        return;
+    }
+
+    float orig_str    = 0.0f;
+    float orig_rate_k = 0.0f;
+    float orig_rate   = 0.0f;
+    float orig_spr_k  = 0.0f;
+    float orig_damp   = 0.0f;
+    float cur_heading = 0.0f;
+    float tgt_heading = 0.0f;
+    if (!safe_read_pod(addr_global_str, orig_str) ||
+        !safe_read_pod(addr_head_rate_k, orig_rate_k) ||
+        !safe_read_pod(addr_head_rate, orig_rate) ||
+        !safe_read_pod(addr_head_spr_k, orig_spr_k) ||
+        !safe_read_pod(addr_head_damp, orig_damp) ||
+        !safe_read_pod(addr_cur_heading, cur_heading) ||
+        !safe_read_pod(addr_target_head, tgt_heading)) {
+        orig(helper);
+        return;
+    }
 
     if (!std::isfinite(orig_str) || !std::isfinite(orig_rate_k) || !std::isfinite(orig_rate) ||
         !std::isfinite(orig_spr_k) || !std::isfinite(orig_damp) ||
@@ -1173,27 +1146,39 @@ void __fastcall detour_update_orientation(void* helper)
     }
 
     // Optional heading offset channel (matches 0x00B69E62..0x00B69EB1).
-    const auto* const p_has_head_off = *reinterpret_cast<const uint8_t* const*>(prof.helper_bytes + kOffHelperHasHeadOffPtr);
-    if (p_has_head_off && is_readable_cached(cache, reinterpret_cast<uint64_t>(p_has_head_off), 1u) && *p_has_head_off == 1u) {
-        const auto* const p_head_off = *reinterpret_cast<const float* const*>(prof.helper_bytes + kOffHelperHeadOffsetPtr);
-        if (p_head_off && is_readable_cached(cache, reinterpret_cast<uint64_t>(p_head_off), sizeof(float)) && std::isfinite(*p_head_off)) {
-            tgt_heading = wrap_angle_rad(tgt_heading + *p_head_off);
+    const uint8_t* p_has_head_off = nullptr;
+    uint8_t has_head_off_val = 0u;
+    if (safe_read_pod(prof.helper_addr + kOffHelperHasHeadOffPtr, p_has_head_off) &&
+        p_has_head_off &&
+        safe_read_pod(reinterpret_cast<uint64_t>(p_has_head_off), has_head_off_val) &&
+        has_head_off_val == 1u) {
+        const float* p_head_off = nullptr;
+        float head_off_val = 0.0f;
+        if (safe_read_pod(prof.helper_addr + kOffHelperHeadOffsetPtr, p_head_off) &&
+            p_head_off &&
+            safe_read_pod(reinterpret_cast<uint64_t>(p_head_off), head_off_val) &&
+            std::isfinite(head_off_val)) {
+            tgt_heading = wrap_angle_rad(tgt_heading + head_off_val);
         }
     }
 
     // Optional pitch channels (for exact pitch isolation when raising *pGlobalStrength).
-    auto* const p_pitch_rate  = *reinterpret_cast<float* const*>(prof.helper_bytes + kOffHelperPitchRatePtr);
-    auto* const p_pitch_spr_k = *reinterpret_cast<float* const*>(prof.helper_bytes + kOffHelperPitchSpringK);
+    float* p_pitch_rate  = nullptr;
+    float* p_pitch_spr_k = nullptr;
+    (void)safe_read_pod(prof.helper_addr + kOffHelperPitchRatePtr, p_pitch_rate);
+    (void)safe_read_pod(prof.helper_addr + kOffHelperPitchSpringK, p_pitch_spr_k);
+    const uint64_t addr_pitch_rate  = reinterpret_cast<uint64_t>(p_pitch_rate);
+    const uint64_t addr_pitch_spr_k = reinterpret_cast<uint64_t>(p_pitch_spr_k);
+    float orig_pitch_rate  = 0.0f;
+    float orig_pitch_spr_k = 0.0f;
     const bool has_pitch_rate =
         p_pitch_rate != nullptr &&
-        is_writable_cached(cache, reinterpret_cast<uint64_t>(p_pitch_rate), sizeof(float)) &&
-        std::isfinite(*p_pitch_rate);
+        safe_read_pod(addr_pitch_rate, orig_pitch_rate) &&
+        std::isfinite(orig_pitch_rate);
     const bool has_pitch_spr_k =
         p_pitch_spr_k != nullptr &&
-        is_writable_cached(cache, reinterpret_cast<uint64_t>(p_pitch_spr_k), sizeof(float)) &&
-        std::isfinite(*p_pitch_spr_k);
-    const float orig_pitch_rate  = has_pitch_rate  ? *p_pitch_rate  : 0.0f;
-    const float orig_pitch_spr_k = has_pitch_spr_k ? *p_pitch_spr_k : 0.0f;
+        safe_read_pod(addr_pitch_spr_k, orig_pitch_spr_k) &&
+        std::isfinite(orig_pitch_spr_k);
 
     // Load user tuning parameters.
     const float lsf          = snap.low_speed_factor;
@@ -1243,30 +1228,45 @@ void __fastcall detour_update_orientation(void* helper)
         new_pitch_spr_k = std::clamp(orig_pitch_spr_k * pitch_mult * pitch_mult, 0.0f, max_spr_k);
     }
 
-    // Apply temporarily, execute vanilla UpdateOrientation, and immediately restore all channels.
-    *p_global_str  = new_str;
-    *p_head_rate_k = new_rate_k;
-    *p_head_rate   = new_rate;
-    *p_head_spr_k  = new_spr_k;
-    *p_head_damp   = new_damp;
-    if (has_pitch_rate)  *p_pitch_rate  = new_pitch_rate;
-    if (has_pitch_spr_k) *p_pitch_spr_k = new_pitch_spr_k;
+    // Apply temporarily via SEH writes, execute vanilla UpdateOrientation, and immediately restore.
+    bool w_str = false;
+    bool w_rk  = false;
+    bool w_r   = false;
+    bool w_sk  = false;
+    bool w_d   = false;
+    bool w_pr  = false;
+    bool w_psk = false;
+    auto restore_channels = [&]() noexcept {
+        if (w_str) (void)safe_write_pod(addr_global_str, orig_str);
+        if (w_rk)  (void)safe_write_pod(addr_head_rate_k, orig_rate_k);
+        if (w_r)   (void)safe_write_pod(addr_head_rate, orig_rate);
+        if (w_sk)  (void)safe_write_pod(addr_head_spr_k, orig_spr_k);
+        if (w_d)   (void)safe_write_pod(addr_head_damp, orig_damp);
+        if (has_pitch_rate  && w_pr)  (void)safe_write_pod(addr_pitch_rate, orig_pitch_rate);
+        if (has_pitch_spr_k && w_psk) (void)safe_write_pod(addr_pitch_spr_k, orig_pitch_spr_k);
+    };
+
+    w_str = safe_write_pod(addr_global_str, new_str);
+    w_rk  = w_str && safe_write_pod(addr_head_rate_k, new_rate_k);
+    w_r   = w_rk  && safe_write_pod(addr_head_rate, new_rate);
+    w_sk  = w_r   && safe_write_pod(addr_head_spr_k, new_spr_k);
+    w_d   = w_sk  && safe_write_pod(addr_head_damp, new_damp);
+    w_pr  = w_d   && (!has_pitch_rate  || safe_write_pod(addr_pitch_rate, new_pitch_rate));
+    w_psk = w_pr  && (!has_pitch_spr_k || safe_write_pod(addr_pitch_spr_k, new_pitch_spr_k));
+    if (!w_psk) {
+        restore_channels();
+        orig(helper);
+        return;
+    }
 
     orig(helper);
 
-    *p_global_str  = orig_str;
-    *p_head_rate_k = orig_rate_k;
-    *p_head_rate   = orig_rate;
-    *p_head_spr_k  = orig_spr_k;
-    *p_head_damp   = orig_damp;
-    if (has_pitch_rate)  *p_pitch_rate  = orig_pitch_rate;
-    if (has_pitch_spr_k) *p_pitch_spr_k = orig_pitch_spr_k;
+    restore_channels();
 
     // Fallback for profiles where [meta + 0x42] == 1: StepAngleSpring (0x00B6A4F0) overwrites
     // the damped spring output with a slow AngleLerp(cur, desired, dt). Apply a smooth,
     // frame-rate-independent exponential catch-up using our boosted omega = sqrt(new_spr_k).
-    if (prof.linear_dt == 1u && g_qpc_freq > 0 &&
-        is_writable_cached(cache, reinterpret_cast<uint64_t>(helper) + kOffHelperHeadingSpring, sizeof(float))) {
+    if (prof.linear_dt == 1u && g_qpc_freq > 0) {
         LARGE_INTEGER now_qpc{};
         QueryPerformanceCounter(&now_qpc);
         float dt = 1.0f / 60.0f;
@@ -1280,19 +1280,20 @@ void __fastcall detour_update_orientation(void* helper)
         g_last_helper_ptr = helper;
         g_last_qpc_tick   = now_qpc.QuadPart;
 
-        const float smoothed_rate = *reinterpret_cast<const float*>(prof.helper_bytes + kOffHelperRateSpring48);
-        if (std::isfinite(smoothed_rate) && smoothed_rate > 0.0f) {
+        float smoothed_rate = 0.0f;
+        if (safe_read_pod(prof.helper_addr + kOffHelperRateSpring48, smoothed_rate) &&
+            std::isfinite(smoothed_rate) && smoothed_rate > 0.0f) {
             const float blend = std::clamp((1.0f - supp) * new_str * prof.head_scale * smoothed_rate, 0.0f, 1.0f);
             const float delta_to_tgt = wrap_angle_rad(tgt_heading - cur_heading);
             const float desired_heading = wrap_angle_rad(cur_heading + delta_to_tgt * blend);
             const float omega = std::sqrt(std::max(new_spr_k, 1.0f));
             const float alpha = std::clamp(1.0f - std::exp(-omega * dt), 0.0f, 1.0f);
             const float stepped = wrap_angle_rad(cur_heading + wrap_angle_rad(desired_heading - cur_heading) * alpha);
-            if (std::isfinite(stepped)) {
-                *reinterpret_cast<float*>(prof.helper_bytes + kOffHelperHeadingSpring) = stepped;
-                p_out_angles[0] = stepped;
-                p_out_angles[2] = stepped;
-                p_out_angles[3] = stepped;
+            if (std::isfinite(stepped) &&
+                safe_write_pod(prof.helper_addr + kOffHelperHeadingSpring, stepped)) {
+                (void)safe_write_pod(addr_out_angles + 0u * sizeof(float), stepped);
+                (void)safe_write_pod(addr_out_angles + 2u * sizeof(float), stepped);
+                (void)safe_write_pod(addr_out_angles + 3u * sizeof(float), stepped);
                 g_linear_dt_frames.fetch_add(1u, std::memory_order_relaxed);
             }
         }
@@ -1327,6 +1328,11 @@ void __fastcall detour_update_orientation(void* helper)
 
 void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
 {
+    ScopedTickCall tick_guard{};
+    if (g_shutting_down.load(std::memory_order_acquire)) {
+        return;
+    }
+
     const uint64_t now_ms = GetTickCount64();
 
     // Poll optional live toggle hotkey (~20 Hz, strictly foreground-gated; disabled when ToggleKey=NONE).
@@ -1374,10 +1380,10 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
         }
     }
 
-    // Rule 4: loading screen, cutscene, and protagonist-switch hygiene.
+    // Rule 4: loading screen, cutscene, and protagonist-switch hygiene (fail-closed fallbacks).
     if (invoke_bool_0(kNatIsLoadingScreenActive, true) ||
-        invoke_bool_0(kNatIsCutscenePlaying, false) ||
-        invoke_bool_0(kNatIsPlayerSwitchInProgress, false)) {
+        invoke_bool_0(kNatIsCutscenePlaying, true) ||
+        invoke_bool_0(kNatIsPlayerSwitchInProgress, true)) {
         invalidate_drive_state(true);
         g_reverse_until_ms = 0u;
         return;
@@ -1394,24 +1400,26 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
     // cinematic hood/orbit cams, and scripted hint cams).
     if (!invoke_bool_0(kNatIsGameplayCamRendering, false) ||
         !invoke_bool_0(kNatIsVehicleCamRendering, false) ||
-        invoke_bool_0(kNatIsFullFirstPersonMode, false) ||
-        invoke_bool_3b(kNatIsFirstPersonCamActive, true, false, true, false) ||
-        invoke_bool_0(kNatIsAimCamActive, false) ||
-        invoke_bool_0(kNatIsCamLookingBehind, false) ||
-        invoke_bool_0(kNatIsCinematicCamRendering, false) ||
-        invoke_bool_0(kNatIsGameplayHintActive, false) ||
-        invoke_bool_i32(kNatIsPlayerFreeAiming, player_idx, false)) {
+        invoke_bool_0(kNatIsFullFirstPersonMode, true) ||
+        invoke_bool_3b(kNatIsFirstPersonCamActive, true, false, true, true) ||
+        invoke_bool_0(kNatIsAimCamActive, true) ||
+        invoke_bool_0(kNatIsCamLookingBehind, true) ||
+        invoke_bool_0(kNatIsCinematicCamRendering, true) ||
+        invoke_bool_0(kNatIsGameplayHintActive, true) ||
+        invoke_bool_i32(kNatIsPlayerFreeAiming, player_idx, true)) {
         invalidate_drive_state(false);
         return;
     }
 
     const vise::NativeHandle ped = invoke_handle_0(kNatPlayerPedId);
-    if (!ped.valid() || !invoke_bool_handle(kNatDoesEntityExist, ped, false)) {
+    if (!ped.valid() ||
+        !invoke_bool_handle(kNatDoesEntityExist, ped, false) ||
+        invoke_bool_handle(kNatIsEntityDead, ped, true)) {
         invalidate_drive_state(true);
         return;
     }
 
-    if (invoke_bool_handle(kNatIsPedDoingDriveby, ped, false)) {
+    if (invoke_bool_handle(kNatIsPedDoingDriveby, ped, true)) {
         invalidate_drive_state(false);
         return;
     }
@@ -1483,12 +1491,17 @@ void rollback_registrations()
         g_hook_update_suppression = {};
     }
 
-    // Keep trampoline pointers valid until any in-flight camera-thread hook calls quiesce.
-    for (int i = 0; i < 100 && g_active_hook_calls.load(std::memory_order_acquire) > 0u; ++i) {
+    // Brief grace period to close prologue-preemption window, then quiesce hooks & ticks.
+    Sleep(2);
+    for (int i = 0; i < 100 &&
+         (g_active_hook_calls.load(std::memory_order_acquire) > 0u ||
+          g_active_tick_calls.load(std::memory_order_acquire) > 0u); ++i) {
         Sleep(1);
     }
 
-    if (g_active_hook_calls.load(std::memory_order_acquire) == 0u) {
+    const bool drained = (g_active_hook_calls.load(std::memory_order_acquire) == 0u &&
+                          g_active_tick_calls.load(std::memory_order_acquire) == 0u);
+    if (drained) {
         g_orig_update_suppression.store(nullptr, std::memory_order_release);
         g_orig_update_orientation.store(nullptr, std::memory_order_release);
         std::atomic_ref<UpdateSuppressionFn>(g_orig_update_suppression_raw).store(nullptr, std::memory_order_release);
@@ -1498,13 +1511,13 @@ void rollback_registrations()
         g_get_active_director.store(nullptr, std::memory_order_release);
         g_get_gameplay_director.store(nullptr, std::memory_order_release);
         g_get_cam_global_flags.store(nullptr, std::memory_order_release);
+        g_image_base       = 0;
+        g_image_size       = 0;
+        g_reverse_until_ms = 0u;
+        g_last_cam_epoch   = 0u;
+        g_last_helper_ptr  = nullptr;
+        g_last_qpc_tick    = 0;
     }
-    g_image_base              = 0;
-    g_image_size              = 0;
-    g_reverse_until_ms        = 0u;
-    g_last_cam_epoch          = 0u;
-    g_last_helper_ptr         = nullptr;
-    g_last_qpc_tick           = 0;
 }
 
 } // namespace
@@ -1634,11 +1647,9 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
     const bool had_hooks = vise_handle_valid(g_hook_update_suppression) ||
                            vise_handle_valid(g_hook_update_orientation) ||
                            vise_handle_valid(g_tick_handle);
-    rollback_registrations();
-
     if (had_hooks) {
         log_line(VISE_LOG_INFO, true,
-                 "shutdown: cleanly unregistered 2 hooks & tick (boosted_frames=%llu linear_dt_frames=%llu supp_ramps=%llu manual_look_skips=%llu)",
+                 "shutdown: unregistering 2 hooks & tick (boosted_frames=%llu linear_dt_frames=%llu supp_ramps=%llu manual_look_skips=%llu)",
                  static_cast<unsigned long long>(g_boosted_frames.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_linear_dt_frames.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_supp_ramps.load(std::memory_order_relaxed)),
@@ -1647,6 +1658,11 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
         log_line(VISE_LOG_INFO, true, "shutdown: inert (no active hooks)");
     }
 
-    g_host = vise::Host(nullptr);
+    rollback_registrations();
+
+    if (g_active_hook_calls.load(std::memory_order_acquire) == 0u &&
+        g_active_tick_calls.load(std::memory_order_acquire) == 0u) {
+        g_host = vise::Host(nullptr);
+    }
     close_log_file();
 }

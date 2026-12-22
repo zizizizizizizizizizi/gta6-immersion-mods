@@ -20,12 +20,14 @@
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <mferror.h>
+#include <propidl.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <share.h>
 #include <string>
 #include <vector>
@@ -52,6 +54,13 @@ public:
         if (!file_) {
             err_out = "failed to open WAV file";
             return false;
+        }
+
+        long long actual_file_size = 0;
+        if (_fseeki64(file_, 0, SEEK_END) == 0) {
+            actual_file_size = _ftelli64(file_);
+            if (actual_file_size < 0) actual_file_size = 0;
+            (void)_fseeki64(file_, 0, SEEK_SET);
         }
 
         uint8_t riff[12] = {};
@@ -126,11 +135,20 @@ public:
                 block_align_ = block_align;
                 found_fmt    = true;
             } else if (std::memcmp(hdr, "data", 4) == 0) {
-                data_bytes_remaining_ = chunk_size;
+                data_start_offset_ = _ftelli64(file_);
+                uint64_t clamped_bytes = chunk_size;
+                if (data_start_offset_ >= 0 && actual_file_size >= data_start_offset_) {
+                    const uint64_t avail_bytes = static_cast<uint64_t>(actual_file_size - data_start_offset_);
+                    if (clamped_bytes > avail_bytes) clamped_bytes = avail_bytes;
+                } else {
+                    clamped_bytes = 0u;
+                }
+                data_bytes_total_     = clamped_bytes;
+                data_bytes_remaining_ = clamped_bytes;
                 found_data = true;
                 break;
             } else {
-                const uint64_t skip = static_cast<uint64_t>(chunk_size) + (chunk_size & 1u);
+                const uint64_t skip = static_cast<uint64_t>(chunk_size);
                 if (_fseeki64(file_, static_cast<long long>(skip), SEEK_CUR) != 0) break;
             }
             if ((chunk_size & 1u) != 0u && !found_data) {
@@ -148,6 +166,12 @@ public:
         src_pos_ = 0.0;
         src_buf_.clear();
         eof_file_ = false;
+        if (block_align_ > 0u && src_rate_ > 0u) {
+            const uint64_t total_frames = data_bytes_total_ / block_align_;
+            duration_ms_ = (total_frames * 1000ull) / src_rate_;
+        } else {
+            duration_ms_ = 0u;
+        }
         return true;
     }
 
@@ -158,13 +182,58 @@ public:
             file_ = nullptr;
         }
         src_buf_.clear();
-        data_bytes_remaining_ = 0;
+        data_start_offset_    = 0;
+        data_bytes_total_     = 0u;
+        data_bytes_remaining_ = 0u;
+        duration_ms_          = 0u;
         eof_file_ = true;
     }
 
     bool is_open() const noexcept { return file_ != nullptr; }
     uint32_t source_sample_rate() const noexcept { return src_rate_; }
     uint16_t source_channels() const noexcept { return src_ch_; }
+    uint64_t duration_ms() const noexcept { return duration_ms_; }
+
+    // Fast header-only WAV duration probe (returns 0 if not a valid PCM/float RIFF WAV).
+    static uint64_t probe_duration_ms(const std::wstring& path)
+    {
+        WavDecoder tmp;
+        std::string err;
+        if (!tmp.open(path, err)) return 0u;
+        return tmp.duration_ms();
+    }
+
+    // Seeks directly to `target_ms` inside the WAV data chunk. Clamps safely to valid frame range.
+    bool seek_ms(uint64_t target_ms)
+    {
+        if (!file_ || block_align_ == 0u || src_rate_ == 0u || data_start_offset_ < 0) return false;
+        const uint64_t total_frames = data_bytes_total_ / block_align_;
+        if (total_frames == 0u) return false;
+        // Overflow-safe ms -> frame conversion for any uint64_t target_ms.
+        const uint64_t sr = static_cast<uint64_t>(src_rate_);
+        const uint64_t whole_sec = target_ms / 1000ull;
+        const uint64_t rem_ms    = target_ms % 1000ull;
+        uint64_t target_frame = total_frames;
+        if (whole_sec <= (std::numeric_limits<uint64_t>::max)() / sr) {
+            const uint64_t sec_frames = whole_sec * sr;
+            const uint64_t rem_frames = (rem_ms * sr) / 1000ull;
+            if (sec_frames <= (std::numeric_limits<uint64_t>::max)() - rem_frames) {
+                target_frame = sec_frames + rem_frames;
+            }
+        }
+        if (target_frame >= total_frames) {
+            target_frame = total_frames - 1u;
+        }
+        const uint64_t byte_off = target_frame * static_cast<uint64_t>(block_align_);
+        if (_fseeki64(file_, data_start_offset_ + static_cast<long long>(byte_off), SEEK_SET) != 0) {
+            return false;
+        }
+        data_bytes_remaining_ = data_bytes_total_ - byte_off;
+        src_buf_.clear();
+        src_pos_  = 0.0;
+        eof_file_ = (data_bytes_remaining_ < block_align_);
+        return true;
+    }
 
     // Decodes up to `max_frames` of 48 kHz interleaved stereo float32 into `out_lr`.
     // Returns number of frames produced (0 indicates EOF).
@@ -325,7 +394,10 @@ private:
     uint32_t             src_rate_             = kDecodeSampleRate;
     uint16_t             src_bits_             = 16u;
     uint16_t             block_align_          = 4u;
+    long long            data_start_offset_    = 0;
+    uint64_t             data_bytes_total_     = 0u;
     uint64_t             data_bytes_remaining_ = 0u;
+    uint64_t             duration_ms_          = 0u;
     bool                 eof_file_             = true;
     double               ratio_                = 1.0;
     double               src_pos_              = 0.0;
@@ -513,8 +585,15 @@ public:
             }
         }
 
+        // Query exact presentation duration via MF_PD_DURATION (100-ns units -> ms).
+        duration_ms_ = query_reader_duration_ms(reader_);
+
         leftover_.clear();
-        leftover_pos_ = 0;
+        leftover_pos_                = 0;
+        seek_target_hns_             = 0;
+        seek_preroll_trimmed_frames_ = 0u;
+        last_preroll_ts_hns_         = -1;
+        stuck_ts_count_              = 0u;
         eof_ = false;
         return true;
     }
@@ -526,20 +605,111 @@ public:
             reader_ = nullptr;
         }
         leftover_.clear();
-        leftover_pos_ = 0;
+        leftover_pos_                = 0;
+        duration_ms_                 = 0u;
+        seek_target_hns_             = 0;
+        seek_preroll_trimmed_frames_ = 0u;
+        last_preroll_ts_hns_         = -1;
+        stuck_ts_count_              = 0u;
         eof_ = true;
     }
 
     bool is_open() const noexcept { return reader_ != nullptr; }
+    uint64_t duration_ms() const noexcept { return duration_ms_; }
+
+    static uint64_t query_reader_duration_ms(IMFSourceReader* reader)
+    {
+        if (!reader) return 0u;
+        PROPVARIANT var;
+        PropVariantInit(&var);
+        uint64_t ms = 0u;
+        const HRESULT hr = reader->GetPresentationAttribute(
+            static_cast<DWORD>(MF_SOURCE_READER_MEDIASOURCE),
+            MF_PD_DURATION,
+            &var);
+        if (SUCCEEDED(hr)) {
+            if (var.vt == VT_UI8) {
+                ms = var.uhVal.QuadPart / 10000ull;
+            } else if (var.vt == VT_I8 && var.hVal.QuadPart > 0) {
+                ms = static_cast<uint64_t>(var.hVal.QuadPart) / 10000ull;
+            }
+        }
+        PropVariantClear(&var);
+        return ms;
+    }
+
+    static uint64_t probe_duration_ms(MediaFoundationRuntime& rt, const std::wstring& path)
+    {
+        if (!rt.ready()) return 0u;
+        IMFSourceReader* reader = nullptr;
+        const HRESULT hr = rt.create_source_reader()(path.c_str(), nullptr, &reader);
+        if (FAILED(hr) || !reader) return 0u;
+        const uint64_t ms = query_reader_duration_ms(reader);
+        reader->Release();
+        return ms;
+    }
+
+    // Seeks directly to `target_ms` via IMFSourceReader::SetCurrentPosition (100-ns units),
+    // PLUS arms `seek_target_hns_` so any pre-roll samples before `target_ms` (e.g. VBR MP3 or
+    // FLAC without fine seektables where MF snaps to an earlier keyframe/0ms) are trimmed with
+    // sample accuracy inside read_frames_48k().
+    bool seek_ms(uint64_t target_ms)
+    {
+        if (!reader_) return false;
+        leftover_.clear();
+        leftover_pos_                = 0;
+        eof_                         = false;
+        seek_target_hns_             = 0;
+        seek_preroll_trimmed_frames_ = 0u;
+        last_preroll_ts_hns_         = -1;
+        stuck_ts_count_              = 0u;
+
+        uint64_t clamped_ms = target_ms;
+        if (duration_ms_ > 0u) {
+            if (duration_ms_ <= 500u) {
+                return true; // Very short clip: start cleanly at 0ms without seeking into EOF tail.
+            }
+            if (clamped_ms >= duration_ms_ - 250u) {
+                clamped_ms = duration_ms_ - 250u;
+            }
+        }
+        constexpr uint64_t kMaxHnsMs = static_cast<uint64_t>((std::numeric_limits<LONGLONG>::max)() / 10000LL);
+        if (clamped_ms > kMaxHnsMs) {
+            clamped_ms = kMaxHnsMs;
+        }
+        const LONGLONG target_hns = static_cast<LONGLONG>(clamped_ms) * 10000LL;
+        PROPVARIANT pos;
+        PropVariantInit(&pos);
+        pos.vt = VT_I8;
+        pos.hVal.QuadPart = target_hns;
+        const HRESULT hr = reader_->SetCurrentPosition(GUID_NULL, pos);
+        PropVariantClear(&pos);
+        if (FAILED(hr)) {
+            // Do NOT arm a potentially huge pre-roll trim when SetCurrentPosition failed; start from 0ms.
+            seek_target_hns_ = 0;
+            return false;
+        }
+        seek_target_hns_ = target_hns;
+        return true;
+    }
 
     uint32_t read_frames_48k(float* out_lr, uint32_t max_frames)
+    {
+        return read_frames_48k(out_lr, max_frames, []() noexcept { return false; });
+    }
+
+    template <typename AbortFn>
+    uint32_t read_frames_48k(float* out_lr, uint32_t max_frames, AbortFn&& should_abort)
     {
         if (!reader_ || !out_lr || max_frames == 0u) return 0u;
         uint32_t written = 0u;
         uint32_t empty_reads = 0u;
         constexpr uint32_t kMaxConsecutiveEmptyReads = 64u;
+        constexpr uint64_t kMaxPrerollTrimFrames     = static_cast<uint64_t>(kDecodeSampleRate) * 15ull;
 
         while (written < max_frames) {
+            if (should_abort()) break;
+
             const size_t avail_frames = (leftover_.size() - leftover_pos_) / 2u;
             if (avail_frames > 0u) {
                 const uint32_t take = static_cast<uint32_t>((std::min<size_t>)(max_frames - written, avail_frames));
@@ -558,13 +728,14 @@ public:
             if (eof_) break;
 
             DWORD flags = 0;
+            LONGLONG sample_ts_hns = 0;
             IMFSample* sample = nullptr;
             const HRESULT hr = reader_->ReadSample(
                 static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM),
                 0,
                 nullptr,
                 &flags,
-                nullptr,
+                &sample_ts_hns,
                 &sample);
 
             if (FAILED(hr) || (flags & MF_SOURCE_READERF_ERROR) != 0) {
@@ -605,6 +776,7 @@ public:
             }
 
             bool got_audio = false;
+            bool trimmed_preroll = false;
             IMFMediaBuffer* buf = nullptr;
             if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf) {
                 BYTE* ptr = nullptr;
@@ -612,10 +784,58 @@ public:
                 if (SUCCEEDED(buf->Lock(&ptr, nullptr, &len)) && ptr && len >= 8u) {
                     const size_t frames = len / (sizeof(float) * 2u);
                     if (frames > 0u) {
-                        leftover_.resize(frames * 2u);
-                        std::memcpy(leftover_.data(), ptr, frames * 2u * sizeof(float));
-                        leftover_pos_ = 0;
-                        got_audio = true;
+                        size_t skip_frames = 0u;
+                        if (seek_target_hns_ > 0) {
+                            // Disarm pre-roll trimming on invalid/non-monotonic/stuck timestamps or bounded budget exhaustion.
+                            if (sample_ts_hns < 0) {
+                                seek_target_hns_ = 0;
+                            } else if (last_preroll_ts_hns_ >= 0 && sample_ts_hns <= last_preroll_ts_hns_) {
+                                if (++stuck_ts_count_ >= 4u) {
+                                    seek_target_hns_ = 0;
+                                }
+                            } else {
+                                stuck_ts_count_ = 0u;
+                            }
+
+                            if (seek_target_hns_ > 0 && seek_preroll_trimmed_frames_ >= kMaxPrerollTrimFrames) {
+                                seek_target_hns_ = 0;
+                            }
+
+                            if (seek_target_hns_ > 0) {
+                                const uint64_t ts_u  = static_cast<uint64_t>(sample_ts_hns);
+                                const uint64_t tgt_u = static_cast<uint64_t>(seek_target_hns_);
+                                const uint64_t frames_u = static_cast<uint64_t>(frames);
+                                const uint64_t dur_hns_u = (frames_u <= ((std::numeric_limits<uint64_t>::max)() / 10000000ull))
+                                    ? ((frames_u * 10000000ull) / kDecodeSampleRate)
+                                    : (std::numeric_limits<uint64_t>::max)();
+                                if (ts_u < tgt_u) {
+                                    const uint64_t diff_hns = tgt_u - ts_u;
+                                    if (dur_hns_u <= diff_hns) {
+                                        skip_frames = frames;
+                                        trimmed_preroll = true;
+                                        seek_preroll_trimmed_frames_ += frames_u;
+                                        last_preroll_ts_hns_ = sample_ts_hns;
+                                    } else {
+                                        const uint64_t sec_f = (diff_hns / 10000000ull) * kDecodeSampleRate;
+                                        const uint64_t rem_f = ((diff_hns % 10000000ull) * kDecodeSampleRate) / 10000000ull;
+                                        const uint64_t skip_u = sec_f + rem_f;
+                                        skip_frames = (skip_u > frames_u) ? frames : static_cast<size_t>(skip_u);
+                                        seek_target_hns_ = 0;
+                                    }
+                                } else {
+                                    seek_target_hns_ = 0;
+                                }
+                            }
+                        }
+                        const size_t keep_frames = frames - skip_frames;
+                        if (keep_frames > 0u) {
+                            leftover_.resize(keep_frames * 2u);
+                            std::memcpy(leftover_.data(),
+                                        ptr + skip_frames * sizeof(float) * 2u,
+                                        keep_frames * 2u * sizeof(float));
+                            leftover_pos_ = 0;
+                            got_audio = true;
+                        }
                     }
                     buf->Unlock();
                 }
@@ -623,7 +843,7 @@ public:
             }
             sample->Release();
 
-            if (got_audio) {
+            if (got_audio || trimmed_preroll) {
                 empty_reads = 0u;
             } else if (++empty_reads >= kMaxConsecutiveEmptyReads) {
                 eof_ = true;
@@ -635,10 +855,15 @@ public:
     }
 
 private:
-    IMFSourceReader*   reader_       = nullptr;
+    IMFSourceReader*   reader_                      = nullptr;
     std::vector<float> leftover_;
-    size_t             leftover_pos_ = 0;
-    bool               eof_          = true;
+    size_t             leftover_pos_                = 0;
+    uint64_t           duration_ms_                 = 0u;
+    LONGLONG           seek_target_hns_             = 0;
+    uint64_t           seek_preroll_trimmed_frames_ = 0u;
+    LONGLONG           last_preroll_ts_hns_         = -1;
+    uint32_t           stuck_ts_count_              = 0u;
+    bool               eof_                         = true;
 };
 
 // Unified decoder: built-in WAV for .wav (zero COM/MF latency), Media Foundation for everything else
@@ -693,6 +918,47 @@ public:
         if (mode_ == Mode::Wav) return wav_.read_frames_48k(out_lr, max_frames);
         if (mode_ == Mode::Mf)  return mf_.read_frames_48k(out_lr, max_frames);
         return 0u;
+    }
+
+    template <typename AbortFn>
+    uint32_t read_frames_48k(float* out_lr, uint32_t max_frames, AbortFn&& should_abort)
+    {
+        if (should_abort()) return 0u;
+        if (mode_ == Mode::Wav) return wav_.read_frames_48k(out_lr, max_frames);
+        if (mode_ == Mode::Mf)  return mf_.read_frames_48k(out_lr, max_frames, should_abort);
+        return 0u;
+    }
+
+    uint64_t duration_ms() const noexcept
+    {
+        if (mode_ == Mode::Wav) return wav_.duration_ms();
+        if (mode_ == Mode::Mf)  return mf_.duration_ms();
+        return 0u;
+    }
+
+    bool seek_ms(uint64_t target_ms)
+    {
+        if (target_ms == 0u) return true;
+        if (mode_ == Mode::Wav) return wav_.seek_ms(target_ms);
+        if (mode_ == Mode::Mf)  return mf_.seek_ms(target_ms);
+        return false;
+    }
+
+    static uint64_t probe_duration_ms(MediaFoundationRuntime& mf, const std::wstring& path)
+    {
+        const size_t dot = path.find_last_of(L'.');
+        std::wstring ext = (dot != std::wstring::npos) ? path.substr(dot) : L"";
+        for (wchar_t& ch : ext) {
+            if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+        }
+        if (ext == L".wav") {
+            const uint64_t w = WavDecoder::probe_duration_ms(path);
+            if (w > 0u) return w;
+            return MfDecoder::probe_duration_ms(mf, path);
+        }
+        const uint64_t m = MfDecoder::probe_duration_ms(mf, path);
+        if (m > 0u) return m;
+        return WavDecoder::probe_duration_ms(path);
     }
 
     bool is_open() const noexcept { return mode_ != Mode::None; }
