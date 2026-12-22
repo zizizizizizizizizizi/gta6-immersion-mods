@@ -201,6 +201,9 @@ private:
             // Prepare the INACTIVE bank so the audio thread can finish/fade out the old bank safely.
             const uint32_t cur_bank  = active_bank_.load(std::memory_order_acquire) & 1u;
             const uint32_t next_bank = 1u - cur_bank;
+            for (int w = 0; w < 50 && audio_in_flight_.load(std::memory_order_acquire) != 0u; ++w) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
             auto& bank = (*banks_)[next_bank];
             bank.begin_generation(target_gen);
 

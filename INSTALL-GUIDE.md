@@ -44,7 +44,7 @@ Optional flags:
 ## 4. Per-Mod File Map & Dependencies
 
 - **World Immersion & Roleplay:**
-  - `custom_radio` (`v1.2.0`): `bin\plugins\CustomRadio.asi`, `bin\plugins\CustomRadio.ini`, `vise-mods\custom-radio\README.txt` (+ creates 25 empty `vise-mods\custom-radio\stations\<station>\` folders without touching existing music). See [`CUSTOM-RADIO-RECOMMENDED-SONGS.md`](CUSTOM-RADIO-RECOMMENDED-SONGS.md).
+  - `custom_radio` (`v2.0.0`): `bin\plugins\CustomRadio.asi`, `bin\plugins\CustomRadio.ini`, `vise-mods\custom-radio\README.txt` (+ creates 25 empty `vise-mods\custom-radio\stations\<station>\` folders without touching existing music). See [`CUSTOM-RADIO-RECOMMENDED-SONGS.md`](CUSTOM-RADIO-RECOMMENDED-SONGS.md).
   - `world_seating` (`v1.1.0`): `bin\scripts\world_seating.luau` *(requires `vise-luau.asi` + `bin\scripts\lib\prompt_hub.luau`; optional synergy with `motel_sleep`)*.
   - `motel_sleep` (`v1.1.0`): `bin\scripts\motel_sleep.luau` *(requires `vise-luau.asi` + `bin\scripts\lib\prompt_hub.luau`; optional synergy with `world_seating`)*.
   - `gym_showers` (`v2.0.0`): `bin\scripts\gym_showers.luau`, `bin\scripts\gym_showers\shower_loop.wav` *(requires `vise-luau.asi` + `bin\scripts\lib\prompt_hub.luau`; optional synergy with `shower_cam_unlock`)*.

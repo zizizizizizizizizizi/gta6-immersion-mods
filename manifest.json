@@ -1,6 +1,6 @@
 {
   "schema": "gta6-mod-pack.v1",
-  "pack_version": "2026.12.22-r4",
+  "pack_version": "2026.12.22-r5",
   "target_game_build": "1.0.2.1",
   "requires": {
     "runner": "skuza-oss/vodka",
@@ -177,7 +177,7 @@
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/CutscenePhotoCam.asi",
           "install_rel": "bin/plugins/CutscenePhotoCam.asi",
-          "sha256": "a1d9ecb9b69f929c3175fb798c76fde801f194e4edcc4060454e59513a953330",
+          "sha256": "5966be014099c4402b69bbc7a6370873dbd9e2cac444bf1d983c8e7ab22970dc",
           "size_bytes": 260096,
           "preserve_if_exists": false
         },
@@ -206,7 +206,7 @@
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/InnocentBystander.asi",
           "install_rel": "bin/plugins/InnocentBystander.asi",
-          "sha256": "5a765fdc24f713210ee7306b785dcf985b52726aa82421e61e5c3c10c067d6f1",
+          "sha256": "c308b93e0250a0f3575e00ad87cc2137fd1645d7acb6ffe73fff9b4965678207",
           "size_bytes": 238592,
           "preserve_if_exists": false
         },
@@ -240,7 +240,7 @@
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/SnappyMenus.asi",
           "install_rel": "bin/plugins/SnappyMenus.asi",
-          "sha256": "62343b84ede59e04e7b58af3d20c49bb0b90cd2ee612f1c623cd5b122eff7825",
+          "sha256": "64db1949bd3125d2378f8d571101b583d391cd371c7a7173854fca9854fee7d4",
           "size_bytes": 242176,
           "preserve_if_exists": false
         },
@@ -269,7 +269,7 @@
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/BetterAtm.asi",
           "install_rel": "bin/plugins/BetterAtm.asi",
-          "sha256": "f9f2f6a6ccd18494e96f5ddeecc533de79d202db12e25525a119207bce96ec14",
+          "sha256": "3b57eece3929092620a48300b783f941554dd2138f206b04940cb5aba4d4c559",
           "size_bytes": 214528,
           "preserve_if_exists": false
         },
@@ -437,26 +437,26 @@
       "id": "custom_radio",
       "name": "Custom Radio Songs",
       "type": "asi",
-      "version": "1.2.0",
+      "version": "2.0.0",
       "source": "src/custom_radio/CustomRadio.cpp",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Drop your own .mp3/.flac/.m4a/.wav tracks into vise-mods/custom-radio/stations/<station>/ (survives VODKA bin/ swaps; no copyrighted audio included) for lock-free 48 kHz real-time car-radio mixing with native 3D spatialization, seamless running-car outside-speaker persistence when you step out with the engine on, vanilla DJ banter preservation, automatic Artist - Title Radio Wheel HUD display, per-track tracks.ini loudness gain, zero hot-path hitches, and 100% pass-through when empty. See CUSTOM-RADIO-RECOMMENDED-SONGS.md.",
+      "summary": "Drop your own .mp3/.flac/.m4a/.wav tracks into vise-mods/custom-radio/stations/<station>/ (survives VODKA bin/ swaps; no copyrighted audio included). Real-time 48 kHz mix-frame-paced car-radio injector (zero 2x-3x speed-up/static across shared wave players) with native 3D spatialization, seamless outside-speaker playback when exiting with engine running, instant collision-free Artist/Title Radio Wheel HUD display, zero dead-air EOF transitions (even in idle camera), per-track tracks.ini loudness gain, and 100% pass-through when empty.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/CustomRadio.asi",
           "install_rel": "bin/plugins/CustomRadio.asi",
-          "sha256": "7b2a6d32f225f92f5a7bb75cad727a17cb83f08a8e3c4ba8c28adc80ba96af62",
-          "size_bytes": 352256,
+          "sha256": "89a757137bd655ea9b9e049e9f92269bb7af16f03c996cf6b03d48019b22a415",
+          "size_bytes": 361472,
           "preserve_if_exists": false
         },
         {
           "kind": "config",
           "pack_rel": "pack/bin/plugins/CustomRadio.ini",
           "install_rel": "bin/plugins/CustomRadio.ini",
-          "sha256": "74d21e5ddf729698ed987a67e08b2af0d3238c151f22692afad5a90bc991471d",
-          "size_bytes": 2846,
+          "sha256": "c00742bc5018509654b428485d3ab9356ab8ca22ee465c2350f8d06daefab043",
+          "size_bytes": 2989,
           "preserve_if_exists": true
         },
         {

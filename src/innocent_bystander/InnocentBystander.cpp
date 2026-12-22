@@ -478,8 +478,11 @@ bool verify_signature(const char* name, uint64_t rva, std::span<const uint8_t> e
         char got_hex[96] = {};
         size_t pos = 0;
         for (size_t i = 0; i < expected.size() && pos + 4 < sizeof(got_hex); ++i) {
-            pos += static_cast<size_t>(std::snprintf(got_hex + pos, sizeof(got_hex) - pos, "%s%02X",
-                                                     i ? " " : "", actual[i]));
+            const int n = std::snprintf(got_hex + pos, sizeof(got_hex) - pos, "%s%02X",
+                                        i ? " " : "", actual[i]);
+            if (n <= 0) break;
+            const size_t rem = sizeof(got_hex) - 1u - pos;
+            pos += (static_cast<size_t>(n) < rem) ? static_cast<size_t>(n) : rem;
         }
         log_line(VISE_LOG_WARN, true,
                  "signature mismatch at %s (RVA 0x%llX): got [%s] — staying inert for safety",

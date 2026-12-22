@@ -36,12 +36,15 @@
 #include <vise.hpp>
 
 #include "AudioStreamer.hpp"
+#include "HudLabelPool.hpp"
+#include "MixFramePacer.hpp"
 #include "RingBuffer.hpp"
 #include "StationCatalog.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
@@ -53,6 +56,7 @@
 #include <share.h>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -61,7 +65,7 @@ namespace {
 using namespace custom_radio;
 
 constexpr const char* kPluginName    = "CustomRadio";
-constexpr const char* kPluginVersion = "1.2.0";
+constexpr const char* kPluginVersion = "2.0.0";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 // Verified GTA VI 1.0.2.1 (game_scarlett_master.exe) PE identity.
@@ -88,8 +92,13 @@ constexpr uint64_t kRvaGetTrackTextId       = 0x02462C30ull; // uint32_t(void* r
 constexpr uint64_t kRvaAudioLock            = 0x00004B40ull; // void(void* csToken)
 constexpr uint64_t kRvaAudioUnlock          = 0x04D9DAB0ull; // void(void* csToken)
 constexpr uint64_t kRvaMixBufManagerPtr     = 0x0A923120ull; // void** -> [+0x28] = float* mixBufBase
+constexpr uint64_t kRvaAudioMixerPtr        = 0x0A924088ull; // void** -> g_AudioMixer ([+0x1548] = uint32_t m_NumMixFrames)
 constexpr uint64_t kRvaRadioAudioEntityPtr  = 0x0AB5CDF8ull; // void** -> g_RadioAudioEntity
 constexpr uint64_t kRvaAudioScriptLock      = 0x0AAD44E0ull; // sysCriticalSectionToken g_AudioScriptLock
+
+// Verified instruction sites proving g_AudioMixer (+0x1548) increments strictly once per 5.333ms mix tick.
+constexpr uint64_t kRvaGenerateFrameReadMix = 0x00035870ull; // mov rax, [g_AudioMixer]; mov edx, [rax+0x1548]
+constexpr uint64_t kRvaMixBuffersIncFrame   = 0x006D9128ull; // inc dword ptr [rsi+0x1548]
 
 // Verified struct offsets (1.0.2.1).
 constexpr size_t kOffWpMixBufIds         = 0x0008u; // uint16_t[4] mixBufIndex per channel (0xFFFF = unused)
@@ -97,6 +106,7 @@ constexpr size_t kOffWpSoundId           = 0x0034u; // uint16_t WP_SOUND_ID (mat
 constexpr size_t kOffWpNumChannels       = 0x0078u; // uint16_t channel count (1=mono, 2=stereo)
 constexpr size_t kOffWpHeadroomDb        = 0x00ECu; // float WP_HEADROOM (dB, from waveHeader+0x0A * 0.01f)
 constexpr size_t kOffMixMgrBufBase       = 0x0028u; // float* base pointer of 256-float mix buffers
+constexpr size_t kOffAudioMixerNumFrames = 0x1548u; // uint32_t m_NumMixFrames (incremented once per 256-sample tick)
 
 constexpr size_t kOffSlotStationPtr      = 0x01C0u; // audRadioStation* tuned station on player radio slot
 constexpr size_t kOffSlotRadioIsOn       = 0x03D7u; // uint8_t radio power state on player radio slot
@@ -150,6 +160,15 @@ constexpr std::array<uint8_t, 16> kSigAudioUnlock = {
     0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10, 0x75, 0x2A,
     0x49, 0xB8, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF
 };
+// 0x00035870: mov rax, [rip+0x0A8EE811] (g_AudioMixer 0x0A924088); mov edx, [rax+0x1548]
+constexpr std::array<uint8_t, 13> kSigGenerateFrameReadMix = {
+    0x48, 0x8B, 0x05, 0x11, 0xE8, 0x8E, 0x0A,
+    0x8B, 0x90, 0x48, 0x15, 0x00, 0x00
+};
+// 0x006D9128: inc dword ptr [rsi+0x1548]
+constexpr std::array<uint8_t, 6> kSigMixBuffersIncFrame = {
+    0xFF, 0x86, 0x48, 0x15, 0x00, 0x00
+};
 
 // Verified 1.0.2.1 native hashes (profiles/natives.1.0.2.1.json).
 constexpr uint64_t kNatIsLoadingScreenActive    = 0x6F9A64F38E2B40A7ull; // ()->b
@@ -183,6 +202,14 @@ vise_handle_t g_tick_handle{};
 WavePlayerGenerateFn  g_orig_generate    = nullptr;
 FindEntityRadioTextFn g_orig_song_text   = nullptr;
 FindEntityRadioTextFn g_orig_artist_text = nullptr;
+
+std::atomic<bool>     g_shutting_down{false};
+std::atomic<uint32_t> g_hook_in_flight{0u};
+
+struct ActiveHookScope {
+    ActiveHookScope() noexcept  { g_hook_in_flight.fetch_add(1u, std::memory_order_acq_rel); }
+    ~ActiveHookScope() noexcept { g_hook_in_flight.fetch_sub(1u, std::memory_order_release); }
+};
 
 uint64_t g_nat_set_text_label   = 0u; // Resolved dynamically: VISE::_SET_TEXT_LABEL
 uint64_t g_nat_clear_text_label = 0u; // Resolved dynamically: VISE::_CLEAR_TEXT_LABEL
@@ -219,7 +246,7 @@ struct Config {
     std::atomic<bool>    compensate_headroom{true};    // Match native WP_HEADROOM (+0xEC)
     std::atomic<int>     fade_ms{25};                  // Smooth fade-in/out ramp (5..250 ms)
     std::atomic<bool>    replace_dj_chatter{false};    // Keep vanilla DJ intros/commercials by default
-    std::atomic<bool>    advance_vanilla_on_end{true}; // Cleanly step to next vanilla boundary after custom EOF
+    std::atomic<bool>    advance_vanilla_on_end{false};// Disabled by default: SKIP_RADIO_FORWARD (+300s) causes re-stream dead air
     std::atomic<bool>    hud_text_override{true};      // Show custom Artist & Title on native Radio Wheel HUD
     std::atomic<bool>    debug_log{false};
     std::wstring         root_dir_override;            // Optional explicit folder path
@@ -229,27 +256,23 @@ struct Config {
 Config g_cfg{};
 
 // ---- Native HUD Song/Artist text override via VISE::_SET_TEXT_LABEL / _CLEAR_TEXT_LABEL -------
-// Uses real observed GTA VI radio track text-label hashes ("<trackTextId>S" / "<trackTextId>A")
-// alternating across a 2-slot pool so the Radio Wheel HUD detects consecutive custom tracks cleanly,
-// without double-hooking CText::FindEntry (which VISE owns) and without touching non-radio UI labels.
-// Published atomically by script tick, read lock-free by FindEntityRadioSongText/ArtistText hooks.
-struct RadioLabelPair {
-    uint32_t song_hash   = 0u;
-    uint32_t artist_hash = 0u;
-};
-
-RadioLabelPair        g_observed_radio_labels[2]{};
-size_t                g_observed_radio_label_count = 0u;
-uint32_t              g_owned_hud_song_hash        = 0u;
-uint32_t              g_owned_hud_artist_hash      = 0u;
+// Managed by HudLabelPool (script thread only): maintains >=3 verified global PRD0 radio label
+// pairs plus observed live pairs, guaranteeing every custom track returns a hash DISTINCT from
+// BOTH the previous custom track AND the underlying vanilla track so the Radio Wheel and
+// Now-Playing pop-up banner always re-query CText::FindEntry immediately.
+HudLabelPool          g_hud_pool{};
 
 std::atomic<bool>     g_hud_override_active{false};
 std::atomic<uint32_t> g_hud_song_hash{0u};
 std::atomic<uint32_t> g_hud_artist_hash{0u};
+std::atomic<uint32_t> g_last_orig_song_hash{0u};
+std::atomic<bool>     g_hud_collision_detected{false};
 std::atomic<uint64_t> g_player_ped_lo{0u};
 std::atomic<uint64_t> g_player_ped_hi{0u};
 std::atomic<uint64_t> g_player_veh_lo{0u};
 std::atomic<uint64_t> g_player_veh_hi{0u};
+std::atomic<uint64_t> g_prev_veh_lo{0u};
+std::atomic<uint64_t> g_prev_veh_hi{0u};
 
 // ---- Shared real-time audio state (script thread publishes -> audio thread consumes) ----------
 
@@ -260,18 +283,12 @@ std::atomic<uint16_t> g_target_sound_id{0xFFFFu};
 std::atomic<uint64_t> g_active_track_gen{0u};
 std::atomic<float>    g_active_track_gain_db{0.0f};
 std::atomic<uint64_t> g_mixer_frames_injected{0u};
+std::atomic<uint64_t> g_mixer_secondary_reuses{0u};
 std::atomic<uint64_t> g_hud_overrides_served{0u};
 std::atomic<float>    g_debug_last_headroom_db{0.0f};
 
 // Audio-thread-only state (NEVER touched from script thread).
-FadeEnvelope g_audio_fade{};
-FadeEnvelope g_vanilla_duck{};
-FadeEnvelope g_audio_release_env{};
-uint64_t     g_audio_last_gen     = 0u;
-uint16_t     g_audio_last_sid     = 0xFFFFu;
-uint16_t     g_audio_release_sid  = 0xFFFFu;
-bool         g_audio_had_audio    = false;
-bool         g_audio_recovering   = false;
+MixFramePacer g_pacer{};
 
 // ---- Script-thread-only radio library & playback state ----------------------------------------
 
@@ -295,9 +312,9 @@ uint32_t g_last_station_hash         = 0u;
 uint32_t g_last_track_sound_hash     = 0u;
 uint32_t g_last_track_text_id        = 0u;
 bool     g_custom_playing            = false;
+bool     g_pending_next_custom       = false;
 uint64_t g_next_gen                  = 1u;
 uint64_t g_playing_gen               = 0u;
-uint64_t g_hud_published_gen         = 0u;
 size_t   g_playing_bank_idx          = static_cast<size_t>(-1);
 size_t   g_playing_track_idx         = static_cast<size_t>(-1);
 uint64_t g_sound_id_missing_since_ms = 0u;
@@ -308,11 +325,11 @@ bool     g_attached_outside_veh      = false;
 uint64_t g_custom_tracks_started     = 0u;
 uint64_t g_last_summary_ms           = 0u;
 uint64_t g_last_sum_frames           = 0u;
+uint64_t g_last_sum_reuses           = 0u;
 uint64_t g_last_sum_hud              = 0u;
 uint64_t g_last_sum_tracks           = 0u;
-std::string g_pending_hud_title;
-std::string g_pending_hud_artist;
-uint32_t    g_pending_hud_text_id    = 0u;
+std::string g_active_hud_title;
+std::string g_active_hud_artist;
 uint64_t g_last_poll_ms              = 0u;
 uint64_t g_last_key_poll_ms          = 0u;
 bool     g_toggle_was_down           = false;
@@ -604,7 +621,7 @@ void load_config(const std::wstring& ini_path)
         } else if (key == "REPLACEDJCHATTER") {
             g_cfg.replace_dj_chatter.store(parse_bool(val, false), std::memory_order_relaxed);
         } else if (key == "ADVANCEVANILLAONEND") {
-            g_cfg.advance_vanilla_on_end.store(parse_bool(val, true), std::memory_order_relaxed);
+            g_cfg.advance_vanilla_on_end.store(parse_bool(val, false), std::memory_order_relaxed);
         } else if (key == "HUDTEXTOVERRIDE") {
             g_cfg.hud_text_override.store(parse_bool(val, true), std::memory_order_relaxed);
         } else if (key == "CUSTOMSTATIONHOST") {
@@ -966,25 +983,7 @@ void clear_vise_text_label(uint32_t label_hash)
 
 void record_observed_radio_text_id(uint32_t track_text_id)
 {
-    if (track_text_id <= 1u) return;
-    char s_buf[32] = {};
-    char a_buf[32] = {};
-    std::snprintf(s_buf, sizeof(s_buf), "%uS", track_text_id);
-    std::snprintf(a_buf, sizeof(a_buf), "%uA", track_text_id);
-    const uint32_t song_h   = joaat(s_buf);
-    const uint32_t artist_h = joaat(a_buf);
-    if (song_h == 0u || artist_h == 0u) return;
-
-    for (size_t i = 0; i < g_observed_radio_label_count; ++i) {
-        if (g_observed_radio_labels[i].song_hash == song_h) return;
-    }
-    if (g_observed_radio_label_count < 2u) {
-        g_observed_radio_labels[g_observed_radio_label_count++] = {song_h, artist_h};
-    } else {
-        // Keep the currently owned hash if any, replacing the other slot.
-        const size_t slot = (g_observed_radio_labels[0].song_hash == g_owned_hud_song_hash) ? 1u : 0u;
-        g_observed_radio_labels[slot] = {song_h, artist_h};
-    }
+    g_hud_pool.record_observed(track_text_id);
 }
 
 void clear_hud_text(bool allow_natives)
@@ -992,72 +991,45 @@ void clear_hud_text(bool allow_natives)
     g_hud_override_active.store(false, std::memory_order_release);
     g_hud_song_hash.store(0u, std::memory_order_release);
     g_hud_artist_hash.store(0u, std::memory_order_release);
-    if (allow_natives) {
-        if (g_owned_hud_song_hash != 0u) {
-            clear_vise_text_label(g_owned_hud_song_hash);
-        }
-        if (g_owned_hud_artist_hash != 0u) {
-            clear_vise_text_label(g_owned_hud_artist_hash);
-        }
-    }
-    g_owned_hud_song_hash   = 0u;
-    g_owned_hud_artist_hash = 0u;
+    g_hud_collision_detected.store(false, std::memory_order_release);
+    g_hud_pool.clear_owned([allow_natives](uint32_t h) {
+        if (allow_natives) clear_vise_text_label(h);
+    });
 }
 
 void publish_hud_text(const std::string& title, const std::string& artist, uint32_t track_text_id)
 {
-    const uint32_t prev_song = g_owned_hud_song_hash;
     clear_hud_text(true);
 
     if (!g_cfg.hud_text_override.load(std::memory_order_relaxed) || g_nat_set_text_label == 0u) {
         return;
     }
 
-    record_observed_radio_text_id(track_text_id);
+    const uint32_t avoid_vanilla = g_last_orig_song_hash.load(std::memory_order_acquire);
+    uint32_t chosen_song   = 0u;
+    uint32_t chosen_artist = 0u;
+    const bool ok = g_hud_pool.publish(
+        title,
+        artist,
+        track_text_id,
+        avoid_vanilla,
+        [](uint32_t h, const std::string& t) { return set_vise_text_label(h, t); },
+        [](uint32_t h) { clear_vise_text_label(h); },
+        chosen_song,
+        chosen_artist);
 
-    // Build candidate pool: observed live radio labels first, plus verified global PRD0 radio
-    // track IDs (1609 = Steppin' Out, 1416 = Raining Blood) as fallback so back-to-back custom
-    // tracks always alternate between 2 distinct loaded hashes (guaranteeing HUD refresh) and
-    // stations\custom\ still displays titles even if entered during a DJ segment.
-    std::array<RadioLabelPair, 4> candidates{};
-    size_t cand_count = 0u;
-    auto add_candidate = [&](RadioLabelPair p) {
-        if (p.song_hash == 0u || p.artist_hash == 0u || cand_count >= candidates.size()) return;
-        for (size_t i = 0; i < cand_count; ++i) {
-            if (candidates[i].song_hash == p.song_hash) return;
+    if (ok) {
+        g_hud_song_hash.store(chosen_song, std::memory_order_release);
+        g_hud_artist_hash.store(chosen_artist, std::memory_order_release);
+        g_hud_override_active.store(true, std::memory_order_release);
+        if (g_cfg.debug_log.load(std::memory_order_relaxed)) {
+            log_line(VISE_LOG_DEBUG, false,
+                     "HUD label bound: song=0x%08X artist=0x%08X (avoid_vanilla=0x%08X text_id=%u)",
+                     chosen_song, chosen_artist, avoid_vanilla, track_text_id);
         }
-        candidates[cand_count++] = p;
-    };
-
-    for (size_t i = 0; i < g_observed_radio_label_count; ++i) {
-        add_candidate(g_observed_radio_labels[i]);
-    }
-    if (cand_count < 2u) {
-        static const RadioLabelPair kFallbackPrd0Pairs[2] = {
-            {joaat("1609S"), joaat("1609A")},
-            {joaat("1416S"), joaat("1416A")},
-        };
-        add_candidate(kFallbackPrd0Pairs[0]);
-        add_candidate(kFallbackPrd0Pairs[1]);
-    }
-
-    // Two passes: prefer a loaded label hash distinct from `prev_song`, then allow reuse if only 1 loaded.
-    for (int pass = 0; pass < 2; ++pass) {
-        for (size_t i = 0; i < cand_count; ++i) {
-            const RadioLabelPair pair = candidates[i];
-            if (pass == 0 && prev_song != 0u && pair.song_hash == prev_song) continue;
-            if (set_vise_text_label(pair.song_hash, title) &&
-                set_vise_text_label(pair.artist_hash, artist)) {
-                g_owned_hud_song_hash   = pair.song_hash;
-                g_owned_hud_artist_hash = pair.artist_hash;
-                g_hud_song_hash.store(pair.song_hash, std::memory_order_release);
-                g_hud_artist_hash.store(pair.artist_hash, std::memory_order_release);
-                g_hud_override_active.store(true, std::memory_order_release);
-                return;
-            }
-            clear_vise_text_label(pair.song_hash);
-            clear_vise_text_label(pair.artist_hash);
-        }
+    } else {
+        log_line(VISE_LOG_WARN, false,
+                 "HUD label publish found no loaded PRD0 label slot (text_id=%u)", track_text_id);
     }
 }
 
@@ -1072,18 +1044,18 @@ void stop_custom_playback(bool reset_station_tracking, bool allow_natives = true
         clear_hud_text(allow_natives);
     }
     g_custom_playing            = false;
+    g_pending_next_custom       = false;
     g_playing_gen               = 0u;
-    g_hud_published_gen         = 0u;
     g_playing_bank_idx          = static_cast<size_t>(-1);
     g_playing_track_idx         = static_cast<size_t>(-1);
     g_sound_id_missing_since_ms = 0u;
-    g_pending_hud_title.clear();
-    g_pending_hud_artist.clear();
-    g_pending_hud_text_id       = 0u;
+    g_active_hud_title.clear();
+    g_active_hud_artist.clear();
     if (reset_station_tracking) {
         g_last_station_hash     = 0u;
         g_last_track_sound_hash = 0u;
         g_last_track_text_id    = 0u;
+        g_last_orig_song_hash.store(0u, std::memory_order_release);
     }
 }
 
@@ -1100,33 +1072,38 @@ bool start_custom_track(size_t bank_idx, uint16_t sound_id, uint32_t track_text_
     const uint64_t gen = ++g_next_gen;
 
     g_playing_gen               = gen;
-    g_hud_published_gen         = 0u;
     g_playing_bank_idx          = bank_idx;
     g_playing_track_idx         = tr_idx;
     g_sound_id_missing_since_ms = 0u;
+    g_pending_next_custom       = false;
     g_custom_playing            = true;
-    g_pending_hud_title         = tr.title;
-    g_pending_hud_artist        = tr.artist;
-    g_pending_hud_text_id       = track_text_id;
+    g_active_hud_title          = tr.title;
+    g_active_hud_artist         = tr.artist;
 
     g_active_track_gain_db.store(tr.gain_db, std::memory_order_relaxed);
     g_target_sound_id.store(sound_id, std::memory_order_release);
     g_active_track_gen.store(gen, std::memory_order_release);
     g_mixer_active.store(true, std::memory_order_release);
 
-    // Defer HUD text publish until worker confirms file opened & pre-buffered (prevents bogus HUD
-    // flash on corrupt files).
+    // Publish HUD text IMMEDIATELY (0 ms latency) on a label hash guaranteed distinct from both
+    // the previous custom hash and the underlying vanilla track hash, eliminating the 250 ms
+    // vanilla-text race on Radio Wheel / Now-Playing banners. If the background decoder later
+    // reports error_generation() for a corrupt file, rollback/quarantine immediately clears or
+    // replaces the HUD text.
+    publish_hud_text(tr.title, tr.artist, track_text_id);
+
     g_streamer.request_track(tr.full_path, gen);
     ++g_custom_tracks_started;
 
     log_line(VISE_LOG_INFO, true,
-             "playing custom track on %s: \"%s - %s\" (gain=%+.1fdB sound_id=%u gen=%llu)",
+             "playing custom track on %s: \"%s - %s\" (gain=%+.1fdB sound_id=%u gen=%llu hud=0x%08X)",
              bank.display_name.c_str(),
              tr.artist.c_str(),
              tr.title.c_str(),
              tr.gain_db,
              static_cast<unsigned>(sound_id),
-             static_cast<unsigned long long>(gen));
+             static_cast<unsigned long long>(gen),
+             g_hud_song_hash.load(std::memory_order_relaxed));
     return true;
 }
 
@@ -1260,11 +1237,53 @@ RadioProbe probe_player_radio(const vise::NativeHandle* outside_veh_fallback)
 // ---- Hook 1: Real-time 48 kHz audio mixer (audWavePlayer::GenerateFrame, RVA 0x00034EB0) ------
 // STRICTLY REAL-TIME SAFE: ZERO file I/O, ZERO heap allocations, ZERO mutexes, ZERO syscalls!
 
+inline bool read_audio_mix_frame(uint32_t& out_frame) noexcept
+{
+    void* const mixer = *reinterpret_cast<void* const*>(g_image_base + kRvaAudioMixerPtr);
+    const uint64_t maddr = reinterpret_cast<uint64_t>(mixer);
+    if (!is_canonical_user_addr(maddr, kOffAudioMixerNumFrames + sizeof(uint32_t))) {
+        return false;
+    }
+    out_frame = *reinterpret_cast<const uint32_t*>(maddr + kOffAudioMixerNumFrames);
+    return true;
+}
+
+inline bool resolve_wave_mix_buffers(const uint8_t* wp_bytes,
+                                     uint16_t& out_num_ch,
+                                     float*& out_buf_base,
+                                     float*& out_ch0,
+                                     float*& out_ch1) noexcept
+{
+    out_num_ch = *reinterpret_cast<const uint16_t*>(wp_bytes + kOffWpNumChannels);
+    if (out_num_ch == 0u || out_num_ch > 4u) return false;
+
+    const uint16_t buf_id_0 = *reinterpret_cast<const uint16_t*>(wp_bytes + kOffWpMixBufIds);
+    if (buf_id_0 == 0xFFFFu) return false;
+    const uint16_t buf_id_1 = (out_num_ch >= 2u)
+        ? *reinterpret_cast<const uint16_t*>(wp_bytes + kOffWpMixBufIds + 2u)
+        : 0xFFFFu;
+
+    void* const mix_mgr = *reinterpret_cast<void* const*>(g_image_base + kRvaMixBufManagerPtr);
+    if (!mix_mgr || reinterpret_cast<uintptr_t>(mix_mgr) < 0x10000u) return false;
+    out_buf_base = *reinterpret_cast<float* const*>(
+        static_cast<const uint8_t*>(mix_mgr) + kOffMixMgrBufBase);
+    if (!out_buf_base || reinterpret_cast<uintptr_t>(out_buf_base) < 0x10000u) return false;
+
+    out_ch0 = out_buf_base + (static_cast<size_t>(buf_id_0) << 8);
+    out_ch1 = (out_num_ch >= 2u && buf_id_1 != 0xFFFFu)
+        ? (out_buf_base + (static_cast<size_t>(buf_id_1) << 8))
+        : nullptr;
+    return true;
+}
+
 uint8_t __fastcall detour_generate_frame(void* wp)
 {
-    if (!g_orig_generate) return 0u;
-    const uint8_t ok = g_orig_generate(wp);
-    if (ok == 0u || !wp || reinterpret_cast<uintptr_t>(wp) < 0x10000u) {
+    ActiveHookScope hook_scope;
+    const auto orig_fn = std::atomic_ref<WavePlayerGenerateFn>(g_orig_generate).load(std::memory_order_acquire);
+    if (!orig_fn) return 0u;
+    const uint8_t ok = orig_fn(wp);
+    if (g_shutting_down.load(std::memory_order_acquire) ||
+        ok == 0u || !wp || reinterpret_cast<uintptr_t>(wp) < 0x10000u) {
         return ok;
     }
 
@@ -1276,129 +1295,39 @@ uint8_t __fastcall detour_generate_frame(void* wp)
     const bool active = g_cfg.enabled.load(std::memory_order_relaxed) &&
                         g_mixer_active.load(std::memory_order_acquire);
 
-    // Ultra-fast pass-through when disabled/inactive, with smooth vanilla fade-back on the
-    // previously ducked sound_id so EOF/ToggleKey/error stops never hard-pop back to 100%.
+    // Ultra-fast pass-through when disabled/inactive, with smooth per-mix-frame vanilla fade-back
+    // on the previously ducked sound_id so EOF/ToggleKey/error stops never hard-pop back to 100%.
     if (!active) {
-        if (g_audio_last_sid != 0xFFFFu) {
-            g_audio_release_sid = g_audio_last_sid;
-            g_audio_release_env.reset(g_vanilla_duck.current());
-            g_audio_release_env.ramp_to(1.0f, fade_frames);
-            g_audio_last_gen   = 0u;
-            g_audio_last_sid   = 0xFFFFu;
-            g_audio_had_audio  = false;
-            g_audio_recovering = false;
+        if (!g_pacer.needs_inactive_work()) {
+            return ok;
         }
-        if (g_audio_release_sid != 0xFFFFu && sound_id == g_audio_release_sid) {
-            if (g_audio_release_env.is_ramping()) {
-                const uint16_t num_ch = *reinterpret_cast<const uint16_t*>(wp_bytes + kOffWpNumChannels);
-                if (num_ch >= 1u && num_ch <= 4u) {
-                    const uint16_t buf_id_0 = *reinterpret_cast<const uint16_t*>(wp_bytes + kOffWpMixBufIds);
-                    const uint16_t buf_id_1 = (num_ch >= 2u)
-                        ? *reinterpret_cast<const uint16_t*>(wp_bytes + kOffWpMixBufIds + 2u)
-                        : 0xFFFFu;
-                    void* const mix_mgr = *reinterpret_cast<void* const*>(g_image_base + kRvaMixBufManagerPtr);
-                    if (buf_id_0 != 0xFFFFu && mix_mgr && reinterpret_cast<uintptr_t>(mix_mgr) >= 0x10000u) {
-                        float* const buf_base = *reinterpret_cast<float* const*>(
-                            static_cast<const uint8_t*>(mix_mgr) + kOffMixMgrBufBase);
-                        if (buf_base && reinterpret_cast<uintptr_t>(buf_base) >= 0x10000u) {
-                            float* const ch0 = buf_base + (static_cast<size_t>(buf_id_0) << 8);
-                            float* const ch1 = (num_ch >= 2u && buf_id_1 != 0xFFFFu)
-                                ? (buf_base + (static_cast<size_t>(buf_id_1) << 8))
-                                : nullptr;
-                            for (uint32_t i = 0u; i < kMixerFrameSize; ++i) {
-                                const float g = g_audio_release_env.next_sample();
-                                ch0[i] *= g;
-                                if (ch1) ch1[i] *= g;
-                            }
-                        }
-                    }
-                }
-            } else {
-                g_audio_release_sid = 0xFFFFu;
-            }
+        uint32_t mix_frame = 0u;
+        const bool has_mix_frame = read_audio_mix_frame(mix_frame);
+        float* buf_base = nullptr;
+        float* ch0 = nullptr;
+        float* ch1 = nullptr;
+        uint16_t num_ch = 0u;
+        if (sound_id == g_pacer.pending_release_sound_id()) {
+            (void)resolve_wave_mix_buffers(wp_bytes, num_ch, buf_base, ch0, ch1);
         }
+        g_pacer.process_inactive_wave(mix_frame, has_mix_frame, sound_id, fade_frames, ch0, ch1);
         return ok;
     }
 
-    g_audio_release_sid = 0xFFFFu;
     const uint16_t target_id = g_target_sound_id.load(std::memory_order_acquire);
     if (sound_id == 0xFFFFu || target_id == 0xFFFFu || sound_id != target_id) {
         return ok;
     }
 
-    const uint16_t num_ch = *reinterpret_cast<const uint16_t*>(wp_bytes + kOffWpNumChannels);
-    if (num_ch == 0u || num_ch > 4u) return ok;
-
-    const uint16_t buf_id_0 = *reinterpret_cast<const uint16_t*>(wp_bytes + kOffWpMixBufIds);
-    const uint16_t buf_id_1 = (num_ch >= 2u)
-        ? *reinterpret_cast<const uint16_t*>(wp_bytes + kOffWpMixBufIds + 2u)
-        : 0xFFFFu;
-    if (buf_id_0 == 0xFFFFu) return ok;
-
-    // Resolve g_MixBufManager -> float* mixBufBase (identical to 0x00034F51 + 0x04D9F6A0).
-    void* const mix_mgr = *reinterpret_cast<void* const*>(g_image_base + kRvaMixBufManagerPtr);
-    if (!mix_mgr || reinterpret_cast<uintptr_t>(mix_mgr) < 0x10000u) return ok;
-    float* const buf_base = *reinterpret_cast<float* const*>(
-        static_cast<const uint8_t*>(mix_mgr) + kOffMixMgrBufBase);
-    if (!buf_base || reinterpret_cast<uintptr_t>(buf_base) < 0x10000u) return ok;
-
-    float* const ch0 = buf_base + (static_cast<size_t>(buf_id_0) << 8);
-    float* const ch1 = (num_ch >= 2u && buf_id_1 != 0xFFFFu)
-        ? (buf_base + (static_cast<size_t>(buf_id_1) << 8))
-        : nullptr;
-
-    const uint64_t cur_gen = g_active_track_gen.load(std::memory_order_acquire);
-
-    if (cur_gen != g_audio_last_gen) {
-        g_audio_last_gen   = cur_gen;
-        g_audio_had_audio  = false;
-        g_audio_recovering = false;
-        g_audio_fade.reset(0.0f);
-        g_audio_fade.ramp_to(1.0f, fade_frames);
-        g_vanilla_duck.reset(1.0f);
-        g_vanilla_duck.ramp_to(0.0f, fade_frames);
-    } else if (sound_id != g_audio_last_sid) {
-        // Seamless handoff across an underlying vanilla track boundary on the same station:
-        // apply a quick 5 ms anti-click crossfade onto the new vanilla wave player.
-        constexpr uint32_t kHandoffFrames = 240u; // 5 ms at 48 kHz
-        g_vanilla_duck.reset(1.0f);
-        g_vanilla_duck.ramp_to(0.0f, kHandoffFrames);
-        g_audio_fade.reset(0.0f);
-        g_audio_fade.ramp_to(1.0f, 144u); // 3 ms
-    }
-    g_audio_last_sid = sound_id;
-
-    // Pop 256 stereo frames wait-free from lock-free ring buffer.
-    float tmp_l[kMixerFrameSize];
-    float tmp_r[kMixerFrameSize];
-    bool hit_eof = false;
-    const uint32_t got = g_streamer.pop_for_mixer(tmp_l, tmp_r, kMixerFrameSize, cur_gen, hit_eof);
-
-    if (got == 0u) {
-        if (!hit_eof && g_audio_had_audio) {
-            // Mid-song ring-buffer underrun: re-arm gentle fade-in when decoder catches up.
-            g_audio_recovering = true;
-        }
-        // Pre-buffering, mid-song underrun, or EOF tail: keep vanilla smoothly ducked to silence.
-        for (uint32_t i = 0u; i < kMixerFrameSize; ++i) {
-            const float g = g_vanilla_duck.next_sample();
-            ch0[i] *= g;
-            if (ch1) ch1[i] *= g;
-        }
+    uint16_t num_ch = 0u;
+    float* buf_base = nullptr;
+    float* ch0 = nullptr;
+    float* ch1 = nullptr;
+    if (!resolve_wave_mix_buffers(wp_bytes, num_ch, buf_base, ch0, ch1)) {
         return ok;
     }
 
-    if (g_audio_recovering) {
-        g_audio_recovering = false;
-        g_audio_fade.reset(0.0f);
-        g_audio_fade.ramp_to(1.0f, 240u); // 5 ms anti-click recovery
-    }
-    g_audio_had_audio = true;
-    if (got < kMixerFrameSize && !hit_eof) {
-        g_audio_recovering = true;
-    }
-
-    // Compute total linear gain: MasterGainDb + per-track gain_db + optional WP_HEADROOM compensation.
+    // Compute total linear gain for THIS wave player (MasterGainDb + per-track gain_db + native WP_HEADROOM).
     float gain_db = g_cfg.master_gain_db.load(std::memory_order_relaxed) +
                     g_active_track_gain_db.load(std::memory_order_relaxed);
     const float native_headroom = *reinterpret_cast<const float*>(wp_bytes + kOffWpHeadroomDb);
@@ -1410,27 +1339,27 @@ uint8_t __fastcall detour_generate_frame(void* wp)
     }
     const float lin_gain = db_to_linear(gain_db);
 
-    for (uint32_t i = 0u; i < kMixerFrameSize; ++i) {
-        const float env_custom  = g_audio_fade.next_sample();
-        const float env_vanilla = g_vanilla_duck.next_sample();
-        float sl = 0.0f;
-        float sr = 0.0f;
-        if (i < got) {
-            float tail = 1.0f;
-            if (got < kMixerFrameSize) {
-                // Smooth short fade-out across final partial block at EOF
-                tail = 1.0f - (static_cast<float>(i) / static_cast<float>(got));
-            }
-            const float g = lin_gain * env_custom * tail;
-            sl = soft_limit(tmp_l[i] * g);
-            sr = soft_limit(tmp_r[i] * g);
-        }
-        if (ch1) {
-            ch0[i] = ch0[i] * env_vanilla + sl;
-            ch1[i] = ch1[i] * env_vanilla + sr;
-        } else {
-            ch0[i] = ch0[i] * env_vanilla + 0.5f * (sl + sr);
-        }
+    uint32_t mix_frame = 0u;
+    const bool has_mix_frame = read_audio_mix_frame(mix_frame);
+    const uint64_t cur_gen = g_active_track_gen.load(std::memory_order_acquire);
+
+    bool is_primary_tick = false;
+    const bool mixed = g_pacer.process_active_wave(
+        mix_frame,
+        has_mix_frame,
+        cur_gen,
+        sound_id,
+        fade_frames,
+        lin_gain,
+        ch0,
+        ch1,
+        [](float* out_l, float* out_r, uint32_t frames, uint64_t gen, bool& out_eof) noexcept {
+            return g_streamer.pop_for_mixer(out_l, out_r, frames, gen, out_eof);
+        },
+        is_primary_tick);
+
+    if (!mixed) {
+        return ok;
     }
 
     // Zero any extra channels (3..4) if a surround wave player was ever hit.
@@ -1441,7 +1370,11 @@ uint8_t __fastcall detour_generate_frame(void* wp)
         }
     }
 
-    g_mixer_frames_injected.fetch_add(1u, std::memory_order_relaxed);
+    if (is_primary_tick) {
+        g_mixer_frames_injected.fetch_add(1u, std::memory_order_relaxed);
+    } else {
+        g_mixer_secondary_reuses.fetch_add(1u, std::memory_order_relaxed);
+    }
     return ok;
 }
 
@@ -1465,21 +1398,36 @@ bool matches_player_entity_handle(const void* entity_handle_pair) noexcept
     const uint64_t veh_hi = g_player_veh_hi.load(std::memory_order_acquire);
     if ((veh_lo != 0u || veh_hi != 0u) && lo == veh_lo && hi == veh_hi) return true;
 
+    const uint64_t pveh_lo = g_prev_veh_lo.load(std::memory_order_acquire);
+    const uint64_t pveh_hi = g_prev_veh_hi.load(std::memory_order_acquire);
+    if ((pveh_lo != 0u || pveh_hi != 0u) && lo == pveh_lo && hi == pveh_hi) return true;
+
     return false;
 }
 
 uint32_t __fastcall detour_find_song_text(const void* entity_handle_pair)
 {
-    if (!g_orig_song_text) return 0u;
-    const uint32_t orig = g_orig_song_text(entity_handle_pair);
+    ActiveHookScope hook_scope;
+    const auto orig_fn = std::atomic_ref<FindEntityRadioTextFn>(g_orig_song_text).load(std::memory_order_acquire);
+    if (!orig_fn) return 0u;
+    const uint32_t orig = orig_fn(entity_handle_pair);
+    if (g_shutting_down.load(std::memory_order_acquire)) return orig;
 
-    if (g_cfg.enabled.load(std::memory_order_relaxed) &&
-        g_hud_override_active.load(std::memory_order_acquire) &&
-        matches_player_entity_handle(entity_handle_pair)) {
-        const uint32_t h = g_hud_song_hash.load(std::memory_order_acquire);
-        if (h != 0u) {
-            g_hud_overrides_served.fetch_add(1u, std::memory_order_relaxed);
-            return h;
+    if (matches_player_entity_handle(entity_handle_pair)) {
+        if (orig != 0u) {
+            g_last_orig_song_hash.store(orig, std::memory_order_release);
+        }
+        if (g_cfg.enabled.load(std::memory_order_relaxed) &&
+            g_hud_override_active.load(std::memory_order_acquire)) {
+            const uint32_t h = g_hud_song_hash.load(std::memory_order_acquire);
+            if (h != 0u) {
+                // Self-heal if underlying vanilla track shifted onto the exact hash we currently own.
+                if (orig == h) {
+                    g_hud_collision_detected.store(true, std::memory_order_release);
+                }
+                g_hud_overrides_served.fetch_add(1u, std::memory_order_relaxed);
+                return h;
+            }
         }
     }
     return orig;
@@ -1487,8 +1435,11 @@ uint32_t __fastcall detour_find_song_text(const void* entity_handle_pair)
 
 uint32_t __fastcall detour_find_artist_text(const void* entity_handle_pair)
 {
-    if (!g_orig_artist_text) return 0u;
-    const uint32_t orig = g_orig_artist_text(entity_handle_pair);
+    ActiveHookScope hook_scope;
+    const auto orig_fn = std::atomic_ref<FindEntityRadioTextFn>(g_orig_artist_text).load(std::memory_order_acquire);
+    if (!orig_fn) return 0u;
+    const uint32_t orig = orig_fn(entity_handle_pair);
+    if (g_shutting_down.load(std::memory_order_acquire)) return orig;
 
     if (g_cfg.enabled.load(std::memory_order_relaxed) &&
         g_hud_override_active.load(std::memory_order_acquire) &&
@@ -1505,12 +1456,16 @@ uint32_t __fastcall detour_find_artist_text(const void* entity_handle_pair)
 
 void poll_optional_hotkeys(uint64_t now_ms)
 {
+    const int toggle_vk = g_cfg.toggle_vk.load(std::memory_order_relaxed);
+    const int reload_vk = g_cfg.reload_vk.load(std::memory_order_relaxed);
+    const int next_vk   = g_cfg.next_track_vk.load(std::memory_order_relaxed);
+    if (toggle_vk <= 0 && reload_vk <= 0 && next_vk <= 0) return;
+
     if ((now_ms - g_last_key_poll_ms) < 50u) return;
     g_last_key_poll_ms = now_ms;
 
     const bool fg = is_game_foreground();
 
-    const int toggle_vk = g_cfg.toggle_vk.load(std::memory_order_relaxed);
     if (toggle_vk > 0) {
         const bool down = fg && ((GetAsyncKeyState(toggle_vk) & 0x8000) != 0);
         if (down && !g_toggle_was_down) {
@@ -1522,7 +1477,6 @@ void poll_optional_hotkeys(uint64_t now_ms)
         g_toggle_was_down = down;
     }
 
-    const int reload_vk = g_cfg.reload_vk.load(std::memory_order_relaxed);
     if (reload_vk > 0) {
         const bool down = fg && ((GetAsyncKeyState(reload_vk) & 0x8000) != 0);
         if (down && !g_reload_was_down) {
@@ -1532,7 +1486,6 @@ void poll_optional_hotkeys(uint64_t now_ms)
         g_reload_was_down = down;
     }
 
-    const int next_vk = g_cfg.next_track_vk.load(std::memory_order_relaxed);
     if (next_vk > 0) {
         const bool down = fg && ((GetAsyncKeyState(next_vk) & 0x8000) != 0);
         if (down && !g_next_was_down && g_custom_playing && g_playing_bank_idx < g_station_banks.size()) {
@@ -1547,6 +1500,7 @@ void poll_optional_hotkeys(uint64_t now_ms)
 
 void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
 {
+    if (g_shutting_down.load(std::memory_order_acquire)) return;
     const uint64_t now_ms = GetTickCount64();
     poll_optional_hotkeys(now_ms);
 
@@ -1556,8 +1510,10 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
         return;
     }
 
-    // Poll radio state at ~20 Hz (50 ms) to keep script-thread overhead negligible.
-    if ((now_ms - g_last_poll_ms) < 50u) return;
+    // Poll at ~60 Hz (16 ms) while in a vehicle or actively playing custom radio so station tunes,
+    // HUD updates, and EOF handoffs have zero perceptible lag; 50 ms on foot with no active car.
+    const uint64_t poll_interval_ms = (g_custom_playing || g_last_player_veh.valid()) ? 16u : 50u;
+    if ((now_ms - g_last_poll_ms) < poll_interval_ms) return;
     g_last_poll_ms = now_ms;
 
     // Periodic 300s changed-only counter summary (survives TerminateProcess exits).
@@ -1566,15 +1522,19 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
     } else if ((now_ms - g_last_summary_ms) >= 300000u) {
         g_last_summary_ms = now_ms;
         const uint64_t cur_frames = g_mixer_frames_injected.load(std::memory_order_relaxed);
+        const uint64_t cur_reuses = g_mixer_secondary_reuses.load(std::memory_order_relaxed);
         const uint64_t cur_hud    = g_hud_overrides_served.load(std::memory_order_relaxed);
-        if (cur_frames != g_last_sum_frames || cur_hud != g_last_sum_hud || g_custom_tracks_started != g_last_sum_tracks) {
+        if (cur_frames != g_last_sum_frames || cur_reuses != g_last_sum_reuses ||
+            cur_hud != g_last_sum_hud || g_custom_tracks_started != g_last_sum_tracks) {
             g_last_sum_frames = cur_frames;
+            g_last_sum_reuses = cur_reuses;
             g_last_sum_hud    = cur_hud;
             g_last_sum_tracks = g_custom_tracks_started;
             log_line(VISE_LOG_INFO, false,
-                     "periodic summary: tracks=%llu mixer_blocks=%llu hud_overrides=%llu",
+                     "periodic summary: tracks=%llu mixer_blocks=%llu secondary_reuses=%llu hud_overrides=%llu",
                      static_cast<unsigned long long>(g_custom_tracks_started),
                      static_cast<unsigned long long>(cur_frames),
+                     static_cast<unsigned long long>(cur_reuses),
                      static_cast<unsigned long long>(cur_hud));
         }
     }
@@ -1623,6 +1583,8 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
         g_last_player_veh = veh;
         g_player_veh_lo.store(veh.lo, std::memory_order_release);
         g_player_veh_hi.store(veh.hi, std::memory_order_release);
+        g_prev_veh_lo.store(veh.lo, std::memory_order_release);
+        g_prev_veh_hi.store(veh.hi, std::memory_order_release);
     } else if (g_last_player_veh.valid() &&
                invoke_bool_handle(kNatDoesEntityExist, g_last_player_veh, false) &&
                invoke_bool_handle_b(kNatGetEntityRadioIsOn, g_last_player_veh, false, false)) {
@@ -1630,6 +1592,8 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
         outside_fallback = &g_last_player_veh;
         g_player_veh_lo.store(g_last_player_veh.lo, std::memory_order_release);
         g_player_veh_hi.store(g_last_player_veh.hi, std::memory_order_release);
+        g_prev_veh_lo.store(g_last_player_veh.lo, std::memory_order_release);
+        g_prev_veh_hi.store(g_last_player_veh.hi, std::memory_order_release);
     } else {
         if (g_attached_outside_veh) {
             g_attached_outside_veh = false;
@@ -1638,6 +1602,8 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
         g_last_player_veh = {};
         g_player_veh_lo.store(0u, std::memory_order_release);
         g_player_veh_hi.store(0u, std::memory_order_release);
+        g_prev_veh_lo.store(0u, std::memory_order_release);
+        g_prev_veh_hi.store(0u, std::memory_order_release);
     }
 
     if (invoke_bool_0(kNatIsRadioRetuning, false)) {
@@ -1686,12 +1652,79 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
         g_last_station_hash     = rp.station_hash;
         g_last_track_sound_hash = 0u;
         g_last_track_text_id    = 0u;
+        g_last_orig_song_hash.store(0u, std::memory_order_release);
     }
 
-    // Handle active custom playback: survive transient sound_id == 0xFFFF vanilla track-to-track
-    // gaps on the same station, publish HUD text once audio is confirmed ready, quarantine corrupt
-    // tracks cleanly, and detect natural EOF.
+    // Handle active custom playback: ALWAYS check error_generation() and eof_generation() BEFORE
+    // the sound_id == 0xFFFFu grace wait so EOF never stalls behind a transient vanilla gap
+    // (fixes silent dead air during parked/idle-camera transitions).
     if (g_custom_playing) {
+        // 1. Check decoder open/0-frame error on current generation -> quarantine & roll over cleanly.
+        if (g_streamer.error_generation() == g_playing_gen) {
+            std::string failed_name = "<unknown>";
+            if (g_playing_bank_idx < g_station_banks.size() &&
+                g_playing_track_idx < g_station_banks[g_playing_bank_idx].tracks.size()) {
+                auto& bad_tr = g_station_banks[g_playing_bank_idx].tracks[g_playing_track_idx];
+                bad_tr.failed = true;
+                failed_name = bad_tr.filename_utf8;
+            }
+            log_line(VISE_LOG_WARN, true,
+                     "quarantining unreadable track '%s' (gen=%llu)",
+                     failed_name.c_str(),
+                     static_cast<unsigned long long>(g_playing_gen));
+            stop_custom_playback(false);
+            if (rp.sound_id != 0xFFFFu) {
+                if (!start_custom_track(bank_idx, rp.sound_id, rp.track_text_id)) {
+                    g_last_track_sound_hash = rp.track_sound_hash;
+                    g_last_track_text_id    = rp.track_text_id;
+                }
+            } else {
+                g_pending_next_custom = true;
+            }
+            return;
+        }
+
+        // 2. Check natural EOF BEFORE sound_id == 0xFFFFu grace return so EOF transitions
+        //    immediately with zero dead air in driving, parked, idle-camera, and outside-car states.
+        if (g_streamer.eof_generation() == g_playing_gen) {
+            if (g_cfg.debug_log.load(std::memory_order_relaxed)) {
+                log_line(VISE_LOG_DEBUG, false, "custom track finished (gen=%llu sound_id=%u)",
+                         static_cast<unsigned long long>(g_playing_gen),
+                         static_cast<unsigned>(rp.sound_id));
+            }
+            const auto mode = static_cast<MixMode>(g_cfg.mix_mode.load(std::memory_order_relaxed));
+            const bool chain_custom = bank.is_custom_only ||
+                                      mode == MixMode::Replace ||
+                                      should_inject_custom_track(bank);
+            if (chain_custom) {
+                if (rp.sound_id != 0xFFFFu) {
+                    if (!start_custom_track(bank_idx, rp.sound_id, rp.track_text_id)) {
+                        stop_custom_playback(false);
+                    }
+                } else {
+                    stop_custom_playback(false);
+                    g_pending_next_custom = true;
+                }
+            } else {
+                // Smoothly release vanilla ducking back to 1.0x on the already-streaming live
+                // vanilla wave player (0 ms dead air; avoids SKIP_RADIO_FORWARD +300s seek stalls).
+                stop_custom_playback(false);
+                g_last_track_sound_hash = rp.track_sound_hash;
+                g_last_track_text_id    = rp.track_text_id;
+                if (g_cfg.advance_vanilla_on_end.load(std::memory_order_relaxed)) {
+                    invoke_void_0(kNatSkipRadioForward);
+                }
+            }
+            return;
+        }
+
+        // 3. Self-heal HUD label hash if underlying vanilla track shifted onto the exact hash we own.
+        if (g_hud_collision_detected.exchange(false, std::memory_order_acq_rel) &&
+            !g_active_hud_title.empty()) {
+            publish_hud_text(g_active_hud_title, g_active_hud_artist, rp.track_text_id);
+        }
+
+        // 4. Survive transient sound_id == 0xFFFFu vanilla track-to-track gaps on the same station.
         if (rp.sound_id == 0xFFFFu) {
             if (g_sound_id_missing_since_ms == 0u) {
                 g_sound_id_missing_since_ms = now_ms;
@@ -1711,70 +1744,19 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
         if (g_target_sound_id.load(std::memory_order_acquire) != rp.sound_id) {
             g_target_sound_id.store(rp.sound_id, std::memory_order_release);
         }
-
-        // Check decoder open/0-frame error on current generation -> quarantine & roll over cleanly
-        if (g_streamer.error_generation() == g_playing_gen) {
-            std::string failed_name = "<unknown>";
-            if (g_playing_bank_idx < g_station_banks.size() &&
-                g_playing_track_idx < g_station_banks[g_playing_bank_idx].tracks.size()) {
-                auto& bad_tr = g_station_banks[g_playing_bank_idx].tracks[g_playing_track_idx];
-                bad_tr.failed = true;
-                failed_name = bad_tr.filename_utf8;
-            }
-            log_line(VISE_LOG_WARN, true,
-                     "quarantining unreadable track '%s' (gen=%llu)",
-                     failed_name.c_str(),
-                     static_cast<unsigned long long>(g_playing_gen));
-            stop_custom_playback(false);
-            // Roll over immediately to the next healthy custom track if any remain on this station
-            if (!start_custom_track(bank_idx, rp.sound_id, rp.track_text_id)) {
-                g_last_track_sound_hash = rp.track_sound_hash;
-                g_last_track_text_id    = rp.track_text_id;
-            }
-            return;
-        }
-
-        // Publish native HUD song/artist once worker confirms the stream opened & pre-buffered
-        if (g_hud_published_gen != g_playing_gen &&
-            g_streamer.published_generation() == g_playing_gen) {
-            g_hud_published_gen = g_playing_gen;
-            publish_hud_text(g_pending_hud_title, g_pending_hud_artist,
-                             rp.track_text_id > 1u ? rp.track_text_id : g_pending_hud_text_id);
-            if (g_cfg.debug_log.load(std::memory_order_relaxed)) {
-                log_line(VISE_LOG_DEBUG, false,
-                         "stream active gen=%llu sound_id=%u native_headroom=%.2fdB",
-                         static_cast<unsigned long long>(g_playing_gen),
-                         static_cast<unsigned>(rp.sound_id),
-                         g_debug_last_headroom_db.load(std::memory_order_relaxed));
-            }
-        }
-
-        // Check natural EOF
-        if (g_streamer.eof_generation() == g_playing_gen) {
-            if (g_cfg.debug_log.load(std::memory_order_relaxed)) {
-                log_line(VISE_LOG_DEBUG, false, "custom track finished (gen=%llu)",
-                         static_cast<unsigned long long>(g_playing_gen));
-            }
-            const auto mode = static_cast<MixMode>(g_cfg.mix_mode.load(std::memory_order_relaxed));
-            if (bank.is_custom_only || mode == MixMode::Replace) {
-                // Immediately queue next custom song back-to-back
-                if (!start_custom_track(bank_idx, rp.sound_id, rp.track_text_id)) {
-                    stop_custom_playback(false);
-                }
-            } else {
-                stop_custom_playback(false);
-                g_last_track_sound_hash = rp.track_sound_hash;
-                g_last_track_text_id    = rp.track_text_id;
-                if (g_cfg.advance_vanilla_on_end.load(std::memory_order_relaxed)) {
-                    invoke_void_0(kNatSkipRadioForward);
-                }
-            }
-            return;
-        }
         return;
     }
 
     if (rp.sound_id == 0xFFFFu) {
+        return;
+    }
+
+    // If a chained custom track was waiting for a brief sound_id == 0xFFFFu gap to clear, launch it now.
+    if (g_pending_next_custom) {
+        g_pending_next_custom   = false;
+        g_last_track_sound_hash = rp.track_sound_hash;
+        g_last_track_text_id    = rp.track_text_id;
+        (void)start_custom_track(bank_idx, rp.sound_id, rp.track_text_id);
         return;
     }
 
@@ -1798,6 +1780,7 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
 
 void rollback_registrations()
 {
+    g_shutting_down.store(true, std::memory_order_release);
     stop_custom_playback(true, /*allow_natives=*/false);
 
     if (vise_handle_valid(g_tick_handle)) {
@@ -1817,11 +1800,17 @@ void rollback_registrations()
         g_hook_generate = {};
     }
 
+    // Bounded quiesce drain so audio/HUD threads finish any in-flight detour before we
+    // reset g_pacer, g_image_base, or trampoline pointers.
+    for (int i = 0; i < 150 && g_hook_in_flight.load(std::memory_order_acquire) != 0u; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
     g_streamer.shutdown();
 
-    g_orig_generate         = nullptr;
-    g_orig_song_text        = nullptr;
-    g_orig_artist_text      = nullptr;
+    std::atomic_ref<WavePlayerGenerateFn>(g_orig_generate).store(nullptr, std::memory_order_release);
+    std::atomic_ref<FindEntityRadioTextFn>(g_orig_song_text).store(nullptr, std::memory_order_release);
+    std::atomic_ref<FindEntityRadioTextFn>(g_orig_artist_text).store(nullptr, std::memory_order_release);
     g_nat_set_text_label    = 0u;
     g_nat_clear_text_label  = 0u;
     g_get_player_radio_slot = nullptr;
@@ -1836,16 +1825,17 @@ void rollback_registrations()
     g_station_banks.clear();
     g_hash_to_bank.clear();
     g_total_custom_tracks        = 0;
-    g_observed_radio_label_count = 0u;
+    g_hud_pool.reset_all();
+    g_last_orig_song_hash.store(0u, std::memory_order_release);
+    g_hud_collision_detected.store(false, std::memory_order_release);
+    g_prev_veh_lo.store(0u, std::memory_order_release);
+    g_prev_veh_hi.store(0u, std::memory_order_release);
     g_last_player_ped_lo         = 0u;
     g_last_player_ped_hi         = 0u;
     g_last_player_veh            = {};
     g_attached_outside_veh       = false;
-    g_audio_last_gen             = 0u;
-    g_audio_last_sid             = 0xFFFFu;
-    g_audio_release_sid          = 0xFFFFu;
-    g_audio_had_audio            = false;
-    g_audio_recovering           = false;
+    g_pending_next_custom        = false;
+    g_pacer.reset_all();
 }
 
 } // namespace
@@ -1862,6 +1852,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     }
 
     g_host = api;
+    g_shutting_down.store(false, std::memory_order_release);
 
     const std::wstring dir = get_plugin_directory();
     open_log_file(dir + L"CustomRadio.log");
@@ -1913,7 +1904,9 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         !verify_signature("GetCurrentTrack_Body",         kRvaGetCurrentTrackBody,       kSigGetCurrentTrackBody) ||
         !verify_signature("GetTrackTextId",               kRvaGetTrackTextId,            kSigGetTrackTextId) ||
         !verify_signature("AudioScriptLock",              kRvaAudioLock,                 kSigAudioLock) ||
-        !verify_signature("AudioScriptUnlock",            kRvaAudioUnlock,               kSigAudioUnlock)) {
+        !verify_signature("AudioScriptUnlock",            kRvaAudioUnlock,               kSigAudioUnlock) ||
+        !verify_signature("GenerateFrameReadMix",         kRvaGenerateFrameReadMix,      kSigGenerateFrameReadMix) ||
+        !verify_signature("MixBuffersIncFrame",           kRvaMixBuffersIncFrame,        kSigMixBuffersIncFrame)) {
         return VISE_OK;
     }
 
@@ -2003,8 +1996,9 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
     if (g_host.get() != host) return;
 
     log_line(VISE_LOG_INFO, true,
-             "shutting down (mixer_blocks=%llu hud_overrides=%llu)",
+             "shutting down (mixer_blocks=%llu secondary_reuses=%llu hud_overrides=%llu)",
              static_cast<unsigned long long>(g_mixer_frames_injected.load()),
+             static_cast<unsigned long long>(g_mixer_secondary_reuses.load()),
              static_cast<unsigned long long>(g_hud_overrides_served.load()));
     rollback_registrations();
     g_host = vise::Host(nullptr);
