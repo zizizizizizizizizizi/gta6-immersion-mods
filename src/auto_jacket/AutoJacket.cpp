@@ -63,7 +63,7 @@
 namespace {
 
 constexpr const char* kPluginName    = "AutoJacket";
-constexpr const char* kPluginVersion = "1.1.0";
+constexpr const char* kPluginVersion = "1.1.1";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 // Verified GTA VI 1.0.2.1 (game_scarlett_master.exe) PE identity.
@@ -708,8 +708,14 @@ void ensure_armor_conflict_slots_loaded()
                         break;
                     if (sh != 0u && sh != kSlotBodyArmor) {
                         g_armor_conflict_slots.push_back(sh);
-                        pos += static_cast<size_t>(std::snprintf(
-                            buf + pos, sizeof(buf) - pos, "%s0x%08X", pos ? ", " : "", sh));
+                        if (pos + 1u < sizeof(buf)) {
+                            const int n = std::snprintf(
+                                buf + pos, sizeof(buf) - pos, "%s0x%08X", pos ? ", " : "", sh);
+                            if (n > 0) {
+                                const size_t avail = sizeof(buf) - 1u - pos;
+                                pos += (static_cast<size_t>(n) < avail) ? static_cast<size_t>(n) : avail;
+                            }
+                        }
                     }
                 }
             }

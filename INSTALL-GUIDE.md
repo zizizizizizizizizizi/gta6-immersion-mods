@@ -50,7 +50,7 @@ Optional flags:
   - `gym_showers` (`v2.0.0`): `bin\scripts\gym_showers.luau`, `bin\scripts\gym_showers\shower_loop.wav` *(requires `vise-luau.asi` + `bin\scripts\lib\prompt_hub.luau`; optional synergy with `shower_cam_unlock`)*.
   - `unlock_bathrooms` (`v1.1.0`): `bin\scripts\unlock_bathrooms.luau` *(requires `vise-luau.asi`)*.
   - `partner_hurry` (`v1.3.0`): `bin\scripts\partner_hurry.luau` *(requires `vise-luau.asi`)*.
-  - `auto_jacket` (`v1.1.0`): `bin\plugins\AutoJacket.asi`, `bin\plugins\AutoJacket.ini` *(starts ON, no hotkey by default)*.
+  - `auto_jacket` (`v1.1.1`): `bin\plugins\AutoJacket.asi`, `bin\plugins\AutoJacket.ini` *(starts ON, no hotkey by default)*.
   - `calm_drivers` (`v1.0.0`): `bin\scripts\calm_drivers.luau` *(requires `vise-luau.asi`)*.
   - `no_cig_damage` (`v2.1.0`): `bin\scripts\no_cig_damage.luau` *(requires `vise-luau.asi`)*.
 - **Police & Realism:**

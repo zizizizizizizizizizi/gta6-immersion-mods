@@ -1,6 +1,6 @@
 {
   "schema": "gta6-mod-pack.v1",
-  "pack_version": "2026.12.22-r3",
+  "pack_version": "2026.12.22-r4",
   "target_game_build": "1.0.2.1",
   "requires": {
     "runner": "skuza-oss/vodka",
@@ -498,7 +498,7 @@
       "category": "World Immersion",
       "name": "Auto Re-Equip Jacket After Body Armor",
       "type": "asi",
-      "version": "1.1.0",
+      "version": "1.1.1",
       "source": "src/auto_jacket/AutoJacket.cpp",
       "hotkeys": [],
       "save_safe": true,
@@ -508,7 +508,7 @@
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/AutoJacket.asi",
           "install_rel": "bin/plugins/AutoJacket.asi",
-          "sha256": "f52496103f4cadcd6db281832471c309be2abbe89c9e9e1b24c2be322c2ff2ae",
+          "sha256": "1057c9dfc313677315b0a6a64c2d6400302f2d45b94ebc987ab5d020f8b67988",
           "size_bytes": 221696,
           "preserve_if_exists": false
         },
