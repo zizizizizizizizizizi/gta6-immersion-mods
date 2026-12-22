@@ -1,5 +1,6 @@
 #pragma once
-// MixFramePacer.hpp — Real-time-safe per-mix-tick audio pacer & block cache for CustomRadio.
+// MixFramePacer.hpp — Real-time-safe per-mix-tick audio pacer, headroom compensation,
+// and neutral RadioTrackMixParams helper for CustomRadio.
 //
 // In GTA VI 1.0.2.1, multiple audWavePlayer instances (e.g. cabin speakers, exterior/open-door
 // speakers, subwoofer, reverb sends) can share the SAME WP_SOUND_ID ([wp+0x34]) within a single
@@ -14,7 +15,10 @@
 //   2. Every secondary wave player sharing sound_id in the same mix_frame reuses the exact
 //      cached 256-sample stereo PCM block & envelopes while applying its own WP_HEADROOM gain
 //      and ch0/ch1 buffer pointers.
-//   3. Vanilla fade-back (release_env) after EOF / stop / toggle-off is likewise paced once per
+//   3. Soft limiting runs at user-gain scale BEFORE post-limiter WP_HEADROOM pre-compensation
+//      so +6..+12 dB headroom pre-boost is never crushed before audEnvironmentSound applies its
+//      downstream 10^(-headroom_dB / 20) attenuation.
+//   4. Vanilla fade-back (release_env) after EOF / stop / toggle-off is likewise paced once per
 //      unique mix_frame so all speakers ramp cleanly back to 1.0x vanilla at exact 1.0x speed.
 //
 // STRICTLY REAL-TIME SAFE: zero locks, zero heap allocations, zero syscalls, zero exceptions.
@@ -22,9 +26,78 @@
 #include "RingBuffer.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 
 namespace custom_radio {
+
+// Exact inverse of audEnvironmentSound::InitVoice (RVA 0x04FFFBA0) + AudioUpdate (0x014814F0):
+//   engine_lin = (headroom_db <= 99.0f) ? min(10^(-headroom_db / 20), 1.25893f) : 0.0f
+// Because 1.25893f == +2.0 dB ceiling (when headroom_db < -2.0 dB), clamping native_headroom_db
+// to [-2.0f, 12.0f] and pre-multiplying by db_to_linear(+clamped) AFTER soft_limit() cancels
+// the engine's downstream attenuation to ~0.00 dB without squashing peaks through soft_limit().
+inline float compute_headroom_comp_linear(float native_headroom_db, bool compensate) noexcept
+{
+    if (!compensate || !std::isfinite(native_headroom_db)) {
+        return 1.0f;
+    }
+    const float clamped_db = std::clamp(native_headroom_db, -2.0f, 12.0f);
+    return db_to_linear(clamped_db);
+}
+
+// Verified 0x135-byte RadioTrackMixParams layout passed to audRadioTrack::ApplyTransitionMixParams
+// (RVA 0x02458530, VT_RadioTrack 0x061DA040 slot +0xA8) and reset to identity by
+// audRadioTransition::Update (RVA 0x00E0F84E..0x00E0F89B + constants at RVA 0x0615BE80).
+#pragma pack(push, 1)
+struct RadioTrackMixParams {
+    uint8_t  sends[0x100];      // +0x000..+0x0FF: wet/reverb/delay sends (0 = dry)
+    float    volume_db;         // +0x100: transition volume offset dB (0.0 = unity)
+    float    hpf_cutoff_hz;     // +0x104: HPF cutoff Hz (0.0 = bypass)
+    float    hpf_q;             // +0x108: HPF Q (0.71f = 0x3F35C28F)
+    uint32_t hpf_type;          // +0x10C: HPF filter type (0)
+    float    eq0_freq_hz;       // +0x110: EQ band 0 freq Hz (24000.0f)
+    float    eq0_gain_db;       // +0x114: EQ band 0 gain dB (0.0f)
+    float    eq0_q;             // +0x118: EQ band 0 Q (0.71f)
+    float    eq1_freq_hz;       // +0x11C: EQ band 1 freq Hz (24000.0f)
+    float    eq1_gain_db;       // +0x120: EQ band 1 gain dB (0.0f)
+    float    eq1_q;             // +0x124: EQ band 1 Q (0.71f)
+    float    lpf_cutoff_hz;     // +0x128: LPF cutoff Hz (20000.0f = bypass)
+    float    lpf_q;             // +0x12C: LPF Q (0.71f)
+    uint32_t lpf_type;          // +0x130: LPF filter type (0)
+    uint8_t  active_flag;       // +0x134: active/reset flag (1)
+};
+#pragma pack(pop)
+
+static_assert(sizeof(RadioTrackMixParams) == 0x135u, "RadioTrackMixParams must be exact 0x135 bytes");
+static_assert(offsetof(RadioTrackMixParams, volume_db)     == 0x100u);
+static_assert(offsetof(RadioTrackMixParams, hpf_cutoff_hz) == 0x104u);
+static_assert(offsetof(RadioTrackMixParams, hpf_q)         == 0x108u);
+static_assert(offsetof(RadioTrackMixParams, eq0_freq_hz)   == 0x110u);
+static_assert(offsetof(RadioTrackMixParams, eq1_freq_hz)   == 0x11Cu);
+static_assert(offsetof(RadioTrackMixParams, lpf_cutoff_hz) == 0x128u);
+static_assert(offsetof(RadioTrackMixParams, lpf_type)      == 0x130u);
+static_assert(offsetof(RadioTrackMixParams, active_flag)   == 0x134u);
+
+inline constexpr RadioTrackMixParams make_neutral_radio_track_mix_params() noexcept
+{
+    RadioTrackMixParams p{};
+    p.volume_db     = 0.0f;
+    p.hpf_cutoff_hz = 0.0f;
+    p.hpf_q         = 0.71f;
+    p.hpf_type      = 0u;
+    p.eq0_freq_hz   = 24000.0f;
+    p.eq0_gain_db   = 0.0f;
+    p.eq0_q         = 0.71f;
+    p.eq1_freq_hz   = 24000.0f;
+    p.eq1_gain_db   = 0.0f;
+    p.eq1_q         = 0.71f;
+    p.lpf_cutoff_hz = 20000.0f;
+    p.lpf_q         = 0.71f;
+    p.lpf_type      = 0u;
+    p.active_flag   = 1u;
+    return p;
+}
 
 class MixFramePacer {
 public:
@@ -63,7 +136,8 @@ public:
                              uint64_t cur_gen,
                              uint16_t sound_id,
                              uint32_t fade_frames,
-                             float lin_gain,
+                             float user_gain_lin,
+                             float headroom_comp_lin,
                              float* ch0,
                              float* ch1,
                              PopFn&& pop_fn,
@@ -157,9 +231,9 @@ public:
             float sl = 0.0f;
             float sr = 0.0f;
             if (i < cache_got_) {
-                const float g = lin_gain * cache_env_custom_[i];
-                sl = soft_limit(cache_l_[i] * g);
-                sr = soft_limit(cache_r_[i] * g);
+                const float g_user = user_gain_lin * cache_env_custom_[i];
+                sl = soft_limit(cache_l_[i] * g_user) * headroom_comp_lin;
+                sr = soft_limit(cache_r_[i] * g_user) * headroom_comp_lin;
             }
             if (ch1) {
                 ch0[i] = ch0[i] * env_v + sl;

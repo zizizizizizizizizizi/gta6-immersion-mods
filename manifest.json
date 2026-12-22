@@ -1,6 +1,6 @@
 {
   "schema": "gta6-mod-pack.v1",
-  "pack_version": "2026.12.22-r5",
+  "pack_version": "2026.12.22-r6",
   "target_game_build": "1.0.2.1",
   "requires": {
     "runner": "skuza-oss/vodka",
@@ -308,17 +308,17 @@
       "id": "gym_showers",
       "name": "Gym Bathroom Showers",
       "type": "luau",
-      "version": "2.0.0",
+      "version": "3.0.0",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Interactive gym, club, and beach showers via PromptHub (requires VISE scripts/lib/prompt_hub.luau): tight 1.0m showerhead/stall triggers (no ceiling-light false positives), vanilla shower outfit undress with guaranteed exact re-dress on every exit/abort, binary-verified GTA VI water spray + steam PTFX, fixed 3D spatialized audio, wetness/dirt/blood cleaning, and automatic sync with shower_cam_unlock.",
+      "summary": "Interactive gym, club, and beach showers with vanilla safehouse parity: tight 0.85 m wall-knob/valve prompt anchoring, faucet-focused water stream aligned to the showerhead, native GTA VI SHOWER audio (with looped spatial fallback), Modmee-compatible undress with guaranteed exact re-dress on every exit/abort, showering wash animation with walk-away cancel, blood/dirt/sweat cleaning with wetness ramp, and auto-sync with shower_cam_unlock.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/gym_showers.luau",
           "install_rel": "bin/scripts/gym_showers.luau",
-          "sha256": "680fa1568d42bb929c30049aca3145ebb56ecb1fb469b687f0b3d44667db0260",
-          "size_bytes": 35553,
+          "sha256": "8d5fc6e6988c05069ca22d84910f4783cd7f7ddaa7077e646da842402a7fd8f4",
+          "size_bytes": 60356,
           "preserve_if_exists": false
         },
         {
@@ -437,18 +437,18 @@
       "id": "custom_radio",
       "name": "Custom Radio Songs",
       "type": "asi",
-      "version": "2.0.0",
+      "version": "2.1.0",
       "source": "src/custom_radio/CustomRadio.cpp",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Drop your own .mp3/.flac/.m4a/.wav tracks into vise-mods/custom-radio/stations/<station>/ (survives VODKA bin/ swaps; no copyrighted audio included). Real-time 48 kHz mix-frame-paced car-radio injector (zero 2x-3x speed-up/static across shared wave players) with native 3D spatialization, seamless outside-speaker playback when exiting with engine running, instant collision-free Artist/Title Radio Wheel HUD display, zero dead-air EOF transitions (even in idle camera), per-track tracks.ini loudness gain, and 100% pass-through when empty.",
+      "summary": "Drop your own .mp3/.flac/.m4a/.wav tracks into vise-mods/custom-radio/stations/<station>/ (survives VODKA bin/ swaps; no copyrighted audio included). Real-time 48 kHz mix-frame-paced car-radio injector (zero 2x-3x speed-up/static) with rock-steady loudness (corrected downstream WP_HEADROOM compensation + Hook #4 neutralizing hidden vanilla transition/DJ dips), native 3D spatialization, seamless outside-speaker playback, instant collision-free Artist/Title HUD, zero dead-air EOF transitions (including idle camera), and 100% pass-through when empty.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/CustomRadio.asi",
           "install_rel": "bin/plugins/CustomRadio.asi",
-          "sha256": "89a757137bd655ea9b9e049e9f92269bb7af16f03c996cf6b03d48019b22a415",
-          "size_bytes": 361472,
+          "sha256": "87310ab805f88ab791fcabe503af0d466807085f009b93e05a1e6bcfc31068a4",
+          "size_bytes": 365056,
           "preserve_if_exists": false
         },
         {
