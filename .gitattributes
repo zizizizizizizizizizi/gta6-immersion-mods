@@ -1,0 +1,2 @@
+# Preserve exact byte hashes for SHA-256-verified pack files on Windows clones
+pack/** -text

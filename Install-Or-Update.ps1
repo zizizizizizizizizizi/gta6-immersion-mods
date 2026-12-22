@@ -3,7 +3,7 @@
     Safe, SHA-256-verified installer and updater for this GTA VI (1.0.2.1) VISE mod pack.
 
 .DESCRIPTION
-    Installs or updates only the 6 mods listed in manifest.json into an existing VODKA + VISE
+    Installs or updates the mods listed in manifest.json into an existing VODKA + VISE
     installation. Verifies SHA-256 hashes before copying, refuses to run while vodka.exe is open
     (unless -AllowRunning), creates a timestamped backup of any replaced files, preserves existing
     .ini config files by default (unless -ForceConfigs), preserves disabled mods in disabled\, and
@@ -164,4 +164,40 @@ foreach ($mod in $selectedMods) {
 Write-Host "`nDone. Installed/updated: $copied, unchanged/kept: $skipped, backed up: $backedUp." -ForegroundColor Green
 if ($backedUp -gt 0 -and -not $DryRun) {
     Write-Host "Previous files backed up to: $backupRoot"
+}
+
+# 6. Post-install helpers for PromptHub libs and Custom Radio empty station folders
+$selectedIds = @($selectedMods | ForEach-Object { $_.id.ToLowerInvariant() })
+$needsPromptHub = ($selectedIds -contains 'gym_showers') -or ($selectedIds -contains 'world_seating') -or ($selectedIds -contains 'motel_sleep')
+if ($needsPromptHub) {
+    $promptHub = Join-Path $InstallRoot 'bin\scripts\lib\prompt_hub.luau'
+    if (-not (Test-Path -LiteralPath $promptHub)) {
+        Write-Warning "PromptHub library not found at '$promptHub'. Copy scripts\lib\prompt_hub.luau and prompt_helpers.luau from the VISE v0.9.0+ runner bundle into bin\scripts\lib\ so gym_showers, world_seating, and motel_sleep can load."
+    }
+}
+
+if ($selectedIds -contains 'custom_radio') {
+    $stationSlugs = @(
+        'afrobank_fm', 'back_country_radio', 'circoloco_records_radio', 'cocoteo_fm',
+        'custom', 'dirty_south_classics', 'emotion_98_3', 'flash_fm',
+        'gloriana_blues_radio', 'honey_fm', 'kaleidoscope_fm', 'leonida_jazz_radio',
+        'radio_la_ola', 'radio_on_u', 'stockyard_fm', 'symphony_fm',
+        'the_chamber', 'the_vault_radio', 'the_wipe', 'thrillbilly_mud_club',
+        'v_rock', 'vcrr', 'vice_city_fm', 'wktt', 'worldwide_fm'
+    )
+    $stationsRoot = Join-Path $InstallRoot 'vise-mods\custom-radio\stations'
+    $createdDirs = 0
+    foreach ($slug in $stationSlugs) {
+        $dir = Join-Path $stationsRoot $slug
+        if (-not (Test-Path -LiteralPath $dir)) {
+            if (-not $DryRun) {
+                New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            }
+            $createdDirs++
+        }
+    }
+    if ($createdDirs -gt 0) {
+        $verb = if ($DryRun) { 'would create' } else { 'created' }
+        Write-Host "[OK] Custom Radio: $verb $createdDirs empty station folder(s) under vise-mods\custom-radio\stations\ (existing audio untouched)." -ForegroundColor Cyan
+    }
 }

@@ -24,7 +24,6 @@
 --   ANIMSCENE::_IS_CUTSCENE_PLAYING                ->b
 --   PLAYER::GET_PLAYER_INDEX                       ->i32
 --   PLAYER::IS_PLAYER_PLAYING                      i32->b
---   PLAYER::IS_PLAYER_CONTROL_ON                   i32->b
 --   PLAYER::PLAYER_PED_ID                          ->h
 --   PLAYER::_GET_PLAYER_CHARACTER_HASH             i32->u32
 --   PERSCHAR::_GET_ACTIVE_PERSCHAR_OUTFIT_HASH     u32,b->u32
@@ -114,6 +113,7 @@ local STICK_DEADZONE = 0.10
 local EASE_IN_MS = 220
 local EASE_OUT_MS = 250
 local REASSERT_INTERVAL_SEC = 0.10
+local EXTERNAL_SHOWER_TTL_SEC = 2.0
 local ERROR_LOG_COOLDOWN_SEC = 10.0
 
 local NULL_U64 = "0x0000000000000000"
@@ -136,6 +136,20 @@ local next_auto_retry_sec = 0.0
 local manual_active = false
 local suppressed_for_shower = false
 local logged_first_auto = false
+local external_gym_shower_active = false
+local external_gym_shower_expires_sec = 0.0
+
+if vise and vise.events and vise.events.on then
+	pcall(vise.events.on, "gym_showers:state", function(payload: any)
+		if type(payload) == "table" and payload.active == true then
+			external_gym_shower_active = true
+			external_gym_shower_expires_sec = elapsed_sec + EXTERNAL_SHOWER_TTL_SEC
+		else
+			external_gym_shower_active = false
+			external_gym_shower_expires_sec = 0.0
+		end
+	end)
+end
 
 local cam_handle: number? = nil
 local orbit_yaw = 0.0
@@ -518,9 +532,10 @@ local function start_orbit_cam(ped: string): boolean
 	safe_call("CAMERA::_CAM_SET_SCRIPTED_SCENE_MODE", "b->", false)
 
 	local ok_h, h_raw = safe_call("ENTITY::GET_ENTITY_HEADING", "h->f32", ped)
-	local heading = if ok_h and is_finite_number(h_raw) then (h_raw :: number) else 0.0
+	local heading_rad = if ok_h and is_finite_number(h_raw) then (h_raw :: number) else 0.0
+	-- GET_ENTITY_HEADING returns radians in GTA VI 1.0.2.1; convert to degrees for orbit_yaw.
 	-- Start smoothly behind the character so the initial cut feels natural, then Right Stick orbits 360°.
-	orbit_yaw = wrap_deg(heading + 180.0)
+	orbit_yaw = wrap_deg(math.deg(heading_rad) + 180.0)
 	orbit_pitch = DEFAULT_ORBIT_PITCH
 	orbit_dist = DEFAULT_ORBIT_DIST
 	effective_dist = DEFAULT_ORBIT_DIST
@@ -566,6 +581,8 @@ local function reset_state(reason: string?, allow_natives: boolean)
 	next_auto_retry_sec = 0.0
 	manual_active = false
 	suppressed_for_shower = false
+	external_gym_shower_active = false
+	external_gym_shower_expires_sec = 0.0
 	next_reassert_sec = 0.0
 	effective_dist = DEFAULT_ORBIT_DIST
 	last_wall_blocked = false
@@ -573,10 +590,14 @@ end
 
 local function rotate_character_180(ped: string)
 	local ok_h, h_raw = safe_call("ENTITY::GET_ENTITY_HEADING", "h->f32", ped)
-	local cur = if ok_h and is_finite_number(h_raw) then (h_raw :: number) else 0.0
-	local next_h = wrap_deg(cur + 180.0)
-	safe_call("ENTITY::SET_ENTITY_HEADING", "h,f32->", ped, next_h)
-	vise.log(string.format("[shower_cam_unlock] rotated character 180 deg (%.1f -> %.1f)", cur, next_h))
+	local cur_rad = if ok_h and is_finite_number(h_raw) then (h_raw :: number) else 0.0
+	local two_pi = 2.0 * math.pi
+	local next_rad = (cur_rad + math.pi) % two_pi
+	if next_rad < 0.0 then
+		next_rad += two_pi
+	end
+	safe_call("ENTITY::SET_ENTITY_HEADING", "h,f32->", ped, next_rad)
+	vise.log(string.format("[shower_cam_unlock] rotated character 180 deg (%.2f -> %.2f rad)", cur_rad, next_rad))
 end
 
 local function poll_manual_toggle_pressed(): (boolean, string)
@@ -765,8 +786,15 @@ local function tick(dt: number)
 		return
 	end
 
+	local story_mission = false
+	if vise and vise.story and type(vise.story.is_mission_active) == "function" then
+		local ok_st, st_active = pcall(vise.story.is_mission_active)
+		if ok_st and st_active == true then
+			story_mission = true
+		end
+	end
 	local ok_mission, in_mission = safe_call("INVENTORY::_HAS_PLAYER_GOT_MISSION_INVENTORY", "->b")
-	if not ok_mission or in_mission then
+	if story_mission or not ok_mission or in_mission then
 		reset_state("mission", true)
 		return
 	end
@@ -790,6 +818,12 @@ local function tick(dt: number)
 		return
 	end
 
+	-- Expire stale external gym_showers:state heartbeats after EXTERNAL_SHOWER_TTL_SEC.
+	if external_gym_shower_active and elapsed_sec >= external_gym_shower_expires_sec then
+		external_gym_shower_active = false
+		external_gym_shower_expires_sec = 0.0
+	end
+
 	-- 2. Query 1.0.2.1 shower outfit slot + interior/wetness/camera telemetry.
 	local who, outfit_hash = query_active_outfit_hash(player_idx)
 	local in_shower_outfit = (outfit_hash == SHOWER_OUTFIT_HASH)
@@ -797,10 +831,10 @@ local function tick(dt: number)
 	local ok_int, interior_raw = safe_call("INTERIOR::GET_INTERIOR_FROM_ENTITY", "h->i32", ped)
 	local interior_id = if ok_int and is_finite_number(interior_raw) then math.floor(interior_raw :: number) else 0
 
-	-- When NOT in the confirmed shower outfit slot, require being indoors and out of scripted conversations.
+	-- When NOT in the confirmed shower outfit slot (or gym_showers active), require being indoors and out of scripted conversations.
 	local ok_conv, in_conv = safe_call("AUDIO::_IS_ANY_SCRIPTED_CONVERSATION_PLAYING", "b->b", false)
 	local conversation_playing = ok_conv and (in_conv == true)
-	if not in_shower_outfit and (interior_id == 0 or conversation_playing) then
+	if not in_shower_outfit and not external_gym_shower_active and (interior_id == 0 or conversation_playing) then
 		reset_state(if interior_id == 0 then "outdoors" else "conversation", true)
 		return
 	end
@@ -823,9 +857,6 @@ local function tick(dt: number)
 
 	local ok_fp, fp_raw = safe_call("CAMERA::IS_FIRST_PERSON_CAMERA_ACTIVE", "b,b,b->b", false, false, false)
 	local first_person = ok_fp and (fp_raw == true)
-
-	local ok_ctrl, ctrl_raw = safe_call("PLAYER::IS_PLAYER_CONTROL_ON", "i32->b", player_idx)
-	local ctrl_on = (not ok_ctrl) or (ctrl_raw == true)
 
 	local ok_s1, s1 = safe_call("PED::IS_PED_USING_ANY_SCENARIO", "h,b->b", ped, true)
 	local ok_s2, s2 = safe_call("TASK::IS_PED_ACTIVE_IN_SCENARIO", "h,b->b", ped, false)
@@ -852,7 +883,7 @@ local function tick(dt: number)
 		if in_shower_outfit then
 			vise.log(
 				string.format(
-					"[shower_cam_unlock] shower outfit detected: who=0x%08X outfit=0x%08X interior=%d room=0x%X wet=%.2f/%.2f gcam=%s fp=%s ctrl=%s scen=%s itask=%s spd=%.2f",
+					"[shower_cam_unlock] shower outfit detected: who=0x%08X outfit=0x%08X interior=%d room=0x%X wet=%.2f/%.2f gcam=%s fp=%s scen=%s itask=%s spd=%.2f",
 					who,
 					outfit_hash,
 					interior_id,
@@ -861,7 +892,6 @@ local function tick(dt: number)
 					wet_lvl,
 					tostring(gameplay_cam),
 					tostring(first_person),
-					tostring(ctrl_on),
 					tostring(in_scenario),
 					tostring(in_item_task),
 					speed
@@ -898,7 +928,7 @@ local function tick(dt: number)
 				manual_active = true
 				vise.log(
 					string.format(
-						"[shower_cam_unlock] manual orbit ON (%s, cam=true): who=0x%08X outfit=0x%08X interior=%d room=0x%X wet=%.2f/%.2f gcam=%s fp=%s ctrl=%s scen=%s itask=%s spd=%.2f",
+						"[shower_cam_unlock] manual orbit ON (%s, cam=true): who=0x%08X outfit=0x%08X interior=%d room=0x%X wet=%.2f/%.2f gcam=%s fp=%s scen=%s itask=%s spd=%.2f",
 						toggle_src,
 						who,
 						outfit_hash,
@@ -908,7 +938,6 @@ local function tick(dt: number)
 						wet_lvl,
 						tostring(gameplay_cam),
 						tostring(first_person),
-						tostring(ctrl_on),
 						tostring(in_scenario),
 						tostring(in_item_task),
 						speed
@@ -925,7 +954,7 @@ local function tick(dt: number)
 	-- 4. Automatic shower detection:
 	--    Primary: exact 1.0.2.1 shower outfit slot (0xA714BF1A) while stationary/in-shower.
 	--    Secondary fallback: indoor wetness + stationary + constrained cam/scenario/item-interaction.
-	local camera_constrained = (not gameplay_cam) or first_person or (not ctrl_on) or in_scenario or in_item_task
+	local camera_constrained = (not gameplay_cam) or first_person or in_scenario or in_item_task
 	local wetness_shower = (
 		interior_id ~= 0
 		and not conversation_playing
@@ -934,7 +963,7 @@ local function tick(dt: number)
 		and camera_constrained
 		and (wetness_rising or in_scenario or in_item_task or (wetness >= HIGH_SHOWER_WETNESS and stationary_indoor_sec >= STATIONARY_DWELL_SEC))
 	)
-	local shower_evidence = in_shower_outfit or wetness_shower
+	local shower_evidence = in_shower_outfit or external_gym_shower_active or wetness_shower
 
 	if not shower_evidence then
 		suppressed_for_shower = false
@@ -958,16 +987,15 @@ local function tick(dt: number)
 					logged_first_auto = true
 					vise.log(
 						string.format(
-							"[shower_cam_unlock] unlocked shower 360 orbit (auto, cam=true, via=%s): who=0x%08X outfit=0x%08X interior=%d wet=%.2f/%.2f gcam=%s fp=%s ctrl=%s",
-							if in_shower_outfit then "outfit" else "wetness",
+							"[shower_cam_unlock] unlocked shower 360 orbit (auto, cam=true, via=%s): who=0x%08X outfit=0x%08X interior=%d wet=%.2f/%.2f gcam=%s fp=%s",
+							if in_shower_outfit then "outfit" elseif external_gym_shower_active then "gym_showers" else "wetness",
 							who,
 							outfit_hash,
 							interior_id,
 							wet_amt,
 							wet_lvl,
 							tostring(gameplay_cam),
-							tostring(first_person),
-							tostring(ctrl_on)
+							tostring(first_person)
 						)
 					)
 				end

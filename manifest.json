@@ -1,10 +1,10 @@
 {
   "schema": "gta6-mod-pack.v1",
-  "pack_version": "2026.12.17-r3",
+  "pack_version": "2026.12.22-r1",
   "target_game_build": "1.0.2.1",
   "requires": {
     "runner": "skuza-oss/vodka",
-    "vise_min_version": "0.6.2",
+    "vise_min_version": "0.9.0",
     "vise_url": "https://github.com/letilav0/VISE/releases",
     "vise_required_plugins": [
       "vise-luau.asi"
@@ -82,32 +82,32 @@
           "kind": "data",
           "pack_rel": "pack/bin/plugins/modmee_controls_default.txt",
           "install_rel": "bin/plugins/modmee_controls_default.txt",
-          "sha256": "363c1936955929e8e49ca54820d63c90343058eaadfa8a425e7379250b6be658",
-          "size_bytes": 7499,
+          "sha256": "a1670382b2849920cd7eacd93992ea13d701193467c50f6492a7f0ad74599eb4",
+          "size_bytes": 7360,
           "preserve_if_exists": false
         },
         {
           "kind": "data",
           "pack_rel": "pack/bin/plugins/modmee_controls_default_072b3ff4.txt",
           "install_rel": "bin/plugins/modmee_controls_default_072b3ff4.txt",
-          "sha256": "d02d0f2169ed7e56b62b9d8b95787bc9c56b065e8f6651b3a9f97b6882d8f6bb",
-          "size_bytes": 10769,
+          "sha256": "1648bfff5b132b3c790f58afdf9f090981120c3579255b169ba9fcd5896de7bf",
+          "size_bytes": 10596,
           "preserve_if_exists": false
         },
         {
           "kind": "data",
           "pack_rel": "pack/bin/plugins/modmee_people.txt",
           "install_rel": "bin/plugins/modmee_people.txt",
-          "sha256": "94cdee211b7e818e36c644498dbb6722d2688d92ba1d24278f2cfb5d043167f5",
-          "size_bytes": 110595,
+          "sha256": "efe8b4930d722a292cdf2679b80816171af8a97bdcbf1f2fa62167a54209ddf1",
+          "size_bytes": 108392,
           "preserve_if_exists": false
         },
         {
           "kind": "data",
           "pack_rel": "pack/bin/plugins/modmee_src_shape.txt",
           "install_rel": "bin/plugins/modmee_src_shape.txt",
-          "sha256": "30c5da184fd715d69987f0dfbae6478014b768eb2e6a70a1624506b68835eac0",
-          "size_bytes": 3512,
+          "sha256": "3234e51587520b2369a056e8af37c256d48f550eeaa107b70bcab7f3a0cb47b6",
+          "size_bytes": 3328,
           "preserve_if_exists": false
         }
       ]
@@ -135,7 +135,7 @@
       "id": "shower_cam_unlock",
       "name": "Shower 360 Orbit Camera (Wall Collision)",
       "type": "luau",
-      "version": "4.1.0",
+      "version": "4.2.0",
       "hotkeys": [
         "F2",
         "Home",
@@ -143,14 +143,14 @@
         "LB + D-Pad Left"
       ],
       "save_safe": true,
-      "summary": "360-degree controller orbit camera in safehouse showers with 5-ray wall-collision stopping so the camera stops cleanly at bathroom walls instead of clipping through them (RS orbit, LB+RY zoom, LB+LY height, LB+D-Pad Left / Home 180-deg turn, LB+D-Pad Down / F2 manual indoor toggle).",
+      "summary": "360-degree controller orbit camera in safehouse and gym showers with 5-ray wall-collision stopping, fixed radian 180-degree turn, and heartbeat sync with gym_showers (RS orbit, LB+RY zoom, LB+LY height, LB+D-Pad Left / Home 180-deg turn, LB+D-Pad Down / F2 manual indoor toggle).",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/shower_cam_unlock.luau",
           "install_rel": "bin/scripts/shower_cam_unlock.luau",
-          "sha256": "810e3aabefb520dc75d771f71f832b703f69dc57a5f3974aa67292d5744437bf",
-          "size_bytes": 33199,
+          "sha256": "ab28e12d4e4dae8b217530207e19c67df9f42a47dfe5fa0fe41994b69299ab7c",
+          "size_bytes": 34344,
           "preserve_if_exists": false
         }
       ]
@@ -288,6 +288,154 @@
           "install_rel": "bin/scripts/partner_hurry.luau",
           "sha256": "474bbd675672188b424987aaf79318448c2b5d159c137effafa1afac0b53a795",
           "size_bytes": 20003,
+          "preserve_if_exists": false
+        }
+      ]
+    },
+    {
+      "id": "gym_showers",
+      "name": "Gym Bathroom Showers",
+      "type": "luau",
+      "version": "1.1.0",
+      "hotkeys": [],
+      "save_safe": true,
+      "summary": "Interactive gym, club, and beach showers via PromptHub (requires VISE scripts/lib/prompt_hub.luau): detects shower fixtures and stalls, spawns 3D water/steam PTFX and spatialized looping shower audio, cleans dirt/blood/sweat while ramping wetness, syncs with shower_cam_unlock, and exits cleanly on movement, damage, combat, mission, cutscene, or unload.",
+      "files": [
+        {
+          "kind": "script",
+          "pack_rel": "pack/bin/scripts/gym_showers.luau",
+          "install_rel": "bin/scripts/gym_showers.luau",
+          "sha256": "cd8af8239d7d6ad6ee88613908dc09aad8668fef3f2792229d62509e3da4e3eb",
+          "size_bytes": 31666,
+          "preserve_if_exists": false
+        },
+        {
+          "kind": "data",
+          "pack_rel": "pack/bin/scripts/gym_showers/shower_loop.wav",
+          "install_rel": "bin/scripts/gym_showers/shower_loop.wav",
+          "sha256": "a2b753fe4f6729eba12b6fd59cc58a7f884bb196f72e5d72a17c8e1250f4104f",
+          "size_bytes": 176444,
+          "preserve_if_exists": false
+        }
+      ]
+    },
+    {
+      "id": "unlock_bathrooms",
+      "name": "Unlock Gender-Gated Bathrooms",
+      "type": "luau",
+      "version": "1.1.0",
+      "hotkeys": [],
+      "save_safe": true,
+      "summary": "Unlocks gender-gated public gym and venue restroom doors for both Jason and Lucia while strictly excluding mission, cutscene, and private/safehouse doors, restoring original lock and access states cleanly on mission entry or unload.",
+      "files": [
+        {
+          "kind": "script",
+          "pack_rel": "pack/bin/scripts/unlock_bathrooms.luau",
+          "install_rel": "bin/scripts/unlock_bathrooms.luau",
+          "sha256": "83cb6c81a9e145087697b3f0ffb5ee211e6e4387732ea7ac22a22f71ea28d2f1",
+          "size_bytes": 16263,
+          "preserve_if_exists": false
+        }
+      ]
+    },
+    {
+      "id": "world_seating",
+      "name": "World Seating",
+      "type": "luau",
+      "version": "1.1.0",
+      "hotkeys": [],
+      "save_safe": true,
+      "summary": "Expands sitting prompts via PromptHub across 242 verified cafe/patio chair, armchair, barstool, bench, sofa, and beach lounger props with LOS and occupancy checks, automatic Partner Auto-Sit, and clean stand-up on movement, aiming, damage, wanted level, mission, or unload.",
+      "files": [
+        {
+          "kind": "script",
+          "pack_rel": "pack/bin/scripts/world_seating.luau",
+          "install_rel": "bin/scripts/world_seating.luau",
+          "sha256": "034b4aebd041558e517bc62a1539600ffa6e5a9f0b8615c6283d30c7e5ff2c12",
+          "size_bytes": 61664,
+          "preserve_if_exists": false
+        }
+      ]
+    },
+    {
+      "id": "motel_sleep",
+      "name": "Motel, Hotel & Safehouse Sleeping",
+      "type": "luau",
+      "version": "1.1.0",
+      "hotkeys": [],
+      "save_safe": true,
+      "summary": "Adds runtime-only +8h sleeping via PromptHub across 27 motels/hotels ($25 verified cash deduction), 14 safehouses (free), indoor beds, and settled bench/chair naps (cooperating with world_seating), with cross-tick screen-fade revocation safety and zero save-file mutations.",
+      "files": [
+        {
+          "kind": "script",
+          "pack_rel": "pack/bin/scripts/motel_sleep.luau",
+          "install_rel": "bin/scripts/motel_sleep.luau",
+          "sha256": "91387b02253fcf9435bf73e806c2b4403b2576b3dd15940edc1bad8f920a13da",
+          "size_bytes": 36433,
+          "preserve_if_exists": false
+        }
+      ]
+    },
+    {
+      "id": "aggressive_drive_cam",
+      "name": "Aggressive Vehicle Camera Follow",
+      "type": "asi",
+      "version": "1.1.0",
+      "source": "src/aggressive_drive_cam/AggressiveDriveCam.cpp",
+      "hotkeys": [],
+      "save_safe": true,
+      "summary": "Strengthens third-person vehicle follow-camera auto-centering around low-speed corners (tunable in AggressiveDriveCam.ini) while yielding cleanly to manual look, VODKA F8, reverse gear, drive-by aiming, first-person view, Photo Mode, SimpleCamera, and cutscenes; zero DX12 hooks.",
+      "files": [
+        {
+          "kind": "binary",
+          "pack_rel": "pack/bin/plugins/AggressiveDriveCam.asi",
+          "install_rel": "bin/plugins/AggressiveDriveCam.asi",
+          "sha256": "7595c282a7b33624a20f82807f0e04bf3833a2293c39a60ac9c1fbce58e6f479",
+          "size_bytes": 236544,
+          "preserve_if_exists": false
+        },
+        {
+          "kind": "config",
+          "pack_rel": "pack/bin/plugins/AggressiveDriveCam.ini",
+          "install_rel": "bin/plugins/AggressiveDriveCam.ini",
+          "sha256": "53f7095204c879a0cf85e15f082e2d678b20417472598ae09e2dcebe89ce936c",
+          "size_bytes": 3372,
+          "preserve_if_exists": true
+        }
+      ]
+    },
+    {
+      "id": "custom_radio",
+      "name": "Custom Radio Songs",
+      "type": "asi",
+      "version": "1.1.0",
+      "source": "src/custom_radio/CustomRadio.cpp",
+      "hotkeys": [],
+      "save_safe": true,
+      "summary": "Drop your own .mp3/.flac/.m4a/.wav tracks into vise-mods/custom-radio/stations/<station>/ (survives VODKA bin/ swaps; no copyrighted audio included) for lock-free 48 kHz real-time car-radio mixing with native 3D spatialization, vanilla DJ banter preservation, automatic Artist - Title Radio Wheel HUD display, per-track tracks.ini loudness gain, and 100% pass-through when folders are empty. See CUSTOM-RADIO-RECOMMENDED-SONGS.md.",
+      "files": [
+        {
+          "kind": "binary",
+          "pack_rel": "pack/bin/plugins/CustomRadio.asi",
+          "install_rel": "bin/plugins/CustomRadio.asi",
+          "sha256": "cff4fb3eca4f222b922068345b31c8b2665e6f9a9dcdc03c489b49baf8f484e5",
+          "size_bytes": 349696,
+          "preserve_if_exists": false
+        },
+        {
+          "kind": "config",
+          "pack_rel": "pack/bin/plugins/CustomRadio.ini",
+          "install_rel": "bin/plugins/CustomRadio.ini",
+          "sha256": "74d21e5ddf729698ed987a67e08b2af0d3238c151f22692afad5a90bc991471d",
+          "size_bytes": 2846,
+          "preserve_if_exists": true
+        },
+        {
+          "kind": "data",
+          "pack_rel": "pack/vise-mods/custom-radio/README.txt",
+          "install_rel": "vise-mods/custom-radio/README.txt",
+          "sha256": "8d1432f4cbbf4f3aeed4ec83eb8aacdaf89699c528598c3dfe10d452d255aa88",
+          "size_bytes": 1593,
           "preserve_if_exists": false
         }
       ]
