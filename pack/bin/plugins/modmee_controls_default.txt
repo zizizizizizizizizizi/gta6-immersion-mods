@@ -1,5 +1,5 @@
 # Modmee: which body control moves what, as measured on this character. id, size of the effect (minus: the slider runs the other way), group | name.
-# This list comes with the mod. "Measure the body sliders" in the F5 panel writes your own list, which is used instead.
+# Bundled slider list. An existing personal list for this character takes precedence.
 07608fb2 0.0394 Other | Teeth additive bot
 083e8443 2.4092 Other | Teres
 0978bf99 1.1206 Arms and shoulders | Hand (left)

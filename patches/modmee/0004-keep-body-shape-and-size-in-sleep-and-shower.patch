@@ -1,8 +1,8 @@
 diff --git a/source/src/creator.inc b/source/src/creator.inc
-index ff41099..cf161b3 100644
+index 6dd051b..2ae949c 100644
 --- a/source/src/creator.inc
 +++ b/source/src/creator.inc
-@@ -6285,7 +6285,8 @@ void wself_tick()
+@@ -7005,7 +7005,8 @@ void wself_tick()
              }
              // Apply body controls on the unplayed protagonist's own story body even when sn.dress.native is set
              // (cutscenes / safehouse re-dresses keep native clothes, but user body sliders still belong on their own body).
@@ -13,10 +13,10 @@ index ff41099..cf161b3 100644
              const uintptr_t st = store_of(p);
              if (!st)
 diff --git a/source/src/dressgate.inc b/source/src/dressgate.inc
-index 6ea6faf..4697434 100644
+index b7bdcba..8648b53 100644
 --- a/source/src/dressgate.inc
 +++ b/source/src/dressgate.inc
-@@ -1479,7 +1479,8 @@ std::vector<Item> gt_recover_display(uint32_t who,const std::vector<Item>& game)
+@@ -1560,7 +1560,8 @@ std::vector<Item> gt_recover_display(uint32_t who,const std::vector<Item>& game)
  struct ActivityPlan {
      uintptr_t actor = 0;
      uint32_t who = 0, load = 0, slot = 0, set = 0, seq = 0;
@@ -25,8 +25,8 @@ index 6ea6faf..4697434 100644
 +    int attempts = 0;
      std::vector<Item> outfit;
      bool done = false, ready = false;
- };
-@@ -2771,11 +2772,14 @@ void activity_tick(uint32_t who, uintptr_t actor, uint32_t id)
+     // GUESS (#46), sleep_look=1. The bed's own script looks about ten times a second whether its pieces are on, and builds
+@@ -3072,11 +3073,14 @@ void activity_tick(uint32_t who, uintptr_t actor, uint32_t id)
          logf("wardrobe: confirmed %s for %08x slot %08x",id==ShowerOutfit::key?"shower":"sleep",who,id);
      }
      // The named sleep slot stays selected across multiple scripted dresses,
@@ -43,18 +43,25 @@ index 6ea6faf..4697434 100644
 +        }
      }
      if (plan.done || g_now > plan.deadline || *gt_why_not(who,true)) return;
-     const auto me = real_player_ped();
-@@ -2830,9 +2834,16 @@ void activity_tick(uint32_t who, uintptr_t actor, uint32_t id)
+     if (g_now >= plan.hand_at && g_now - plan.hand_at < 0.5) return;  // ours went on in the game's call: looked at when it is settled
+@@ -3132,8 +3136,10 @@ void activity_tick(uint32_t who, uintptr_t actor, uint32_t id)
      const auto worn = capture(me);
      const auto target = story_body::inspect(out.want);
      const auto shown = story_body::inspect(worn);
 -    const bool already = shown.h == target.h && shown.u == target.u && shown.l == target.l &&
 -        std::all_of(out.want.begin(),out.want.end(),[&](const Item& i){return std::find(worn.begin(),worn.end(),i)!=worn.end();});
--    const bool ok = already || apply_request(me,req);
 +    const bool body_match = shown.h == target.h && shown.u == target.u && shown.l == target.l;
 +    const bool own_story = (who == PERSCHAR_LUCIA ? !g_cfg.enabled : !ol_on()) && story_body::own(who, shown);
 +    const bool already = body_match && (own_story ||
 +        std::all_of(out.want.begin(),out.want.end(),[&](const Item& i){return std::find(worn.begin(),worn.end(),i)!=worn.end();}));
+     if (!already && g_cfg.sleep_look) {
+         // Eight times in a row taken off again within a moment: the game will not have it. Its own outfit stays on, as long
+         // as it shows the chosen head on a whole body.
+@@ -3145,7 +3151,12 @@ void activity_tick(uint32_t who, uintptr_t actor, uint32_t id)
+             return;
+         }
+     }
+-    const bool ok = already || apply_request(me,req);
 +    bool ok = already;
 +    if (!already) {
 +        ++plan.attempts;
@@ -65,10 +72,10 @@ index 6ea6faf..4697434 100644
      if (ok) {
          plan.ready = true;
 diff --git a/source/src/plugin.cpp b/source/src/plugin.cpp
-index 64cafc5..5b45b9c 100644
+index f044506..3fe3c73 100644
 --- a/source/src/plugin.cpp
 +++ b/source/src/plugin.cpp
-@@ -4850,12 +4850,12 @@ static const bool g_tf_worn_foreign_set = [] {
+@@ -5624,12 +5624,12 @@ static const bool g_tf_worn_foreign_set = [] {
  // are still Jason's. Only a verified native body can define slider defaults.
  // Never promote an edited look or the F5 mirror into a character's base.
  using StoryControls = std::vector<std::pair<uint32_t, float>>;
@@ -83,7 +90,7 @@ index 64cafc5..5b45b9c 100644
          f.verify || f.returning || f.put.st || (f.armed && !f.observed.empty()) || g_story_manual ||
          orig_due_for(who) || coll_valid(g_pending)) return {};
      const auto me = real_player_ped();
-@@ -4870,19 +4870,119 @@ StoryControls read_story_defaults(uint32_t who, uintptr_t actor)
+@@ -5644,19 +5644,119 @@ StoryControls read_story_defaults(uint32_t who, uintptr_t actor)
      auto values = read_body(actor);
      if (!valid_story_controls(values) ||
          !who_fresh() || real_player_ptr() != actor || !bs_same(me, real_player_ped()) ||
@@ -207,7 +214,7 @@ index 64cafc5..5b45b9c 100644
  // A preview has an explicit owner. Only resolve the real player here.
  // Do not bind a new set of controls until the live model confirms the ID.
  // The preview and real player can wear different looks until F5 closes.
-@@ -5179,10 +5279,17 @@ void VISE_CALL on_tick(void*, double dt)
+@@ -6124,10 +6224,15 @@ void tick_steps(double dt)
      }
      if (g_frame_ped && g_cfg.frame) {  // and her size: hold it every frame too
          const uintptr_t hp = player_ptr();
@@ -219,12 +226,9 @@ index 64cafc5..5b45b9c 100644
 +            else
 +                frame_apply(hp);
 +        }
-+    }
-+    if (activity_holds_target(g_who_played)) {
-+        activity_hold_body();
-+        return;  // no street outfit on an active sleep or shower body
      }
--    if (activity_holds_target(g_who_played)) return;  // no street outfit on an active sleep or shower body
-     // (12-10) Copies of Lucia - a cutscene's, a mirror's, her own body while Jason is played - are looked at four times a
-     // second between the rounds as well (once a round before: a new copy showed her own head for a second or two, and
-     // its look, asked for in one round, went on in the next)
+     if (activity_holds_target(g_who_played)) {  // no street outfit on an active sleep or shower body
++        activity_hold_body();
+         rest_played();
+         return;
+     }

@@ -1,8 +1,8 @@
-// InnocentBystander.cpp — First-party VISE ABI 1.6 plugin for GTA VI 1.0.2.1
+// InnocentBystander.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1
 //
 // Prevents ambient/witness police blame and crime-scene suspect investigation against
 // the player when the player did not start the incident (plus optional self-defense
-// allowance when an NPC attacked the player first).
+// allowance when an NPC attacked the player or the player's vehicle first).
 //
 // Hooks (all fail-closed on PE + prologue byte verification):
 //   1. CLawManager::SubmitCrime (RVA 0x01DD72B0)
@@ -10,7 +10,7 @@
 //   3. InvCheck_02F48E70        (RVA 0x02F48E70)
 //
 // Zero DX12 swapchain hooks, zero overlay UI, 100% runtime-only (zero save writes),
-// strict non-player & mission/scripted-crime pass-through, clean unload on shutdown.
+// strict non-player & mission/scripted-crime pass-through, atomic quiesced unload.
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -41,7 +41,7 @@
 namespace {
 
 constexpr const char* kPluginName    = "InnocentBystander";
-constexpr const char* kPluginVersion = "1.1.0";
+constexpr const char* kPluginVersion = "1.2.0";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 // Verified GTA VI 1.0.2.1 (game_scarlett_master.exe) PE identity.
@@ -77,6 +77,9 @@ constexpr size_t   kOffReportEventType     = 0x168u; // uint32_t
 constexpr uint32_t kInvalidPoolHandle      = 0x1FFFFu;
 constexpr uint8_t  kCrimeStateSynthetic    = 5u;
 
+// Pool header readable span covering base_arr (+0x00), stride (+0x08), flags (+0x28), active_mask (+0x30).
+constexpr size_t   kPoolHeaderMinSize      = 0x34u;
+
 // Exact prologue bytes verified against 1.0.2.1 game_scarlett_master.exe.
 constexpr std::array<uint8_t, 16> kSigSubmitCrime = {
     0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x44,
@@ -105,6 +108,8 @@ constexpr uint64_t kNatGetPlayerIndex           = 0x26A8372BB81C7A4Full; // PLAY
 constexpr uint64_t kNatIsPlayerPlaying          = 0x93551A734004CA67ull; // PLAYER::IS_PLAYER_PLAYING (i32)->b
 constexpr uint64_t kNatPlayerPedId              = 0x6471F11FF69D8A77ull; // PLAYER::PLAYER_PED_ID ()->h
 constexpr uint64_t kNatDoesEntityExist          = 0xD1F0E9882BD42914ull; // ENTITY::DOES_ENTITY_EXIST (h)->b
+constexpr uint64_t kNatIsEntityDead             = 0x18AFB44582A4E077ull; // ENTITY::IS_ENTITY_DEAD (h)->b
+constexpr uint64_t kNatIsEntityAVehicle         = 0xA03313B33C26950Bull; // ENTITY::IS_ENTITY_A_VEHICLE (h)->b
 constexpr uint64_t kNatGetEntityHealth          = 0x158C3F087DC97878ull; // ENTITY::GET_ENTITY_HEALTH (h)->i32
 constexpr uint64_t kNatIsPedShooting            = 0x32F80E5ECB9E97D7ull; // PED::IS_PED_SHOOTING (h)->b
 constexpr uint64_t kNatIsPlayerFreeAiming       = 0xB41E31626C906982ull; // PLAYER::IS_PLAYER_FREE_AIMING (i32)->b
@@ -114,8 +119,9 @@ constexpr uint64_t kNatIsPedJacking             = 0xE2049E25B51B006Eull; // PED:
 constexpr uint64_t kNatIsTrespassingAnyArea     = 0xC5A271146D698CDFull; // LAW::_IS_TRESPASSING_IN_ANY_AREA (h,i32)->b
 constexpr uint64_t kNatIsPedInAnyVehicle        = 0xE2DA35F466854298ull; // PED::IS_PED_IN_ANY_VEHICLE (h,b,b,b)->b
 constexpr uint64_t kNatGetVehiclePedIsUsing     = 0xE5D157829F6B52FEull; // PED::GET_VEHICLE_PED_IS_USING (h,b)->h
-constexpr uint64_t kNatIsVehicleStolen          = 0x14E9193CDDCCA2CFull; // VEHICLE::IS_VEHICLE_STOLEN (h)->b
+constexpr uint64_t kNatGetDriverOfVehicle       = 0x9C8175D8D69C4A3Eull; // VEHICLE::GET_DRIVER_OF_VEHICLE (h)->h
 constexpr uint64_t kNatGetLastEntityToDamage    = 0x8F9A393434BD93EFull; // ENTITY::GET_LAST_ENTITY_TO_DAMAGE_ENTITY (h)->h
+constexpr uint64_t kNatClearEntityLastDamage    = 0xB23102F044E65382ull; // ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY (h)->void
 constexpr uint64_t kNatHasEntityCollided        = 0x38B06F0020E78AE1ull; // ENTITY::HAS_ENTITY_COLLIDED_WITH_ANYTHING (h)->b
 constexpr uint64_t kNatGetEntitySpeed           = 0x5ACC207E04945AEFull; // ENTITY::GET_ENTITY_SPEED (h)->f32
 constexpr uint64_t kNatHasMissionInventory      = 0xFDF92E7C584EED5Aull; // INVENTORY::_HAS_PLAYER_GOT_MISSION_INVENTORY ()->b
@@ -134,25 +140,43 @@ vise_handle_t g_hook_blame{};
 vise_handle_t g_hook_inv{};
 vise_handle_t g_tick_handle{};
 
-SubmitCrimeFn         g_orig_submit_crime    = nullptr;
-BlamePedFn            g_orig_blame_ped       = nullptr;
-InvCheckFn            g_orig_inv_check       = nullptr;
-FindPlayerPedFn       g_find_player_ped      = nullptr;
-ResolveEntityHandleFn g_resolve_entity_ptr   = nullptr;
+// Raw trampoline receivers written by VISE register_hook before the hook goes live;
+// published immediately into the atomic pointers below and cleared only after quiesce drain.
+SubmitCrimeFn g_orig_submit_crime_raw = nullptr;
+BlamePedFn    g_orig_blame_ped_raw    = nullptr;
+InvCheckFn    g_orig_inv_check_raw    = nullptr;
 
-uint64_t g_image_base = 0;
-uint64_t g_image_size = 0;
+std::atomic<SubmitCrimeFn>         g_orig_submit_crime{nullptr};
+std::atomic<BlamePedFn>            g_orig_blame_ped{nullptr};
+std::atomic<InvCheckFn>            g_orig_inv_check{nullptr};
+std::atomic<FindPlayerPedFn>       g_find_player_ped{nullptr};
+std::atomic<ResolveEntityHandleFn> g_resolve_entity_ptr{nullptr};
+
+std::atomic<uint64_t> g_image_base{0u};
+std::atomic<uint64_t> g_image_size{0u};
+std::atomic<uint64_t> g_nat_vise_is_mission_active{0u}; // Dynamically resolved: VISE::_IS_MISSION_ACTIVE
+
+// Unload/init race protection: detours enter ActiveHookScope and pass straight through
+// whenever g_shutting_down is true; shutdown drains in-flight hook calls (~100 ms max)
+// before clearing any trampoline or helper pointer.
+std::atomic<bool>    g_shutting_down{false};
+std::atomic<int32_t> g_active_hook_calls{0};
+
+struct ActiveHookScope {
+    ActiveHookScope() noexcept  { g_active_hook_calls.fetch_add(1, std::memory_order_acq_rel); }
+    ~ActiveHookScope() noexcept { g_active_hook_calls.fetch_sub(1, std::memory_order_acq_rel); }
+};
 
 // Config knobs (loaded from InnocentBystander.ini, read atomically from hooks/tick).
 struct Config {
     std::atomic<bool>     enabled{true};
-    std::atomic<int>      toggle_vk{VK_NEXT}; // PageDown (0x22)
+    std::atomic<int>      toggle_vk{0}; // NONE by default (configurable in InnocentBystander.ini)
     std::atomic<bool>     debug_log{false};
     std::atomic<uint64_t> offense_grace_ms{8000u};
     std::atomic<bool>     protect_only_when_clean{true};
     std::atomic<bool>     disable_in_missions{true};
     std::atomic<bool>     aim_counts_as_offense{false};
-    std::atomic<float>    collision_speed_mps{5.0f};
+    std::atomic<float>    collision_speed_mps{14.0f}; // ~50 km/h (reckless driving only)
     std::atomic<bool>     allow_self_defense{true};
     std::atomic<uint64_t> self_defense_window_ms{15000u};
 };
@@ -179,9 +203,11 @@ struct PlayerStateSnapshot {
 
 PlayerStateSnapshot g_PlayerState{};
 
-// Script-tick-only transition & hit-edge tracking (prevents stale ring buffers & sticky damagers).
+// Script-tick-only transition & hit-edge fallback tracking (prevents stale ring buffers & sticky damagers).
 vise::NativeHandle g_tracked_player_ped{};
+vise::NativeHandle g_tracked_player_veh{};
 vise::NativeHandle g_prev_damager_handle{};
+vise::NativeHandle g_prev_veh_damager_handle{};
 int32_t            g_prev_player_hp = -1;
 
 // Hotkey polling state (synchronized via atomic exchange on poll timestamp).
@@ -315,8 +341,8 @@ int parse_vk_name(std::string_view raw, std::string& canonical_out)
         }
     }
 
-    canonical_out = "PAGEDOWN (fallback)";
-    return VK_NEXT;
+    canonical_out = "NONE (fallback)";
+    return 0;
 }
 
 float read_ini_float(const std::wstring& ini_path, const wchar_t* section,
@@ -342,12 +368,12 @@ void load_config(const std::wstring& ini_path)
     const bool  only_clean    = GetPrivateProfileIntW(L"General", L"ProtectOnlyWhenClean", 1, ini_path.c_str()) != 0;
     const bool  no_missions   = GetPrivateProfileIntW(L"General", L"DisableInMissions", 1, ini_path.c_str()) != 0;
     const bool  aim_offense   = GetPrivateProfileIntW(L"General", L"AimCountsAsOffense", 0, ini_path.c_str()) != 0;
-    const float coll_speed    = read_ini_float(ini_path, L"General", L"CollisionSpeedMps", 5.0f, 0.5f, 100.0f);
+    const float coll_speed    = read_ini_float(ini_path, L"General", L"CollisionSpeedMps", 14.0f, 0.5f, 100.0f);
     const bool  self_def      = GetPrivateProfileIntW(L"General", L"AllowSelfDefense", 1, ini_path.c_str()) != 0;
     const float self_def_sec  = read_ini_float(ini_path, L"General", L"SelfDefenseWindowSec", 15.0f, 1.0f, 120.0f);
 
     wchar_t key_w[64] = {};
-    GetPrivateProfileStringW(L"General", L"ToggleKey", L"PAGEDOWN", key_w, static_cast<DWORD>(std::size(key_w)), ini_path.c_str());
+    GetPrivateProfileStringW(L"General", L"ToggleKey", L"NONE", key_w, static_cast<DWORD>(std::size(key_w)), ini_path.c_str());
     char key_utf8[64] = {};
     WideCharToMultiByte(CP_UTF8, 0, key_w, -1, key_utf8, static_cast<int>(sizeof(key_utf8) - 1), nullptr, nullptr);
 
@@ -412,11 +438,13 @@ bool is_readable_range(uint64_t addr, size_t len)
 
 bool verify_signature(const char* name, uint64_t rva, std::span<const uint8_t> expected)
 {
-    if (rva >= g_image_size || expected.size() > g_image_size - rva) {
+    const uint64_t image_base = g_image_base.load(std::memory_order_acquire);
+    const uint64_t image_size = g_image_size.load(std::memory_order_acquire);
+    if (image_base == 0u || rva >= image_size || expected.size() > image_size - rva) {
         log_line(VISE_LOG_WARN, true, "signature check failed: %s RVA 0x%llX out of image range", name, rva);
         return false;
     }
-    const uint64_t addr = g_image_base + rva;
+    const uint64_t addr = image_base + rva;
     if (!is_readable_range(addr, expected.size())) {
         log_line(VISE_LOG_WARN, true, "signature check failed: %s @ 0x%llX unreadable", name, addr);
         return false;
@@ -474,17 +502,32 @@ void poll_toggle_hotkey()
 
 void* resolve_ped_pool_handle(uint32_t handle)
 {
-    const uint32_t index = handle & kInvalidPoolHandle;
-    if (handle == kInvalidPoolHandle || index == kInvalidPoolHandle || g_image_base == 0)
+    if (handle == 0u || handle == kInvalidPoolHandle)
         return nullptr;
-    const auto* pool = *reinterpret_cast<const uint8_t* const*>(g_image_base + kRvaPedPoolPtr);
-    if (!pool)
+    const uint32_t index = handle & kInvalidPoolHandle;
+    if (index == kInvalidPoolHandle)
+        return nullptr;
+
+    const uint64_t image_base = g_image_base.load(std::memory_order_acquire);
+    if (image_base == 0u)
+        return nullptr;
+
+    if (!is_readable_range(image_base + kRvaPedPoolPtr, sizeof(const uint8_t*)))
+        return nullptr;
+
+    const auto* pool = *reinterpret_cast<const uint8_t* const*>(image_base + kRvaPedPoolPtr);
+    if (!pool || !is_readable_range(reinterpret_cast<uint64_t>(pool), kPoolHeaderMinSize))
         return nullptr;
 
     const auto* flags_table = *reinterpret_cast<const uint32_t* const*>(pool + 0x28u);
     if (!flags_table)
         return nullptr;
-    const uint64_t flag_addr = reinterpret_cast<uint64_t>(flags_table) + static_cast<uint64_t>(index) * sizeof(uint32_t);
+
+    const uint64_t flag_base   = reinterpret_cast<uint64_t>(flags_table);
+    const uint64_t flag_offset = static_cast<uint64_t>(index) * sizeof(uint32_t);
+    if (flag_base > UINT64_MAX - flag_offset)
+        return nullptr;
+    const uint64_t flag_addr = flag_base + flag_offset;
     if (!is_readable_range(flag_addr, sizeof(uint32_t)))
         return nullptr;
 
@@ -493,33 +536,57 @@ void* resolve_ped_pool_handle(uint32_t handle)
     if ((active_mask & ~slot_flags) != 0u)
         return nullptr;
 
+    // Exact generation check verified in game_scarlett_master.exe 0x01DD72EA..0x01DD72F8:
+    //   and r8d, 0xFFFE0000 ; and r9d, 0x07FE0000 ; cmp r9d, r8d
     if ((slot_flags & 0x07FE0000u) != (handle & 0xFFFE0000u))
         return nullptr;
 
     auto* base_arr = *reinterpret_cast<uint8_t* const*>(pool + 0x00u);
-    if (!base_arr)
+    const uint32_t stride = *reinterpret_cast<const uint32_t*>(pool + 0x08u);
+    if (!base_arr || stride == 0u)
         return nullptr;
 
-    const uint32_t stride = *reinterpret_cast<const uint32_t*>(pool + 0x08u);
-    return base_arr + static_cast<size_t>(index) * static_cast<size_t>(stride);
+    const uint64_t arr_base    = reinterpret_cast<uint64_t>(base_arr);
+    const uint64_t elem_offset = static_cast<uint64_t>(index) * static_cast<uint64_t>(stride);
+    if (arr_base > UINT64_MAX - elem_offset)
+        return nullptr;
+    if (!is_readable_range(arr_base + elem_offset, sizeof(void*)))
+        return nullptr;
+
+    return base_arr + static_cast<size_t>(elem_offset);
 }
 
 void* resolve_entity_pool_handle(uint32_t handle)
 {
+    if (handle == 0u || handle == kInvalidPoolHandle)
+        return nullptr;
     const uint32_t index = handle & kInvalidPoolHandle;
-    if (index == kInvalidPoolHandle || g_image_base == 0)
+    if (index == kInvalidPoolHandle)
+        return nullptr;
+
+    const uint64_t image_base = g_image_base.load(std::memory_order_acquire);
+    if (image_base == 0u)
         return nullptr;
 
     const uint32_t pool_idx = (handle >> 17u) & 0x1Fu;
-    const auto* const* table = reinterpret_cast<const uint8_t* const*>(g_image_base + kRvaEntityPoolTable);
-    const uint8_t* pool = table[pool_idx];
-    if (!pool)
+    const uint64_t table_entry_addr =
+        image_base + kRvaEntityPoolTable + static_cast<uint64_t>(pool_idx) * sizeof(const uint8_t*);
+    if (!is_readable_range(table_entry_addr, sizeof(const uint8_t*)))
+        return nullptr;
+
+    const uint8_t* pool = *reinterpret_cast<const uint8_t* const*>(table_entry_addr);
+    if (!pool || !is_readable_range(reinterpret_cast<uint64_t>(pool), kPoolHeaderMinSize))
         return nullptr;
 
     const auto* flags_table = *reinterpret_cast<const uint32_t* const*>(pool + 0x28u);
     if (!flags_table)
         return nullptr;
-    const uint64_t flag_addr = reinterpret_cast<uint64_t>(flags_table) + static_cast<uint64_t>(index) * sizeof(uint32_t);
+
+    const uint64_t flag_base   = reinterpret_cast<uint64_t>(flags_table);
+    const uint64_t flag_offset = static_cast<uint64_t>(index) * sizeof(uint32_t);
+    if (flag_base > UINT64_MAX - flag_offset)
+        return nullptr;
+    const uint64_t flag_addr = flag_base + flag_offset;
     if (!is_readable_range(flag_addr, sizeof(uint32_t)))
         return nullptr;
 
@@ -534,11 +601,18 @@ void* resolve_entity_pool_handle(uint32_t handle)
         return nullptr;
 
     auto* base_arr = *reinterpret_cast<uint8_t* const*>(pool + 0x00u);
-    if (!base_arr)
+    const uint32_t stride = *reinterpret_cast<const uint32_t*>(pool + 0x08u);
+    if (!base_arr || stride == 0u)
         return nullptr;
 
-    const uint32_t stride = *reinterpret_cast<const uint32_t*>(pool + 0x08u);
-    return base_arr + static_cast<size_t>(index) * static_cast<size_t>(stride);
+    const uint64_t arr_base    = reinterpret_cast<uint64_t>(base_arr);
+    const uint64_t elem_offset = static_cast<uint64_t>(index) * static_cast<uint64_t>(stride);
+    if (arr_base > UINT64_MAX - elem_offset)
+        return nullptr;
+    if (!is_readable_range(arr_base + elem_offset, sizeof(void*)))
+        return nullptr;
+
+    return base_arr + static_cast<size_t>(elem_offset);
 }
 
 // ---- Self-defense attacker ring buffer & transition reset -------------------------------------
@@ -555,9 +629,11 @@ void reset_player_state()
         slot.last_hit_ms.store(0u, std::memory_order_release);
         slot.entity_ptr.store(0u, std::memory_order_relaxed);
     }
-    g_tracked_player_ped  = {};
-    g_prev_damager_handle = {};
-    g_prev_player_hp      = -1;
+    g_tracked_player_ped      = {};
+    g_tracked_player_veh      = {};
+    g_prev_damager_handle     = {};
+    g_prev_veh_damager_handle = {};
+    g_prev_player_hp          = -1;
 }
 
 void record_attacker(void* entity_ptr, uint64_t now_ms)
@@ -600,6 +676,24 @@ bool is_recent_attacker(const void* entity_ptr, uint64_t now_ms)
     return false;
 }
 
+bool has_any_recent_attacker(uint64_t now_ms)
+{
+    if (!g_cfg.allow_self_defense.load(std::memory_order_relaxed))
+        return false;
+    const uint64_t window_ms = g_cfg.self_defense_window_ms.load(std::memory_order_relaxed);
+
+    for (const auto& slot : g_PlayerState.attackers) {
+        const uint64_t t1 = slot.last_hit_ms.load(std::memory_order_acquire);
+        if (t1 == 0u || now_ms < t1 || (now_ms - t1) > window_ms)
+            continue;
+        const uint64_t ptr = slot.entity_ptr.load(std::memory_order_relaxed);
+        const uint64_t t2 = slot.last_hit_ms.load(std::memory_order_acquire);
+        if (t1 == t2 && ptr != 0u)
+            return true;
+    }
+    return false;
+}
+
 // ---- Bystander protection decision ------------------------------------------------------------
 
 bool is_protection_bypassed()
@@ -632,9 +726,11 @@ bool is_player_innocent(uint64_t now_ms)
 
 bool is_always_pass_submit_caller(uint64_t ret_addr)
 {
-    if (g_image_base == 0 || ret_addr < g_image_base || ret_addr >= g_image_base + g_image_size)
+    const uint64_t image_base = g_image_base.load(std::memory_order_acquire);
+    const uint64_t image_size = g_image_size.load(std::memory_order_acquire);
+    if (image_base == 0u || ret_addr < image_base || ret_addr >= image_base + image_size)
         return false;
-    const uint64_t rva = ret_addr - g_image_base;
+    const uint64_t rva = ret_addr - image_base;
     if (rva >= kCallerSetWantedStart && rva <= kCallerSetWantedEnd)
         return true;
     if (rva >= kCallerReportCrimeStart && rva <= kCallerReportCrimeEnd)
@@ -645,6 +741,13 @@ bool is_always_pass_submit_caller(uint64_t ret_addr)
 }
 
 // ---- Native invocation helpers (script tick thread only) --------------------------------------
+
+bool call_native_void_h(uint64_t hash, vise::NativeHandle h)
+{
+    vise::NativeCall c{};
+    c.push_handle(h);
+    return g_host.invoke_native(hash, c) == VISE_OK;
+}
 
 bool call_native_bool0(uint64_t hash, bool& out)
 {
@@ -757,23 +860,89 @@ bool call_native_handle_h_bool(uint64_t hash, vise::NativeHandle h, bool a1, vis
     return true;
 }
 
+void observe_entity_damager(vise::NativeHandle target_ent,
+                            vise::NativeHandle player_ped,
+                            void* player_ptr,
+                            uint64_t now_ms,
+                            ResolveEntityHandleFn resolve_entity_ptr,
+                            vise::NativeHandle& prev_damager_handle,
+                            bool hp_dropped)
+{
+    vise::NativeHandle damager{};
+    if (!call_native_handle_h(kNatGetLastEntityToDamage, target_ent, damager) ||
+        !damager.valid() || damager == player_ped || damager == target_ent) {
+        prev_damager_handle = {};
+        return;
+    }
+
+    const bool new_damager = (damager != prev_damager_handle);
+    if (!new_damager && !hp_dropped) {
+        return;
+    }
+
+    bool dmg_exists = false;
+    if (call_native_bool_h(kNatDoesEntityExist, damager, dmg_exists) && dmg_exists) {
+        bool recorded = false;
+        void* dmg_ptr = resolve_entity_ptr(&damager);
+        if (dmg_ptr && dmg_ptr != player_ptr) {
+            record_attacker(dmg_ptr, now_ms);
+            recorded = true;
+        }
+
+        // If the damager is a vehicle (e.g. an NPC rammed the player or player's car),
+        // also record its driver so fighting back against the driver counts as self-defense.
+        bool dmg_is_veh = false;
+        if (call_native_bool_h(kNatIsEntityAVehicle, damager, dmg_is_veh) && dmg_is_veh) {
+            vise::NativeHandle drv{};
+            if (call_native_handle_h(kNatGetDriverOfVehicle, damager, drv) &&
+                drv.valid() && drv != player_ped) {
+                bool drv_exists = false;
+                if (call_native_bool_h(kNatDoesEntityExist, drv, drv_exists) && drv_exists) {
+                    void* drv_ptr = resolve_entity_ptr(&drv);
+                    if (drv_ptr && drv_ptr != player_ptr) {
+                        record_attacker(drv_ptr, now_ms);
+                        recorded = true;
+                    }
+                }
+            }
+        }
+
+        if (recorded) {
+            // Clear the sticky last-damage entity immediately after recording an external attacker
+            // so repeat hits from the same NPC cleanly refresh the window while later unrelated
+            // fall/fire damage never re-records a stale old attacker.
+            if (call_native_void_h(kNatClearEntityLastDamage, target_ent)) {
+                prev_damager_handle = {};
+                return;
+            }
+        }
+    }
+
+    prev_damager_handle = damager;
+}
+
 // ---- Script-tick observer (~60 Hz) ------------------------------------------------------------
 
 void VISE_CALL on_script_tick(void* /*user*/, double /*dt_seconds*/)
 {
     poll_toggle_hotkey();
 
-    if (!g_host || !g_find_player_ped)
+    if (g_shutting_down.load(std::memory_order_acquire))
         return;
 
-    bool loading = false;
-    if (call_native_bool0(kNatIsLoadingScreenActive, loading) && loading) {
+    const FindPlayerPedFn find_player = g_find_player_ped.load(std::memory_order_acquire);
+    if (!g_host || !find_player)
+        return;
+
+    // Fail-closed if loading or protagonist-switch queries fail or report active.
+    bool loading = true;
+    if (!call_native_bool0(kNatIsLoadingScreenActive, loading) || loading) {
         reset_player_state();
         return;
     }
 
-    bool switching = false;
-    if (call_native_bool0(kNatIsPlayerSwitchInProgress, switching) && switching) {
+    bool switching = true;
+    if (!call_native_bool0(kNatIsPlayerSwitchInProgress, switching) || switching) {
         reset_player_state();
         return;
     }
@@ -802,6 +971,12 @@ void VISE_CALL on_script_tick(void* /*user*/, double /*dt_seconds*/)
         return;
     }
 
+    bool is_dead = true;
+    if (!call_native_bool_h(kNatIsEntityDead, ped, is_dead) || is_dead) {
+        reset_player_state();
+        return;
+    }
+
     // Protagonist switch / respawn / save-reload detection (Rule 4): flush ring buffer & offense
     // timer whenever the active player ped handle changes so recycled pool pointers never match.
     if (ped != g_tracked_player_ped) {
@@ -809,13 +984,28 @@ void VISE_CALL on_script_tick(void* /*user*/, double /*dt_seconds*/)
         g_tracked_player_ped = ped;
     }
 
-    bool in_mission  = false;
-    bool in_cutscene = false;
-    int32_t wanted   = 0;
-    int32_t cur_hp   = -1;
-    call_native_bool0(kNatHasMissionInventory, in_mission);
-    call_native_bool0(kNatIsCutscenePlaying, in_cutscene);
-    call_native_i32_h(kNatGetPlayerWantedLevel, ped, wanted);
+    // Mission gating: combine VISE::_IS_MISSION_ACTIVE (when exposed by host) with
+    // INVENTORY::_HAS_PLAYER_GOT_MISSION_INVENTORY, failing closed if both calls fail.
+    bool inv_mission = false;
+    const bool ok_inv_mis = call_native_bool0(kNatHasMissionInventory, inv_mission);
+    bool story_mission = false;
+    const uint64_t nat_story_mis = g_nat_vise_is_mission_active.load(std::memory_order_acquire);
+    const bool ok_story_mis = (nat_story_mis != 0u) && call_native_bool0(nat_story_mis, story_mission);
+    const bool in_mission = (!ok_inv_mis && !ok_story_mis)
+                                ? true
+                                : ((ok_inv_mis && inv_mission) || (ok_story_mis && story_mission));
+
+    bool in_cutscene = true;
+    if (!call_native_bool0(kNatIsCutscenePlaying, in_cutscene)) {
+        in_cutscene = true;
+    }
+
+    int32_t wanted = 1;
+    if (!call_native_i32_h(kNatGetPlayerWantedLevel, ped, wanted)) {
+        wanted = 1;
+    }
+
+    int32_t cur_hp = -1;
     const bool have_hp = call_native_i32_h(kNatGetEntityHealth, ped, cur_hp);
 
     g_PlayerState.in_mission.store(in_mission, std::memory_order_relaxed);
@@ -824,27 +1014,39 @@ void VISE_CALL on_script_tick(void* /*user*/, double /*dt_seconds*/)
 
     const uint64_t now_ms = GetTickCount64();
 
-    // Track last entity that damaged the player for self-defense allowance.
-    // GET_LAST_ENTITY_TO_DAMAGE_ENTITY stays sticky forever after a hit, so ONLY record/refresh
-    // on a NEW damager handle OR a fresh HP drop (otherwise SelfDefenseWindowSec never expires!).
-    if (g_cfg.allow_self_defense.load(std::memory_order_relaxed) && g_resolve_entity_ptr) {
-        vise::NativeHandle damager{};
-        if (call_native_handle_h(kNatGetLastEntityToDamage, ped, damager) && damager.valid() && damager != ped) {
-            const bool hp_dropped  = have_hp && g_prev_player_hp >= 0 && cur_hp < g_prev_player_hp;
-            const bool new_damager = (damager != g_prev_damager_handle);
-            if (new_damager || hp_dropped) {
-                bool dmg_exists = false;
-                if (call_native_bool_h(kNatDoesEntityExist, damager, dmg_exists) && dmg_exists) {
-                    void* dmg_ptr = g_resolve_entity_ptr(&damager);
-                    void* player_ptr = g_find_player_ped();
-                    if (dmg_ptr && dmg_ptr != player_ptr) {
-                        record_attacker(dmg_ptr, now_ms);
-                    }
-                }
+    // Query active player vehicle once per tick (reused by both self-defense and collision checks).
+    vise::NativeHandle veh{};
+    bool veh_valid = false;
+    {
+        vise::NativeCall veh_chk{};
+        veh_chk.push_handle(ped);
+        veh_chk.push_bool(false);
+        veh_chk.push_bool(false);
+        veh_chk.push_bool(false);
+        const bool in_veh =
+            (g_host.invoke_native(kNatIsPedInAnyVehicle, veh_chk) == VISE_OK) && veh_chk.return_bool();
+        if (in_veh && call_native_handle_h_bool(kNatGetVehiclePedIsUsing, ped, false, veh) && veh.valid()) {
+            bool veh_exists = false;
+            if (call_native_bool_h(kNatDoesEntityExist, veh, veh_exists) && veh_exists) {
+                veh_valid = true;
             }
-            g_prev_damager_handle = damager;
-        } else {
-            g_prev_damager_handle = {};
+        }
+    }
+    if (!veh_valid || veh != g_tracked_player_veh) {
+        g_tracked_player_veh = veh_valid ? veh : vise::NativeHandle{};
+        g_prev_veh_damager_handle = {};
+    }
+
+    // Track last entity that damaged the player (or player's current vehicle) for self-defense.
+    const ResolveEntityHandleFn resolve_entity = g_resolve_entity_ptr.load(std::memory_order_acquire);
+    if (g_cfg.allow_self_defense.load(std::memory_order_relaxed) && resolve_entity) {
+        void* player_ptr = find_player();
+        const bool hp_dropped = have_hp && g_prev_player_hp >= 0 && cur_hp < g_prev_player_hp;
+        observe_entity_damager(ped, ped, player_ptr, now_ms, resolve_entity,
+                               g_prev_damager_handle, hp_dropped);
+        if (veh_valid) {
+            observe_entity_damager(veh, ped, player_ptr, now_ms, resolve_entity,
+                                   g_prev_veh_damager_handle, false);
         }
     }
     if (have_hp) {
@@ -869,35 +1071,19 @@ void VISE_CALL on_script_tick(void* /*user*/, double /*dt_seconds*/)
     if (!offense && call_native_bool_h_i32(kNatIsTrespassingAnyArea, ped, 7, flag) && flag)
         offense = true;
 
-    // Vehicle stolen or high-speed collision check.
-    if (!offense) {
-        vise::NativeCall veh_chk{};
-        veh_chk.push_handle(ped);
-        veh_chk.push_bool(false);
-        veh_chk.push_bool(false);
-        veh_chk.push_bool(false);
-        const bool in_veh = (g_host.invoke_native(kNatIsPedInAnyVehicle, veh_chk) == VISE_OK) && veh_chk.return_bool();
-        if (in_veh) {
-            vise::NativeHandle veh{};
-            if (call_native_handle_h_bool(kNatGetVehiclePedIsUsing, ped, false, veh) && veh.valid()) {
-                bool veh_exists = false;
-                if (call_native_bool_h(kNatDoesEntityExist, veh, veh_exists) && veh_exists) {
-                    if (call_native_bool_h(kNatIsVehicleStolen, veh, flag) && flag) {
-                        offense = true;
-                    } else if (call_native_bool_h(kNatHasEntityCollided, veh, flag) && flag) {
-                        float speed = 0.0f;
-                        if (call_native_f32_h(kNatGetEntitySpeed, veh, speed) &&
-                            speed > g_cfg.collision_speed_mps.load(std::memory_order_relaxed)) {
-                            offense = true;
-                        }
-                    }
+    // Reckless high-speed vehicle collision check: ONLY when the player is actively driving
+    // above CollisionSpeedMps (~14 m/s = ~50 km/h) AND no attacker recently damaged the player
+    // or the player's car. On-foot collisions and driving previously stolen cars are NOT offenses.
+    if (!offense && veh_valid && !has_any_recent_attacker(now_ms)) {
+        vise::NativeHandle driver{};
+        if (call_native_handle_h(kNatGetDriverOfVehicle, veh, driver) && driver == ped) {
+            if (call_native_bool_h(kNatHasEntityCollided, veh, flag) && flag) {
+                float speed = 0.0f;
+                if (call_native_f32_h(kNatGetEntitySpeed, veh, speed) &&
+                    std::isfinite(speed) &&
+                    speed > g_cfg.collision_speed_mps.load(std::memory_order_relaxed)) {
+                    offense = true;
                 }
-            }
-        } else if (call_native_bool_h(kNatHasEntityCollided, ped, flag) && flag) {
-            float speed = 0.0f;
-            if (call_native_f32_h(kNatGetEntitySpeed, ped, speed) &&
-                speed > g_cfg.collision_speed_mps.load(std::memory_order_relaxed)) {
-                offense = true;
             }
         }
     }
@@ -913,49 +1099,74 @@ void VISE_CALL on_script_tick(void* /*user*/, double /*dt_seconds*/)
 
 void __fastcall detour_submit_crime(void* report, void* extra)
 {
-    if (!g_orig_submit_crime)
+    ActiveHookScope hook_scope{};
+    SubmitCrimeFn orig = g_orig_submit_crime.load(std::memory_order_acquire);
+    if (!orig) {
+        orig = std::atomic_ref<SubmitCrimeFn>(g_orig_submit_crime_raw).load(std::memory_order_acquire);
+    }
+    if (!orig)
         return;
 
-    if (!report || !g_find_player_ped || is_protection_bypassed()) {
-        g_orig_submit_crime(report, extra);
+    if (g_shutting_down.load(std::memory_order_acquire)) {
+        orig(report, extra);
+        return;
+    }
+
+    const FindPlayerPedFn find_player = g_find_player_ped.load(std::memory_order_acquire);
+    if (!report || !find_player || is_protection_bypassed()) {
+        orig(report, extra);
         return;
     }
 
     const uint64_t ret_addr = reinterpret_cast<uint64_t>(_ReturnAddress());
     if (is_always_pass_submit_caller(ret_addr)) {
-        g_orig_submit_crime(report, extra);
+        orig(report, extra);
+        return;
+    }
+
+    if (!is_readable_range(reinterpret_cast<uint64_t>(report), kOffReportEventType + sizeof(uint32_t))) {
+        orig(report, extra);
         return;
     }
 
     const auto* r = static_cast<const uint8_t*>(report);
     const uint8_t state = r[kOffReportState];
     if (state == kCrimeStateSynthetic) {
-        g_orig_submit_crime(report, extra);
+        orig(report, extra);
         return;
     }
 
     const uint32_t suspect_handle = *reinterpret_cast<const uint32_t*>(r + kOffReportSuspectHandle);
     void* suspect_ped = resolve_ped_pool_handle(suspect_handle);
-    void* player_ped  = g_find_player_ped();
+    void* player_ped  = find_player();
 
     // ALWAYS pass through when suspectPed is not the player.
     if (!suspect_ped || !player_ped || suspect_ped != player_ped) {
-        g_orig_submit_crime(report, extra);
+        orig(report, extra);
         return;
     }
 
     const uint64_t now_ms = GetTickCount64();
 
-    // Self-defense check: if the crime's victim recently attacked the player first, suppress blame.
+    // Self-defense check:
+    //   1) Suppress crimes whose victim recently attacked the player (or player's car) first.
+    //   2) Suppress victimless crimes (e.g. shots fired / disturbance) while actively defending
+    //      against a recent attacker, while STILL passing any crime against a valid non-attacker
+    //      third party.
     const uint32_t victim_handle = *reinterpret_cast<const uint32_t*>(r + kOffReportVictimHandle);
-    void* victim_entity = resolve_entity_pool_handle(victim_handle);
-    if (victim_entity && is_recent_attacker(victim_entity, now_ms)) {
+    const bool victimless = (victim_handle == kInvalidPoolHandle || victim_handle == 0u);
+    void* victim_entity = victimless ? nullptr : resolve_entity_pool_handle(victim_handle);
+
+    const bool sd_attacker_victim = (victim_entity != nullptr) && is_recent_attacker(victim_entity, now_ms);
+    const bool sd_victimless      = victimless && has_any_recent_attacker(now_ms);
+    if (sd_attacker_victim || sd_victimless) {
         const uint64_t n = g_self_defense_hits.fetch_add(1u, std::memory_order_relaxed) + 1u;
         g_suppressed_submit.fetch_add(1u, std::memory_order_relaxed);
         if (g_cfg.debug_log.load(std::memory_order_relaxed)) {
             const uint32_t crime_hash = *reinterpret_cast<const uint32_t*>(r + kOffReportCrimeHash);
             log_line(VISE_LOG_DEBUG, false,
-                     "SubmitCrime suppressed (self-defense #%llu): hash=0x%08X src=%u evt=%u victim=0x%p",
+                     "SubmitCrime suppressed (self-defense %s #%llu): hash=0x%08X src=%u evt=%u victim=0x%p",
+                     sd_attacker_victim ? "attacker" : "victimless",
                      static_cast<unsigned long long>(n), crime_hash,
                      static_cast<unsigned>(r[kOffReportSource]),
                      *reinterpret_cast<const uint32_t*>(r + kOffReportEventType),
@@ -969,81 +1180,117 @@ void __fastcall detour_submit_crime(void* report, void* extra)
         const uint64_t n = g_suppressed_submit.fetch_add(1u, std::memory_order_relaxed) + 1u;
         if (g_cfg.debug_log.load(std::memory_order_relaxed)) {
             const uint32_t crime_hash = *reinterpret_cast<const uint32_t*>(r + kOffReportCrimeHash);
+            const uint64_t image_base = g_image_base.load(std::memory_order_acquire);
             log_line(VISE_LOG_DEBUG, false,
                      "SubmitCrime suppressed (innocent #%llu): hash=0x%08X src=%u evt=%u caller=0x%llX",
                      static_cast<unsigned long long>(n), crime_hash,
                      static_cast<unsigned>(r[kOffReportSource]),
                      *reinterpret_cast<const uint32_t*>(r + kOffReportEventType),
-                     ret_addr >= g_image_base ? (ret_addr - g_image_base) : 0ull);
+                     (image_base != 0u && ret_addr >= image_base) ? (ret_addr - image_base) : 0ull);
         }
         return;
     }
 
-    g_orig_submit_crime(report, extra);
+    orig(report, extra);
 }
 
 void __fastcall detour_blame_ped(void* crime_event, void* target_ped)
 {
-    if (!g_orig_blame_ped)
+    ActiveHookScope hook_scope{};
+    BlamePedFn orig = g_orig_blame_ped.load(std::memory_order_acquire);
+    if (!orig) {
+        orig = std::atomic_ref<BlamePedFn>(g_orig_blame_ped_raw).load(std::memory_order_acquire);
+    }
+    if (!orig)
         return;
 
-    if (!target_ped || !g_find_player_ped || is_protection_bypassed()) {
-        g_orig_blame_ped(crime_event, target_ped);
+    if (g_shutting_down.load(std::memory_order_acquire)) {
+        orig(crime_event, target_ped);
         return;
     }
 
-    void* player_ped = g_find_player_ped();
+    const FindPlayerPedFn find_player = g_find_player_ped.load(std::memory_order_acquire);
+    if (!target_ped || !find_player || is_protection_bypassed()) {
+        orig(crime_event, target_ped);
+        return;
+    }
+
+    void* player_ped = find_player();
     if (!player_ped || target_ped != player_ped) {
-        g_orig_blame_ped(crime_event, target_ped);
+        orig(crime_event, target_ped);
         return;
     }
 
     const uint64_t now_ms = GetTickCount64();
-    if (is_player_innocent(now_ms)) {
+    const bool innocent = is_player_innocent(now_ms);
+    const bool self_def = !innocent && has_any_recent_attacker(now_ms);
+    if (innocent || self_def) {
         const uint64_t n = g_suppressed_blame.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (self_def) {
+            g_self_defense_hits.fetch_add(1u, std::memory_order_relaxed);
+        }
         if (g_cfg.debug_log.load(std::memory_order_relaxed)) {
             log_line(VISE_LOG_DEBUG, false,
-                     "BlamePed_0301E610 suppressed (innocent #%llu): event=0x%p",
+                     "BlamePed_0301E610 suppressed (%s #%llu): event=0x%p",
+                     self_def ? "self-defense" : "innocent",
                      static_cast<unsigned long long>(n), crime_event);
         }
         return;
     }
 
-    g_orig_blame_ped(crime_event, target_ped);
+    orig(crime_event, target_ped);
 }
 
 uint8_t __fastcall detour_inv_check(void* target_ped)
 {
-    if (!g_orig_inv_check)
+    ActiveHookScope hook_scope{};
+    InvCheckFn orig = g_orig_inv_check.load(std::memory_order_acquire);
+    if (!orig) {
+        orig = std::atomic_ref<InvCheckFn>(g_orig_inv_check_raw).load(std::memory_order_acquire);
+    }
+    if (!orig)
         return 0u;
+
+    if (g_shutting_down.load(std::memory_order_acquire)) {
+        return orig(target_ped);
+    }
 
     poll_toggle_hotkey();
 
-    if (!target_ped || !g_find_player_ped || is_protection_bypassed()) {
-        return g_orig_inv_check(target_ped);
+    const FindPlayerPedFn find_player = g_find_player_ped.load(std::memory_order_acquire);
+    if (!target_ped || !find_player || is_protection_bypassed()) {
+        return orig(target_ped);
     }
 
-    void* player_ped = g_find_player_ped();
+    void* player_ped = find_player();
     if (!player_ped || target_ped != player_ped) {
-        return g_orig_inv_check(target_ped);
+        return orig(target_ped);
     }
 
     const uint64_t now_ms = GetTickCount64();
-    if (is_player_innocent(now_ms)) {
+    const bool innocent = is_player_innocent(now_ms);
+    const bool self_def = !innocent && has_any_recent_attacker(now_ms);
+    if (innocent || self_def) {
         const uint64_t n = g_suppressed_inv.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (self_def) {
+            g_self_defense_hits.fetch_add(1u, std::memory_order_relaxed);
+        }
         if (g_cfg.debug_log.load(std::memory_order_relaxed) && (n == 1u || (n % 120u) == 0u)) {
             log_line(VISE_LOG_DEBUG, false,
-                     "InvCheck_02F48E70 suppressed (innocent #%llu)",
+                     "InvCheck_02F48E70 suppressed (%s #%llu)",
+                     self_def ? "self-defense" : "innocent",
                      static_cast<unsigned long long>(n));
         }
         return 0u;
     }
 
-    return g_orig_inv_check(target_ped);
+    return orig(target_ped);
 }
 
 void rollback_registrations()
 {
+    g_shutting_down.store(true, std::memory_order_release);
+
     if (vise_handle_valid(g_tick_handle)) {
         g_host.unregister_tick(g_tick_handle);
         g_tick_handle = {};
@@ -1060,14 +1307,27 @@ void rollback_registrations()
         g_host.unregister_hook(g_hook_submit);
         g_hook_submit = {};
     }
+
+    // Keep trampoline & helper pointers valid until any in-flight detour calls drain (~100 ms max).
+    for (int i = 0; i < 100 && g_active_hook_calls.load(std::memory_order_acquire) > 0; ++i) {
+        Sleep(1);
+    }
+
     reset_player_state();
-    g_orig_submit_crime  = nullptr;
-    g_orig_blame_ped     = nullptr;
-    g_orig_inv_check     = nullptr;
-    g_find_player_ped    = nullptr;
-    g_resolve_entity_ptr = nullptr;
-    g_image_base         = 0;
-    g_image_size         = 0;
+    g_nat_vise_is_mission_active.store(0u, std::memory_order_release);
+
+    if (g_active_hook_calls.load(std::memory_order_acquire) == 0) {
+        g_orig_submit_crime.store(nullptr, std::memory_order_release);
+        g_orig_blame_ped.store(nullptr, std::memory_order_release);
+        g_orig_inv_check.store(nullptr, std::memory_order_release);
+        std::atomic_ref<SubmitCrimeFn>(g_orig_submit_crime_raw).store(nullptr, std::memory_order_release);
+        std::atomic_ref<BlamePedFn>(g_orig_blame_ped_raw).store(nullptr, std::memory_order_release);
+        std::atomic_ref<InvCheckFn>(g_orig_inv_check_raw).store(nullptr, std::memory_order_release);
+        g_find_player_ped.store(nullptr, std::memory_order_release);
+        g_resolve_entity_ptr.store(nullptr, std::memory_order_release);
+        g_image_base.store(0u, std::memory_order_release);
+        g_image_size.store(0u, std::memory_order_release);
+    }
 }
 
 } // namespace
@@ -1118,8 +1378,8 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         return VISE_OK;
     }
 
-    g_image_base = img.base_address;
-    g_image_size = img.image_size;
+    g_image_base.store(img.base_address, std::memory_order_release);
+    g_image_size.store(img.image_size, std::memory_order_release);
 
     // Verify all binary signatures before installing any hook (fail-closed).
     const bool sigs_ok =
@@ -1133,18 +1393,30 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         return VISE_OK;
     }
 
-    if (!is_readable_range(g_image_base + kRvaPedPoolPtr, sizeof(void*)) ||
-        !is_readable_range(g_image_base + kRvaEntityPoolTable, 32u * sizeof(void*))) {
+    if (!is_readable_range(img.base_address + kRvaPedPoolPtr, sizeof(void*)) ||
+        !is_readable_range(img.base_address + kRvaEntityPoolTable, 32u * sizeof(void*))) {
         log_line(VISE_LOG_WARN, true, "global ped/entity pool RVAs unreadable — staying inert");
         rollback_registrations();
         return VISE_OK;
     }
 
-    g_find_player_ped    = reinterpret_cast<FindPlayerPedFn>(g_image_base + kRvaFindPlayerPed);
-    g_resolve_entity_ptr = reinterpret_cast<ResolveEntityHandleFn>(g_image_base + kRvaResolveEntityHandle);
+    // Resolve VISE's native story-mission query if exposed by the host (used alongside
+    // INVENTORY::_HAS_PLAYER_GOT_MISSION_INVENTORY).
+    uint64_t nat_story_mis = 0u;
+    if (api.resolve_native_name("VISE::_IS_MISSION_ACTIVE", &nat_story_mis) == VISE_OK && nat_story_mis != 0u) {
+        g_nat_vise_is_mission_active.store(nat_story_mis, std::memory_order_release);
+    } else {
+        g_nat_vise_is_mission_active.store(0u, std::memory_order_release);
+    }
+
+    g_shutting_down.store(false, std::memory_order_release);
+    g_find_player_ped.store(reinterpret_cast<FindPlayerPedFn>(img.base_address + kRvaFindPlayerPed),
+                            std::memory_order_release);
+    g_resolve_entity_ptr.store(reinterpret_cast<ResolveEntityHandleFn>(img.base_address + kRvaResolveEntityHandle),
+                               std::memory_order_release);
 
     auto st = api.register_hook<void(__fastcall)(void*, void*)>(
-        kRvaSubmitCrime, &detour_submit_crime, &g_orig_submit_crime, &g_hook_submit,
+        kRvaSubmitCrime, &detour_submit_crime, &g_orig_submit_crime_raw, &g_hook_submit,
         std::span<const uint8_t>(kSigSubmitCrime));
     if (st != VISE_OK) {
         log_line(VISE_LOG_WARN, true, "register_hook(SubmitCrime 0x%llX) failed (%s) — staying inert",
@@ -1152,9 +1424,10 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         rollback_registrations();
         return VISE_OK;
     }
+    g_orig_submit_crime.store(g_orig_submit_crime_raw, std::memory_order_release);
 
     st = api.register_hook<void(__fastcall)(void*, void*)>(
-        kRvaBlamePed, &detour_blame_ped, &g_orig_blame_ped, &g_hook_blame,
+        kRvaBlamePed, &detour_blame_ped, &g_orig_blame_ped_raw, &g_hook_blame,
         std::span<const uint8_t>(kSigBlamePed));
     if (st != VISE_OK) {
         log_line(VISE_LOG_WARN, true, "register_hook(BlamePed 0x%llX) failed (%s) — rolling back",
@@ -1162,9 +1435,10 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         rollback_registrations();
         return VISE_OK;
     }
+    g_orig_blame_ped.store(g_orig_blame_ped_raw, std::memory_order_release);
 
     st = api.register_hook<uint8_t(__fastcall)(void*)>(
-        kRvaInvCheck, &detour_inv_check, &g_orig_inv_check, &g_hook_inv,
+        kRvaInvCheck, &detour_inv_check, &g_orig_inv_check_raw, &g_hook_inv,
         std::span<const uint8_t>(kSigInvCheck));
     if (st != VISE_OK) {
         log_line(VISE_LOG_WARN, true, "register_hook(InvCheck 0x%llX) failed (%s) — rolling back",
@@ -1172,6 +1446,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         rollback_registrations();
         return VISE_OK;
     }
+    g_orig_inv_check.store(g_orig_inv_check_raw, std::memory_order_release);
 
     st = api.register_tick(&on_script_tick, nullptr, &g_tick_handle);
     if (st != VISE_OK) {
@@ -1181,11 +1456,12 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     }
 
     log_line(VISE_LOG_INFO, true,
-             "hooked 3/3 law gates (SubmitCrime=0x%08llX #%u, BlamePed=0x%08llX #%u, InvCheck=0x%08llX #%u, tick=#%u, zero DX12 hooks)",
+             "hooked 3/3 law gates (SubmitCrime=0x%08llX #%u, BlamePed=0x%08llX #%u, InvCheck=0x%08llX #%u, tick=#%u, story_mission=%s, zero DX12 hooks)",
              kRvaSubmitCrime, g_hook_submit.id,
              kRvaBlamePed, g_hook_blame.id,
              kRvaInvCheck, g_hook_inv.id,
-             g_tick_handle.id);
+             g_tick_handle.id,
+             g_nat_vise_is_mission_active.load(std::memory_order_acquire) != 0u ? "VISE::_IS_MISSION_ACTIVE+inv" : "inv_only");
     return VISE_OK;
 }
 

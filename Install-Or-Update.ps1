@@ -3,18 +3,19 @@
     Safe, SHA-256-verified installer and updater for this GTA VI (1.0.2.1) VISE mod pack.
 
 .DESCRIPTION
-    Installs or updates the mods listed in manifest.json into an existing VODKA + VISE
-    installation. Verifies SHA-256 hashes before copying, refuses to run while vodka.exe is open
-    (unless -AllowRunning), creates a timestamped backup of any replaced files, preserves existing
-    .ini config files by default (unless -ForceConfigs), preserves disabled mods in disabled\, and
-    never touches saves, shader cache, vodka.exe, or personal Modmee character files.
+    Modular pick-and-choose installer and updater for GTA VI (1.0.2.1) VISE immersion & QoL mods.
+    Pick individual mods with -Mods or -Interactive (numbered checklist), or install all of them.
+    Verifies SHA-256 hashes before copying, refuses to run while vodka.exe is open (unless
+    -AllowRunning), creates a timestamped backup of any replaced files, preserves existing .ini
+    config files by default (unless -ForceConfigs), preserves disabled mods in disabled\, and
+    never touches saves, shader cache, custom radio music, vodka.exe, or personal Modmee files.
 
+.EXAMPLE
+    .\Install-Or-Update.ps1 -InstallRoot "C:\Games\GTA6-Vodka" -Interactive
 .EXAMPLE
     .\Install-Or-Update.ps1 -InstallRoot "C:\Games\GTA6-Vodka" -DryRun
 .EXAMPLE
-    .\Install-Or-Update.ps1 -InstallRoot "C:\Games\GTA6-Vodka"
-.EXAMPLE
-    .\Install-Or-Update.ps1 -InstallRoot "C:\Games\GTA6-Vodka" -Mods modmee,shower_cam_unlock
+    .\Install-Or-Update.ps1 -InstallRoot "C:\Games\GTA6-Vodka" -Mods custom_radio,fair_cops,world_seating
 #>
 [CmdletBinding()]
 param(
@@ -23,6 +24,7 @@ param(
 
     [string[]]$Mods = @(),
 
+    [switch]$Interactive,
     [switch]$DryRun,
     [switch]$ForceConfigs,
     [switch]$AllowRunning
@@ -58,9 +60,46 @@ if (-not $AllowRunning) {
     }
 }
 
-# 3. Filter selected mods
+# 3. Filter selected mods (supports -Interactive pick-and-choose checklist or -Mods)
 $selectedMods = @()
-if ($Mods.Count -eq 0) {
+if ($Interactive -and $Mods.Count -eq 0) {
+    Write-Host "`nAvailable GTA VI Immersion & QoL Mods (pick any combination):" -ForegroundColor Cyan
+    $idx = 1
+    foreach ($mod in $manifest.mods) {
+        $cat = if ($mod.PSObject.Properties['category'] -and $mod.category) { "[$($mod.category)] " } else { "" }
+        $depNote = ""
+        if ($mod.PSObject.Properties['requires_prompt_hub'] -and $mod.requires_prompt_hub) {
+            $depNote = " (needs VISE PromptHub lib)"
+        }
+        Write-Host ("  {0,2}. {1}{2} ({3}) v{4}{5}" -f $idx, $cat, $mod.name, $mod.id, $mod.version, $depNote)
+        $idx++
+    }
+    Write-Host ""
+    $choice = Read-Host "Enter mod numbers or IDs separated by commas (e.g. 1,5,9), or press Enter for ALL"
+    if ([string]::IsNullOrWhiteSpace($choice) -or $choice.Trim().ToLowerInvariant() -eq 'all') {
+        $selectedMods = @($manifest.mods)
+    } else {
+        $picked = @{}
+        foreach ($tok in ($choice -split '[,\s]+')) {
+            $t = $tok.Trim()
+            if (-not $t) { continue }
+            $num = 0
+            if ([int]::TryParse($t, [ref]$num) -and $num -ge 1 -and $num -le $manifest.mods.Count) {
+                $picked[$manifest.mods[$num - 1].id.ToLowerInvariant()] = $true
+            } else {
+                $picked[$t.ToLowerInvariant()] = $true
+            }
+        }
+        foreach ($mod in $manifest.mods) {
+            if ($picked.ContainsKey($mod.id.ToLowerInvariant())) {
+                $selectedMods += $mod
+            }
+        }
+        if ($selectedMods.Count -eq 0) {
+            throw "No valid mods selected."
+        }
+    }
+} elseif ($Mods.Count -eq 0) {
     $selectedMods = @($manifest.mods)
 } else {
     $wanted = @{}
@@ -166,7 +205,7 @@ if ($backedUp -gt 0 -and -not $DryRun) {
     Write-Host "Previous files backed up to: $backupRoot"
 }
 
-# 6. Post-install helpers for PromptHub libs and Custom Radio empty station folders
+# 6. Post-install helpers for PromptHub libs, synergies, and Custom Radio empty station folders
 $selectedIds = @($selectedMods | ForEach-Object { $_.id.ToLowerInvariant() })
 $needsPromptHub = ($selectedIds -contains 'gym_showers') -or ($selectedIds -contains 'world_seating') -or ($selectedIds -contains 'motel_sleep')
 if ($needsPromptHub) {
@@ -174,6 +213,15 @@ if ($needsPromptHub) {
     if (-not (Test-Path -LiteralPath $promptHub)) {
         Write-Warning "PromptHub library not found at '$promptHub'. Copy scripts\lib\prompt_hub.luau and prompt_helpers.luau from the VISE v0.9.0+ runner bundle into bin\scripts\lib\ so gym_showers, world_seating, and motel_sleep can load."
     }
+}
+if (($selectedIds -contains 'gym_showers') -and -not ($selectedIds -contains 'shower_cam_unlock')) {
+    Write-Host "[TIP] gym_showers works great with shower_cam_unlock (360-degree camera in gym showers)." -ForegroundColor DarkCyan
+}
+if (($selectedIds -contains 'motel_sleep') -and -not ($selectedIds -contains 'world_seating')) {
+    Write-Host "[TIP] motel_sleep works standalone; add world_seating if you also want 8h naps on benches and chairs." -ForegroundColor DarkCyan
+}
+if (($selectedIds -contains 'fair_cops') -and -not ($selectedIds -contains 'innocent_bystander')) {
+    Write-Host "[TIP] fair_cops pairs well with innocent_bystander (stops unfair blame on you while cops go after NPC aggressors)." -ForegroundColor DarkCyan
 }
 
 if ($selectedIds -contains 'custom_radio') {

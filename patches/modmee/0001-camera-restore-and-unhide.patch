@@ -1,8 +1,8 @@
 diff --git a/source/src/creator.inc b/source/src/creator.inc
-index aba9376..cc8f886 100644
+index 467a408..8cde2b1 100644
 --- a/source/src/creator.inc
 +++ b/source/src/creator.inc
-@@ -7365,12 +7365,12 @@ void cc_doll_tick()
+@@ -8189,12 +8189,12 @@ void cc_doll_tick()
                      logf("stand-in: the played character is shown again from the script that hid him (game script %p, script id %u, %.2f s after the editor let him go)",
                           reinterpret_cast<void*>(key_prog), key, g_now - unfile_from);
                  }
@@ -19,7 +19,7 @@ index aba9376..cc8f886 100644
                  filed = false;
                  need_until = g_now + 60.0, need_from = unfile_from;
              }
-@@ -8659,6 +8659,111 @@ void cc_cam_tick()  // open: every tick the point the camera circles follows the
+@@ -9536,6 +9536,111 @@ void cc_cam_tick(uintptr_t custom=0)  // open: every tick the point the camera c
          g_cv.flips = 0;
      }
  }
@@ -131,7 +131,7 @@ index aba9376..cc8f886 100644
  void cc_cam_close()
  {
      g_cv.on = 0;
-@@ -11907,6 +12012,7 @@ void cc_menu_controls()
+@@ -13231,6 +13336,7 @@ void cc_menu_controls()
          cc_input_hash("input_script_rs"), cc_input_hash("input_script_select"),
          cc_input_hash("input_frontend_select"), cc_input_hash("input_frontend_pause"),
          cc_input_hash("input_frontend_pause_alternate"), cc_input_hash("input_map"),
@@ -139,7 +139,7 @@ index aba9376..cc8f886 100644
      };
      for (uint32_t action : actions) disable(0, action);
      for (uint32_t action : menu) disable(2, action);
-@@ -11946,8 +12052,10 @@ void cc_toggle()
+@@ -13270,8 +13376,10 @@ void cc_toggle()
      }
      if (!g_cc.open && bs_editor_wait())
          return;  // bodyswap.inc: the story character's own body takes the controls back first; the editor opens then
@@ -149,9 +149,9 @@ index aba9376..cc8f886 100644
 +        cc_view_snapshot_open();
 +    }
      if (g_cc.open) {
-         iris_live::surface::close_copy();
-         clothing_rgb::processLive(true);
-@@ -11960,6 +12068,7 @@ void cc_toggle()
+         if (!sharing::closing()) return;
+         if (g_ccm.st) cc_meas_end("the editor closed");
+@@ -13287,6 +13395,7 @@ void cc_toggle()
          cc_cmp(false);
          cc_cam_close();
          ch_begin();  // SMOOTH: the close hold starts with the copy still standing
@@ -159,11 +159,11 @@ index aba9376..cc8f886 100644
      }
      if (!g_cc.open) {
          g_wd_changed_in_subj = false;  // the visit starts here, before the copy is ready
-@@ -13361,6 +13470,7 @@ void cc_tick()
-     walk_tick();  // walkstyle: the pick onto the played one, at the game's events only
+@@ -15145,6 +15254,7 @@ void cc_tick()
      cc_doll_tick();
+     motion_preview::tick();
      clothing_rgb::refresh();
 +    cc_view_restore_tick();
      if (const auto sk = editor_pose::active.load()) {
+         if(editor_pose::mode.load()>=2) editor_pose::phase.store(float(g_now-g_motion_start));
          StSkel current;
-         const auto p = cc_pose_target();

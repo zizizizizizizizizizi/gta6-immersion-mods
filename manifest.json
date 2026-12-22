@@ -1,6 +1,6 @@
 {
   "schema": "gta6-mod-pack.v1",
-  "pack_version": "2026.12.22-r1",
+  "pack_version": "2026.12.22-r2",
   "target_game_build": "1.0.2.1",
   "requires": {
     "runner": "skuza-oss/vodka",
@@ -39,11 +39,11 @@
       "id": "modmee",
       "name": "Modmee Character Editor (Patched)",
       "type": "asi",
-      "version": "0.36.4+bugfix8",
+      "version": "0.42.0+bugfix8",
       "upstream": {
         "repo": "https://github.com/Modmee/modmee-character-editor",
-        "tag": "v0.36.4",
-        "commit_sha": "f7a3d8f3bc529beb1f42541179a63edfbb47fa73",
+        "tag": "v0.42.0",
+        "commit_sha": "a6400e9145d680033cb778ff1b1b8477d4932806",
         "license": "GPL-3.0",
         "patches_dir": "patches/modmee/"
       },
@@ -52,22 +52,22 @@
         "RB + D-Pad Right"
       ],
       "save_safe": true,
-      "summary": "Live character/body/hair/wardrobe editor with custom patches: full body/armpit/leg/pubic/fine hair categories + hair colours, Jason lower-torso vs. pubic hair split, Wardrobe 'No clothes (Naked)' support, Lucia/Jason custom body persistence through sleep/pyjamas & showers, 3rd-person camera restore, and F3 / RB+D-Pad Right hotkeys (off VODKA's F5-F10).",
+      "summary": "Upstream by Modmee (GPL-3.0), included only because this build applies 4 custom source patches in patches/modmee/: full body/armpit/leg/pubic/fine hair + salon & partial-load support, Jason lower-torso vs. pubic hair split, Wardrobe 'No clothes (Naked)' in ui3/classic UI, Lucia/Jason body persistence through sleep & showers, 3rd-person camera restore, and F3 / RB+D-Pad Right hotkeys.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/modmee.asi",
           "install_rel": "bin/plugins/modmee.asi",
-          "sha256": "b04855ac8cace4eee38771107a027ac33b309d5b72015d403f1332d516047fb9",
-          "size_bytes": 241664,
+          "sha256": "7b09776723757a8e7423681616f72237f84224a69df0c4fd6492c304ec2ab190",
+          "size_bytes": 244224,
           "preserve_if_exists": false
         },
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/modmee_core/modmee_core.dll",
           "install_rel": "bin/plugins/modmee_core/modmee_core.dll",
-          "sha256": "cb4832750565a6eb49a11902bdcb580b01261b97cb7d6c776857d22b00fd9a74",
-          "size_bytes": 4661248,
+          "sha256": "a3ae93d46fc21025d8482f8781f524bac98f5c86ca7d30893cf1348e2e637637",
+          "size_bytes": 8161792,
           "preserve_if_exists": false
         },
         {
@@ -82,35 +82,36 @@
           "kind": "data",
           "pack_rel": "pack/bin/plugins/modmee_controls_default.txt",
           "install_rel": "bin/plugins/modmee_controls_default.txt",
-          "sha256": "a1670382b2849920cd7eacd93992ea13d701193467c50f6492a7f0ad74599eb4",
-          "size_bytes": 7360,
+          "sha256": "15ff3245fcf554177d6f6f6e84223fa293c6b959f1024fcf194a0be50fc00fcd",
+          "size_bytes": 7465,
           "preserve_if_exists": false
         },
         {
           "kind": "data",
           "pack_rel": "pack/bin/plugins/modmee_controls_default_072b3ff4.txt",
           "install_rel": "bin/plugins/modmee_controls_default_072b3ff4.txt",
-          "sha256": "1648bfff5b132b3c790f58afdf9f090981120c3579255b169ba9fcd5896de7bf",
-          "size_bytes": 10596,
+          "sha256": "bbf45b1f5082e7f2cb2078393d9eed9453e655825dcebb7f2cfb83ee32b29dc2",
+          "size_bytes": 10735,
           "preserve_if_exists": false
         },
         {
           "kind": "data",
           "pack_rel": "pack/bin/plugins/modmee_people.txt",
           "install_rel": "bin/plugins/modmee_people.txt",
-          "sha256": "efe8b4930d722a292cdf2679b80816171af8a97bdcbf1f2fa62167a54209ddf1",
-          "size_bytes": 108392,
+          "sha256": "94cdee211b7e818e36c644498dbb6722d2688d92ba1d24278f2cfb5d043167f5",
+          "size_bytes": 110595,
           "preserve_if_exists": false
         },
         {
           "kind": "data",
           "pack_rel": "pack/bin/plugins/modmee_src_shape.txt",
           "install_rel": "bin/plugins/modmee_src_shape.txt",
-          "sha256": "3234e51587520b2369a056e8af37c256d48f550eeaa107b70bcab7f3a0cb47b6",
-          "size_bytes": 3328,
+          "sha256": "30c5da184fd715d69987f0dfbae6478014b768eb2e6a70a1624506b68835eac0",
+          "size_bytes": 3512,
           "preserve_if_exists": false
         }
-      ]
+      ],
+      "category": "Character (Patched Upstream)"
     },
     {
       "id": "no_cig_damage",
@@ -129,13 +130,14 @@
           "size_bytes": 20424,
           "preserve_if_exists": false
         }
-      ]
+      ],
+      "category": "World Immersion"
     },
     {
       "id": "shower_cam_unlock",
       "name": "Shower 360 Orbit Camera (Wall Collision)",
       "type": "luau",
-      "version": "4.2.0",
+      "version": "4.3.0",
       "hotkeys": [
         "F2",
         "Home",
@@ -143,16 +145,20 @@
         "LB + D-Pad Left"
       ],
       "save_safe": true,
-      "summary": "360-degree controller orbit camera in safehouse and gym showers with 5-ray wall-collision stopping, fixed radian 180-degree turn, and heartbeat sync with gym_showers (RS orbit, LB+RY zoom, LB+LY height, LB+D-Pad Left / Home 180-deg turn, LB+D-Pad Down / F2 manual indoor toggle).",
+      "summary": "360-degree controller orbit camera in safehouse and gym showers with 5-ray wall/floor collision stopping (relaxed 14cm clearance and wide -78..+80 deg pitch / -0.95..+0.90m height range so the actual walls and floor are the only limits), fixed radian 180-deg turn, and heartbeat sync with gym_showers.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/shower_cam_unlock.luau",
           "install_rel": "bin/scripts/shower_cam_unlock.luau",
-          "sha256": "ab28e12d4e4dae8b217530207e19c67df9f42a47dfe5fa0fe41994b69299ab7c",
+          "sha256": "abaf8a89237b164283216bc061bc5be44f082f4a41e978c2a0232e94a1f7b54c",
           "size_bytes": 34344,
           "preserve_if_exists": false
         }
+      ],
+      "category": "Camera & Photo Mode",
+      "optional_synergies": [
+        "gym_showers"
       ]
     },
     {
@@ -165,7 +171,7 @@
         "End"
       ],
       "save_safe": true,
-      "summary": "Unlocks Photo Mode during story cutscenes, cinematics, and forced cameras while preserving the exact initial cinematic camera position, upright roll (no 90-degree CCW roll), and FOV (no zoom jump), and matching GTA VI's native Photo Mode axes & gentle damped feel (RT/LT or E/Q forward/back, Left Stick Y or W/S up/down, Left Stick X or A/D strafe, 2.5 m/s move, 1.0 rad/s look with smooth stick curve and damping). Normal gameplay Photo Mode untouched; live End toggle.",
+      "summary": "Unlocks Photo Mode during story cutscenes, cinematics, and forced cameras while preserving exact pose, upright roll, and FOV (zero jump/zoom/roll), with calm 1.2 m/s framing movement (L3/Shift fast move, Ctrl precision) and 0.75 rad/s look speed. Normal gameplay Photo Mode untouched; live End toggle.",
       "files": [
         {
           "kind": "binary",
@@ -179,40 +185,43 @@
           "kind": "config",
           "pack_rel": "pack/bin/plugins/CutscenePhotoCam.ini",
           "install_rel": "bin/plugins/CutscenePhotoCam.ini",
-          "sha256": "9818e4acac729e2cba940eada6217e1974e31a3ef223ea4f5b8e51d25e39608f",
-          "size_bytes": 1532,
+          "sha256": "790512eeb146e2e6e3eb0d977a09af3c3aa0ea491bb48bb46e1e89cb5cf24236",
+          "size_bytes": 1533,
           "preserve_if_exists": true
         }
-      ]
+      ],
+      "category": "Camera & Photo Mode"
     },
     {
       "id": "innocent_bystander",
       "name": "Innocent Bystander Police Blame Fix",
       "type": "asi",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "source": "src/innocent_bystander/InnocentBystander.cpp",
-      "hotkeys": [
-        "PageDown"
-      ],
+      "hotkeys": [],
       "save_safe": true,
-      "summary": "Prevents police from blaming you for ambient NPC violence nearby or retaliating in self-defense, while leaving real player-initiated crimes and mission scripts untouched (live PageDown toggle).",
+      "summary": "Prevents police from blaming you for nearby ambient NPC violence you did not start, tracks self-defense (including attacks and rams against your vehicle) so defending yourself against an attacker does not trigger unfair wanted stars, and leaves real player-initiated crimes and missions untouched.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/InnocentBystander.asi",
           "install_rel": "bin/plugins/InnocentBystander.asi",
-          "sha256": "dfc59f6d288e9f4445bd0d82e91eb12dd335453084c9dc8e8862829b3677ba1f",
-          "size_bytes": 233984,
+          "sha256": "f126b0cabbc385e4a7f7930f4a3fe788e4b95ff628b64d7bebe420de1f6b8ca2",
+          "size_bytes": 237056,
           "preserve_if_exists": false
         },
         {
           "kind": "config",
           "pack_rel": "pack/bin/plugins/InnocentBystander.ini",
           "install_rel": "bin/plugins/InnocentBystander.ini",
-          "sha256": "495f34a0edba967da4c3e30b74135280797bf98f70b11cacb60397ef1f55712b",
-          "size_bytes": 755,
+          "sha256": "9289a3007b59209cdcb2ab37b6ecb5a8474d66dce95ba55a67b90f28aa80aec1",
+          "size_bytes": 704,
           "preserve_if_exists": true
         }
+      ],
+      "category": "Police & Realism",
+      "optional_synergies": [
+        "fair_cops"
       ]
     },
     {
@@ -222,10 +231,10 @@
       "version": "2.3.0",
       "source": "src/snappy_menus/SnappyMenus.cpp",
       "hotkeys": [
-        "ScrollLock"
+        "PageDown"
       ],
       "save_safe": true,
-      "summary": "Strictly menu-bucket-only (zero freeroam gameplay HUD mutations \u2014 fixes stuck awareness indicators): makes Pause open (all 9 sub-screens), Pause<->Map switches, shop category transitions, 1ms menu blur, Scaleform fast-forward (8 full frames/step), menu repeat tuning, scrolling, and short hold prompts snap instant while leaving freeroam HUD, loading screens, cutscenes, Photo Mode, ATMs, and long holds 100% vanilla.",
+      "summary": "Strictly menu-bucket-only (zero freeroam HUD mutations): makes Pause open (all 9 sub-screens), Pause<->Map switches, shop transitions, 1ms menu blur, and 8-frame Scaleform fast-forward snap instant while leaving freeroam HUD, loading screens, cutscenes, Photo Mode, ATMs, and long holds 100% vanilla. Live PageDown toggle.",
       "files": [
         {
           "kind": "binary",
@@ -239,11 +248,12 @@
           "kind": "config",
           "pack_rel": "pack/bin/plugins/SnappyMenus.ini",
           "install_rel": "bin/plugins/SnappyMenus.ini",
-          "sha256": "d40286302fbdc2afa021b82cbcc58cb48bc5371be005552e5b7a52442792ee3f",
-          "size_bytes": 1526,
+          "sha256": "b66476b9144d9956d3b12a68112d61356524c9057d594baa524f0f8960e154ff",
+          "size_bytes": 1522,
           "preserve_if_exists": true
         }
-      ]
+      ],
+      "category": "UI & QoL"
     },
     {
       "id": "better_atm",
@@ -253,7 +263,7 @@
       "source": "src/better_atm/BetterAtm.cpp",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Pure native GTA VI ATM stepper fix with ZERO overlay UI and ZERO hotkeys: strictly gated to the active ATM HUD screen (0x81B00DFB), verifies exact integer script ViewModel fields, enforces $100 minimum discrete steps (configurable in BetterAtm.ini, never $1) with a calm 3-tier hold ramp ($100/$500/$1,000) that persists across releasing and pressing again with zero snap-back, and strictly honors GTA VI's live dynamic story-progression withdrawal limit and bank account capacity.",
+      "summary": "Pure native GTA VI ATM stepper fix with zero overlay UI and zero hotkeys: flat $500 minimum discrete step with a brisk, consistent, predictable hold speed (zero runaway ramping, configurable in BetterAtm.ini) that persists across releasing and honors live story-progression withdrawal limits.",
       "files": [
         {
           "kind": "binary",
@@ -267,30 +277,32 @@
           "kind": "config",
           "pack_rel": "pack/bin/plugins/BetterAtm.ini",
           "install_rel": "bin/plugins/BetterAtm.ini",
-          "sha256": "fcbd97b4da522293919f9ec21dfe28a6be5671bdd1e33868c141ebed05c13fda",
-          "size_bytes": 1144,
+          "sha256": "d0419a7a52d718e94d78b1953cd428a0240d5b34180b7ffcd3aa67944722feab",
+          "size_bytes": 1054,
           "preserve_if_exists": true
         }
-      ]
+      ],
+      "category": "UI & QoL"
     },
     {
       "id": "partner_hurry",
       "name": "Partner Hurry Into Car",
       "type": "luau",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "In freeroam, when you jog or sprint up to/into a car (within ~2.25s), your partner (Jason/Lucia) and group companions immediately full-sprint to the vehicle and climb in 1.4x faster. Casual walking stays 100% vanilla. Strictly gated OFF during missions, cutscenes, loading, and player switches.",
+      "summary": "In freeroam, when you jog or sprint up to a car (~3.0s window), your partner (Jason/Lucia) and companions actively full-sprint to the vehicle and climb in 1.4x faster; casual walking stays 100% vanilla. Strictly gated OFF during missions, cutscenes, loading, and player switches.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/partner_hurry.luau",
           "install_rel": "bin/scripts/partner_hurry.luau",
-          "sha256": "474bbd675672188b424987aaf79318448c2b5d159c137effafa1afac0b53a795",
-          "size_bytes": 20003,
+          "sha256": "03e00e2185e35fd93dba5fb9f9eb6aca1b35a983b30696f8b7abeecc66a5a89f",
+          "size_bytes": 21294,
           "preserve_if_exists": false
         }
-      ]
+      ],
+      "category": "World Immersion"
     },
     {
       "id": "gym_showers",
@@ -317,6 +329,11 @@
           "size_bytes": 176444,
           "preserve_if_exists": false
         }
+      ],
+      "category": "World Immersion",
+      "requires_prompt_hub": true,
+      "optional_synergies": [
+        "shower_cam_unlock"
       ]
     },
     {
@@ -336,7 +353,8 @@
           "size_bytes": 16263,
           "preserve_if_exists": false
         }
-      ]
+      ],
+      "category": "World Immersion"
     },
     {
       "id": "world_seating",
@@ -355,6 +373,11 @@
           "size_bytes": 61664,
           "preserve_if_exists": false
         }
+      ],
+      "category": "World Immersion",
+      "requires_prompt_hub": true,
+      "optional_synergies": [
+        "motel_sleep"
       ]
     },
     {
@@ -374,6 +397,11 @@
           "size_bytes": 36433,
           "preserve_if_exists": false
         }
+      ],
+      "category": "World Immersion",
+      "requires_prompt_hub": true,
+      "optional_synergies": [
+        "world_seating"
       ]
     },
     {
@@ -402,7 +430,8 @@
           "size_bytes": 3372,
           "preserve_if_exists": true
         }
-      ]
+      ],
+      "category": "Camera & Photo Mode"
     },
     {
       "id": "custom_radio",
@@ -436,6 +465,30 @@
           "install_rel": "vise-mods/custom-radio/README.txt",
           "sha256": "8d1432f4cbbf4f3aeed4ec83eb8aacdaf89699c528598c3dfe10d452d255aa88",
           "size_bytes": 1593,
+          "preserve_if_exists": false
+        }
+      ],
+      "category": "World Immersion"
+    },
+    {
+      "id": "fair_cops",
+      "category": "Police & Realism",
+      "name": "Fair Cops / Equal Policing",
+      "type": "luau",
+      "version": "1.0.0",
+      "hotkeys": [],
+      "optional_synergies": [
+        "innocent_bystander"
+      ],
+      "save_safe": true,
+      "summary": "Makes patrolling cops police everyone equally, not just the player: head-tracking/scrutiny toward armed or rowdy NPCs, hands-up + handcuff detention (with escalation) for brawlers/brandishers/carjackers, active engagement against gang shooters & road-ragers, and siren pursuits for hard hit-and-runs/ped strikes. Strictly sight/hearing-gated, capped per incident, and 100% off during missions/cutscenes.",
+      "files": [
+        {
+          "kind": "script",
+          "pack_rel": "pack/bin/scripts/fair_cops.luau",
+          "install_rel": "bin/scripts/fair_cops.luau",
+          "sha256": "dfbd5f35966cec3673fdb2b7f29e08f8dc28616dfe44fb430ba244516bd49f2a",
+          "size_bytes": 68861,
           "preserve_if_exists": false
         }
       ]

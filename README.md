@@ -1,57 +1,99 @@
-# GTA VI Mod Pack (VODKA + VISE v0.9.0+)
+# GTA VI Immersion & QoL Mods (`1.0.2.1` · VISE / VODKA)
 
-Curated, save-safe, zero-DX12-hook mod pack for GTA VI (`1.0.2.1`) running on `skuza-oss/vodka` + `letilav0/VISE` (`v0.9.0+`; tested on `v0.9.7`).
+A modular, **pick-and-choose catalog** of save-safe, zero-DX12-hook immersion and quality-of-life mods for *Grand Theft Auto VI* (`1.0.2.1`) running on [`skuza-oss/vodka`](https://github.com/skuza-oss/vodka) + [`letilav0/VISE`](https://github.com/letilav0/VISE).
 
-Every file is SHA-256 verified in [`manifest.json`](manifest.json), with zero shader-cache invalidation and a safe 1-command installer/updater that never overwrites saves, `vodka.exe`, `cache/`, custom radio music, or personal Modmee character presets.
+**This is not an all-or-nothing mod pack.** Grab a single `.luau` script or `.asi` plugin manually, or use the interactive checklist installer (`Install-Mods.bat` / `-Interactive`) to pick only the exact mods you want. Every file is SHA-256 verified in [`manifest.json`](manifest.json), never touches save files, `vodka.exe`, `cache/`, or custom music, and starts ON automatically with zero shader-cache rebuilds.
 
-> **For AI agents & automated installers:** Read [`INSTALL-GUIDE.md`](INSTALL-GUIDE.md) and [`manifest.json`](manifest.json) for the exact install, update, preserve-list, and verification workflow.
-> **Custom Radio song ideas:** See [`CUSTOM-RADIO-RECOMMENDED-SONGS.md`](CUSTOM-RADIO-RECOMMENDED-SONGS.md) for a curated 92-song, station-mapped list verified absent from GTA VI (bring your own audio files; no copyrighted music is shipped).
-> **Want the companion third-party mods too (VISE, ExtendedShops, RunAnywhere, Simple Camera VI, No Filter)?** See [`RECOMMENDED-UPSTREAM-MODS.md`](RECOMMENDED-UPSTREAM-MODS.md) for official upstream links, tested versions, and conflict-free configs.
+### What's Included (and What Isn't)
+- **Original mods we built (14):** Full source included under [`src/`](src/) and [`pack/bin/scripts/`](pack/bin/scripts/).
+- **One custom-patched upstream mod:** **Modmee Character Editor** (`v0.42.0+bugfix8`), created by **[Modmee](https://github.com/Modmee/modmee-character-editor)** (GPL-3.0). It is included here *only* because this build carries our 4 custom source patches under [`patches/modmee/`](patches/modmee/) (full body/pubic hair categories, Wardrobe `No clothes (Naked)`, sleep/shower shape persistence, and non-conflicting `F3` / `RB + D-Pad Right` hotkeys). If you want unmodified vanilla Modmee, grab it directly from the [official Modmee repo](https://github.com/Modmee/modmee-character-editor/releases).
+- **Recommended third-party mods (linked, never bundled):** Great companion immersion mods by other authors — **VISE** (`letilav0`), **HelpMe** (`keiranross`), **No Filter** (`keiranross`), **ExtendedShops** (`iMex6K`), **RunAnywhere** (`SkyJinXX`), and **Simple Camera VI** (`crxhvrd`) — are credited and linked directly in [`RECOMMENDED-UPSTREAM-MODS.md`](RECOMMENDED-UPSTREAM-MODS.md).
 
-## Prerequisites
+---
 
-You need an existing working GTA VI (`1.0.2.1`) installation on VODKA with **VISE `v0.9.0+`** installed (including `vise-luau.asi` AND VISE's `scripts/lib/prompt_hub.luau` + `prompt_helpers.luau` in `bin/scripts/lib/` for the PromptHub Luau mods):
+## Quick Start (Pick & Choose)
 
-- VISE releases: <https://github.com/letilav0/VISE/releases>
-- Recommended `bin/vise.ini`: `enable_overlay = false` (keeps Streamline / DLSS-FG / Reflex clean).
+### Prerequisites
+- Working GTA VI (`1.0.2.1`) install on **VODKA** (`v0.8.0+`, tested on `v0.9.0`) with **VISE `v0.9.0+`** (tested on `v0.9.7`) from [`letilav0/VISE`](https://github.com/letilav0/VISE/releases).
+- Recommended `bin/vise.ini`: `enable_overlay = false` (keeps Streamline / DLSS Frame Gen / Reflex clean).
+- For the 3 **PromptHub** mods (*Gym Showers*, *World Seating*, *Motel Sleep*): copy `scripts/lib/prompt_hub.luau` and `scripts/lib/prompt_helpers.luau` from the official VISE runner bundle into `<InstallRoot>\bin\scripts\lib\`.
 
-## Included Mods (14)
+### Option A — Interactive Pick-and-Choose Installer (Easiest)
+1. Close **`vodka.exe`**.
+2. Clone or download this repo, then double-click **`Install-Mods.bat`** (or run in PowerShell):
+   ```powershell
+   git clone https://github.com/zizizizizizizizizizi/gta6-immersion-mods.git
+   cd gta6-immersion-mods
+   .\Install-Or-Update.ps1 -InstallRoot "C:\Games\GTA6-Vodka" -Interactive
+   ```
+3. Pick individual mods by number or ID (e.g. `1, 5, 9`), or press Enter for all. Existing `.ini` tweaks are preserved on updates (pass `-ForceConfigs` to reset defaults).
 
-| ID | Mod | Version | Hotkeys / Controls | What It Does |
+### Option B — Install Specific Mods via CLI
+```powershell
+.\Install-Or-Update.ps1 -InstallRoot "C:\Games\GTA6-Vodka" -Mods custom_radio,fair_cops,innocent_bystander
+```
+
+### Option C — Manual Drop-In (Single Mod)
+Copy the mod's files from `pack/` straight into the matching `bin/` folder in your VODKA install (exact file paths are listed in each section below and in [`INSTALL-GUIDE.md`](INSTALL-GUIDE.md)).
+
+---
+
+## Mod Catalog (15 Mods)
+
+### World Immersion & Roleplay
+
+| ID | Mod | Version | Requires / Optional Synergies | What It Does |
 |---|---|---|---|---|
-| `modmee` | **Modmee Character Editor *(Patched)*** | `v0.36.4+bugfix8` | **`F3`** / **`RB + D-Pad Right`** | Live character/body/hair/wardrobe editor (`WS_EX_LAYERED`, zero DX12 hooks). Includes 4 custom patches on top of upstream `v0.36.4`: full body/armpit/leg/pubic/fine hair categories + hair colours, Jason lower-torso vs. pubic hair split, Wardrobe `No clothes (Naked)` support, Lucia/Jason custom body persistence through sleep/pyjamas & showers, 3rd-person camera restore, and hotkeys moved off VODKA's `F5`–`F10`. |
-| `no_cig_damage` | **No Cigarette Damage** | `2.1.0` | *(automatic)* | Refunds small smoking HP drain ticks without touching combat, vehicle, fire, fall, or external-attacker damage. |
-| `shower_cam_unlock` | **Shower 360° Orbit Camera** | `4.2.0` | **`F2`** / **`Home`** / **`LB + D-Pad Down`** / **`LB + D-Pad Left`** | Smooth 360° safehouse & gym shower orbit camera with 5-ray wall-collision stopping, fixed radian 180° turn, and heartbeat sync with `gym_showers` (`RS` orbit, `LB+RY` zoom, `LB+LY` height, `LB+D-Pad Left` / `Home` 180° turn, `LB+D-Pad Down` / `F2` manual indoor toggle). |
-| `gym_showers` | **Gym Bathroom Showers** | `1.1.0` | *(PromptHub)* | Interactive gym, club, and beach showers: detects showerhead fixtures/stalls, spawns 3D water/steam PTFX & spatialized shower audio (`shower_loop.wav`), cleans dirt/blood/sweat while ramping wetness, syncs with `shower_cam_unlock`, and exits cleanly on movement, damage, combat, mission, cutscene, or unload. |
-| `unlock_bathrooms` | **Unlock Gender-Gated Bathrooms** | `1.1.0` | *(automatic)* | Opens gender-gated public gym and venue restrooms for both Jason and Lucia while strictly excluding mission, cutscene, and private/safehouse doors, restoring original door states on mission entry or unload. |
-| `world_seating` | **World Seating** | `1.1.0` | *(PromptHub)* | Adds sitting prompts across 242 verified cafe/patio chair, armchair, barstool, bench, sofa, and beach lounger props with LOS/occupancy checks, automatic Partner Auto-Sit, and clean stand-up on movement, aiming, damage, wanted level, mission, or unload. |
-| `motel_sleep` | **Motel, Hotel & Safehouse Sleeping** | `1.1.0` | *(PromptHub)* | Runtime-only +8h rest across 27 motels/hotels (`$25` verified fee), 14 safehouses (free), indoor beds, and settled bench/chair naps (cooperating with `world_seating`), with cross-tick fade-revocation safety and zero save-file mutations. |
-| `aggressive_drive_cam` | **Aggressive Vehicle Camera Follow** | `1.1.0` | *(automatic, tunable `.ini`)* | Strengthens low-speed cornering vehicle auto-center camera follow while yielding cleanly to manual look, reverse, drive-by aiming, first-person, Photo Mode, SimpleCamera, cutscenes, and VODKA `F8` (zero hook conflict). |
-| `custom_radio` | **Custom Radio Songs** | `1.1.0` | *(automatic, drop-in folders)* | Drop your own `.mp3`/`.flac`/`.m4a`/`.wav` tracks into `vise-mods/custom-radio/stations/<station>/` (survives VODKA `bin/` swaps) for native 3D car-radio mixing, lock-free 48 kHz streaming, vanilla DJ banter preservation, automatic `Artist - Title` Radio Wheel HUD display, per-track `tracks.ini` loudness normalization, and 100% untouched pass-through when folders are empty. See [`CUSTOM-RADIO-RECOMMENDED-SONGS.md`](CUSTOM-RADIO-RECOMMENDED-SONGS.md). |
-| `cutscene_photo_cam` | **Cutscene Photo Mode Free Camera** | `2.4.0` | **`End`** | Unlocks Photo Mode during cutscenes & cinematics, preserves exact pose, upright roll & FOV (zero jump/zoom/roll), and matches GTA VI's native Photo Mode axes & smooth damped sensitivity (`RT/LT` or `E/Q` forward/back, `Left Stick Y` or `W/S` up/down, `Left Stick X` or `A/D` strafe). |
-| `innocent_bystander` | **Innocent Bystander Police Blame Fix** | `1.1.0` | **`PageDown`** | Prevents police from blaming you for nearby ambient NPC violence or self-defense while leaving real player-initiated crimes and missions untouched. |
-| `snappy_menus` | **Snappy / Fast Menus** | `2.3.0` | **`ScrollLock`** | Truly instant 1–2 frame Pause open (all 9 sub-screens), Pause ↔ Map switches, shop transitions, 1 ms menu blur, and 8-frame Scaleform fast-forward while strictly excluding loading screens, cutscenes, Photo Mode, ATMs, player switches, alert popups, and long holds. |
-| `better_atm` | **Better ATM** | `3.0.0` | *(automatic at ATMs)* | Pure native ATM stepper fix (no overlay, works seamlessly with controller): enforces `$100` minimum discrete steps (configurable, never `$1`) with a calm `$100`/`$500`/`$1,000` hold ramp that never snaps back on release + re-press, while strictly honoring GTA VI's live dynamic withdrawal limit and bank capacity. |
-| `partner_hurry` | **Partner Hurry Into Car** | `1.1.0` | *(automatic, freeroam)* | When you jog/sprint into a car in freeroam, your partner (Jason/Lucia) full-sprints to the car and climbs in 1.4× faster; walking casually stays vanilla. Strictly off during missions and cutscenes. |
+| `custom_radio` | **Custom Radio Songs** | `1.1.0` | **Requires:** VISE `v0.9.0+`<br>**Music:** bring your own files | Drop your own `.mp3`/`.flac`/`.m4a`/`.wav` tracks into `vise-mods/custom-radio/stations/<station>/` (survives VODKA `bin/` swaps; **no copyrighted audio included**). Lock-free 48 kHz real-time car-radio mixing with native 3D spatialization, vanilla DJ banter preserved, automatic `Artist - Title` Radio Wheel HUD display, per-track `tracks.ini` loudness gain, and 100% pass-through when empty. See [`CUSTOM-RADIO-RECOMMENDED-SONGS.md`](CUSTOM-RADIO-RECOMMENDED-SONGS.md) for a curated 92-song station guide. |
+| `world_seating` | **World Seating** | `1.1.0` | **Requires:** `vise-luau.asi` + VISE `bin/scripts/lib/prompt_hub.luau`<br>**Synergy:** pairs with `motel_sleep` for bench naps | Sit on 242 verified cafe/patio chairs, armchairs, barstools, benches, sofas, and beach loungers with line-of-sight & occupancy checks, automatic Partner Auto-Sit, and clean stand-up on movement, aiming, damage, wanted level, or missions. |
+| `motel_sleep` | **Motel, Hotel & Safehouse Sleeping** | `1.1.0` | **Requires:** `vise-luau.asi` + VISE `bin/scripts/lib/prompt_hub.luau`<br>**Synergy:** pairs with `world_seating` for seated 8h naps | Runtime-only +8h rest across 27 motels, inns & hotels (`$25` verified cash deduction), 14 safehouses/apartments (free), indoor beds, and settled bench/chair naps. Restores health/stamina and cleans blood/dirt/sweat for you and your nearby partner with fade-recovery safety and zero save-file mutations. |
+| `gym_showers` | **Gym Bathroom Showers** | `1.1.0` | **Requires:** `vise-luau.asi` + VISE `bin/scripts/lib/prompt_hub.luau`<br>**Synergy:** pairs with `shower_cam_unlock` for 360° camera | Interactive gym, club, and beach showers: detects showerheads/stalls, spawns 3D water/steam effects and spatialized shower audio (`shower_loop.wav`), cleans blood/dirt/sweat while ramping wetness, syncs with `shower_cam_unlock`, and exits cleanly on movement, damage, combat, or missions. |
+| `unlock_bathrooms` | **Unlock Gender-Gated Bathrooms** | `1.1.0` | **Requires:** `vise-luau.asi` | Opens gender-gated public gym and venue restrooms for both Jason and Lucia while strictly excluding mission, cutscene, and private/safehouse doors, restoring original door states on mission entry or unload. |
+| `partner_hurry` | **Partner Hurry Into Car** | `1.2.0` | **Requires:** `vise-luau.asi` | When you jog or sprint up to a car in freeroam, your partner (Jason/Lucia) and companions actively full-sprint to the car and climb in 1.4× faster; casual walking stays 100% vanilla. Strictly off during missions and cutscenes. |
+| `no_cig_damage` | **No Cigarette Damage** | `2.1.0` | **Requires:** `vise-luau.asi` | Refunds tiny smoking HP drain ticks without touching combat, vehicle, fall, fire, or external-attacker damage. |
 
-## Quick Install or Update
+### Police & Realism
 
-1. Make sure **`vodka.exe` is closed**.
-2. Clone once (or `git pull` for future updates):
-   ```powershell
-   git clone https://github.com/zizizizizizizizizizi/gta6-mod-pack.git
-   cd gta6-mod-pack
-   ```
-3. Preview with `-DryRun`, then install/update (replace the path with your VODKA folder):
-   ```powershell
-   .\Install-Or-Update.ps1 -InstallRoot "C:\Games\GTA6-Vodka" -DryRun
-   .\Install-Or-Update.ps1 -InstallRoot "C:\Games\GTA6-Vodka"
-   ```
-   Or double-click **`Update-Mods.bat`**.
-   - To install only specific mods: pass `-Mods modmee,shower_cam_unlock` (comma-separated IDs from the table above).
-   - Existing `.ini` configs are **preserved** on updates; pass `-ForceConfigs` only if you want default `.ini` settings overwritten.
+| ID | Mod | Version | Requires / Optional Synergies | What It Does |
+|---|---|---|---|---|
+| `fair_cops` | **Fair Cops / Equal Policing** | `1.0.0` | **Requires:** `vise-luau.asi`<br>**Synergy:** pairs with `innocent_bystander` | Makes patrolling cops police **everyone**, not just you: equal head-tracking/scrutiny toward armed or rowdy NPCs, hands-up + handcuff detention (with escalation) for brawlers/brandishers/carjackers, active engagement against gang shooters & road-ragers, and siren pursuits for hard hit-and-runs/ped strikes. Strictly sight/hearing-gated, capped per incident, and 100% off during missions/cutscenes. |
+| `innocent_bystander` | **Innocent Bystander Police Blame Fix** | `1.2.0` | **Requires:** VISE `v0.9.0+`<br>**Synergy:** pairs with `fair_cops` | Stops police from blaming you for nearby ambient NPC violence you didn't start, and tracks self-defense (including attacks on your car) when an NPC hits/shoots you first so you can defend yourself without unfair wanted stars. Leaves real player-initiated crimes and missions untouched. |
 
-## Source Code & Licensing
+### Camera & Photo Mode
 
-- **First-party plugins & Luau scripts** (`CutscenePhotoCam`, `InnocentBystander`, `SnappyMenus`, `BetterAtm`, `AggressiveDriveCam`, `CustomRadio`, `no_cig_damage`, `shower_cam_unlock`, `partner_hurry`, `gym_showers`, `unlock_bathrooms`, `world_seating`, `motel_sleep`): full source included under `src/` and `pack/bin/scripts/`.
-- **Modmee Character Editor** (`modmee.asi`, `modmee_core.dll`): compiled from upstream [`Modmee/modmee-character-editor`](https://github.com/Modmee/modmee-character-editor) `v0.36.4` (`f7a3d8f3`) under **GPL-3.0** ([`LICENSES/GPL-3.0-MODMEE.txt`](LICENSES/GPL-3.0-MODMEE.txt)) with all 4 custom patches included in [`patches/modmee/`](patches/modmee/).
+| ID | Mod | Version | Requires / Optional Synergies | What It Does |
+|---|---|---|---|---|
+| `cutscene_photo_cam` | **Cutscene Photo Mode Free Camera** | `2.4.0` | **Requires:** VISE `v0.9.0+`<br>**Live toggle:** `End` *(starts ON)* | Unlocks full free-cam Photo Mode during story cutscenes and cinematics while preserving exact pose, upright roll, and FOV (zero jump/zoom/roll), with calm native-style movement (`1.2 m/s`, `L3`/`Shift` fast move, `Ctrl` precision). Normal on-foot Photo Mode stays 100% untouched. |
+| `aggressive_drive_cam` | **Aggressive Vehicle Camera Follow** | `1.1.0` | **Requires:** VISE `v0.9.0+` | Strengthens third-person vehicle follow-camera auto-centering around low-speed corners (tunable in `AggressiveDriveCam.ini`) while yielding cleanly to manual look, reverse, drive-by aiming, first-person, Photo Mode, Simple Camera VI, cutscenes, and VODKA `F8`. |
+| `shower_cam_unlock` | **Shower 360° Orbit Camera** | `4.3.0` | **Requires:** `vise-luau.asi`<br>**Synergy:** auto-syncs with `gym_showers`<br>**Controls:** `RS` orbit, `LB+RY` zoom, `LB+LY` height, `LB+D-Pad Left`/`Home` 180° turn, `LB+D-Pad Down`/`F2` manual indoor toggle | Smooth 360° orbit camera in safehouse and gym showers with 5-ray wall/floor collision stopping (relaxed `14 cm` clearance and wide `-78°..+80°` pitch / `-0.95 m..+0.90 m` focus range so the actual walls and floor are the only limits). |
+
+### UI & Quality of Life
+
+| ID | Mod | Version | Requires / Optional Synergies | What It Does |
+|---|---|---|---|---|
+| `snappy_menus` | **Snappy / Fast Menus** | `2.3.0` | **Requires:** VISE `v0.9.0+`<br>**Live toggle:** `PageDown` *(starts ON)* | Instant 1–2 frame Pause open (all 9 sub-screens), Pause ↔ Map switches, shop transitions, 1 ms menu blur, and 8-frame Scaleform fast-forward while strictly excluding freeroam HUD, loading screens, cutscenes, Photo Mode, ATMs, and long holds. |
+| `better_atm` | **Better ATM** | `3.0.0` | **Requires:** VISE `v0.9.0+` | Pure native ATM stepper fix (no overlay, zero hotkeys): flat `$500` minimum step with a brisk, consistent, predictable hold speed (configurable in `BetterAtm.ini`, zero runaway acceleration) that never snaps back on release and honors live story-progression limits. |
+
+### Character & Appearance *(Custom-Patched Upstream)*
+
+| ID | Mod | Version | Upstream Credit & Why Included | What It Does |
+|---|---|---|---|---|
+| `modmee` | **Modmee Character Editor *(Patched)*** | `v0.42.0+bugfix8` | **Upstream author:** [Modmee](https://github.com/Modmee/modmee-character-editor) (GPL-3.0)<br>**Controls:** `F3` / `RB + D-Pad Right` | Included *only* because this build applies our 4 custom source patches in [`patches/modmee/`](patches/modmee/) on top of upstream `v0.42.0`: full body/armpit/leg/pubic/fine hair categories + salon & partial-load support, Jason lower-torso vs. pubic hair split, Wardrobe `No clothes (Naked)` support, Lucia/Jason body persistence through sleep & showers, 3rd-person camera restore, and hotkeys moved off VODKA's `F5`–`F10`. |
+
+---
+
+## Companion Third-Party Mods (Not Bundled)
+
+Check [`RECOMMENDED-UPSTREAM-MODS.md`](RECOMMENDED-UPSTREAM-MODS.md) for official links, full author credits, and conflict-free configs for:
+- **VISE** by `letilav0` *(required mod loader)*
+- **HelpMe** by `keiranross` *(911 Police, Fire, EMS & Tow Truck phone app)*
+- **No Filter** by `keiranross` *(removes vignette & yellow-green tint)*
+- **ExtendedShops** by `iMex6K` *(expanded wardrobe & shop styles)*
+- **RunAnywhere** by `SkyJinXX` *(run/sprint indoors & in safehouses)*
+- **Simple Camera VI** by `crxhvrd` *(free camera & camera paths)*
+
+## Source Code, Credits & Licensing
+
+- **Original first-party plugins & Luau scripts** (`CustomRadio`, `AggressiveDriveCam`, `CutscenePhotoCam`, `InnocentBystander`, `SnappyMenus`, `BetterAtm`, `fair_cops`, `gym_showers`, `unlock_bathrooms`, `world_seating`, `motel_sleep`, `partner_hurry`, `no_cig_damage`, `shower_cam_unlock`): full source included under [`src/`](src/) and [`pack/bin/scripts/`](pack/bin/scripts/).
+- **Modmee Character Editor** (`modmee.asi`, `modmee_core.dll`): upstream project by **[Modmee](https://github.com/Modmee/modmee-character-editor)** (`v0.42.0`, `a6400e91`), distributed under **GPL-3.0** ([`LICENSES/GPL-3.0-MODMEE.txt`](LICENSES/GPL-3.0-MODMEE.txt)) with all 4 custom patches provided in [`patches/modmee/`](patches/modmee/).
+- **AI / Automated Installers:** See [`INSTALL-GUIDE.md`](INSTALL-GUIDE.md) and [`manifest.json`](manifest.json) for deterministic SHA-256 verification and preserve-lists.

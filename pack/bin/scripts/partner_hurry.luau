@@ -18,8 +18,6 @@
 --   STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS       ->b
 --   ANIMSCENE::_IS_CUTSCENE_PLAYING               ->b
 --   INVENTORY::_HAS_PLAYER_GOT_MISSION_INVENTORY  ->b
---   INVENTORY::_CHECK_MISSION_INVENTORY_ACTIVE    b->b
---   HUD::_UI_IS_MISSION_HUD_ITEM_VISIBLE          ->b
 --   PLAYER::GET_PLAYER_INDEX                      ->i32
 --   PLAYER::IS_PLAYER_PLAYING                     i32->b
 --   PLAYER::PLAYER_PED_ID                         ->h
@@ -56,10 +54,11 @@
 -- ============================================================================
 -- Configuration (tune any knob below and hot-reload or restart)
 -- ============================================================================
-local APPROACH_WINDOW_SEC = 2.25        -- Rolling window (s) of recent player jog/run/sprint before boarding
-local APPROACH_RUN_SPEED_MPS = 2.80     -- Horizontal speed (m/s) threshold for jogging/running/sprinting
+local APPROACH_WINDOW_SEC = 3.0         -- Rolling window (s) of recent player jog/run/sprint before boarding
+local APPROACH_RUN_SPEED_MPS = 2.25     -- Horizontal speed (m/s) threshold for jogging/running/sprinting
 local SPRINT_BLEND_RATIO = 3.0          -- Move blend ratio (3.0 = full sprint) forced on hurrying partner
 local CLIMB_IN_MOVE_RATE = 1.40         -- Animation playback speed multiplier while entering/climbing in (1.35..1.45)
+local UPGRADE_ENTER_MIN_DIST_M = 2.20   -- Only upgrade an existing vanilla walk-enter task when still >2.2m away (no door stutter)
 local MAX_PARTNER_DISTANCE_M = 60.0     -- Ignore companions farther than 60m from the vehicle
 local MAX_GROUP_SCAN_SLOTS = 7          -- Safe upper bound for PED::GET_PED_AS_GROUP_MEMBER indices (0..6)
 local ENTER_TIMEOUT_MS = 20000          -- TASK_ENTER_VEHICLE timeout (ms)
@@ -67,6 +66,7 @@ local ENTER_FLAG_RESUME = 1             -- ECF_RESUME_IF_INTERRUPTED
 local TASK_REISSUE_COOLDOWN_SEC = 1.25  -- Minimum interval between TASK_ENTER_VEHICLE re-issues per ped
 local MAX_HURRY_DURATION_SEC = 25.0     -- Hard timeout so a path-blocked ped never stays boosted indefinitely
 local ERROR_LOG_COOLDOWN_SEC = 10.0     -- Rate-limit native error logs so vise.log never floods
+local ZERO_HANDLE = string.rep("\0", 16)
 
 -- ============================================================================
 -- Runtime state (ephemeral; never written to save files)
@@ -83,6 +83,7 @@ local hurry_started_sec = 0.0
 
 local boosted_peds: { [string]: boolean } = {}
 local last_task_issue_sec: { [string]: number } = {}
+local upgraded_enter_task: { [string]: boolean } = {}
 
 local function is_finite_number(value: any): boolean
 	return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
@@ -92,11 +93,11 @@ local function is_valid_handle(handle: any): boolean
 	if type(handle) ~= "string" or #handle == 0 then
 		return false
 	end
-	if vise.native and vise.native.handle_valid then
+	if vise and vise.native and vise.native.handle_valid then
 		local ok, valid = pcall(vise.native.handle_valid, handle)
 		return ok and valid == true
 	end
-	return true
+	return #handle == 16 and handle ~= ZERO_HANDLE
 end
 
 local function warn_throttled(context: string, err: any)
@@ -127,6 +128,7 @@ local function clear_ped_overrides(ped: string)
 	end
 	boosted_peds[ped] = nil
 	last_task_issue_sec[ped] = nil
+	upgraded_enter_task[ped] = nil
 end
 
 local function clear_all_overrides()
@@ -139,6 +141,7 @@ local function clear_all_overrides()
 	end
 	boosted_peds = {}
 	last_task_issue_sec = {}
+	upgraded_enter_task = {}
 end
 
 local function reset_hurry_session(clear_vehicle_latch: boolean)
@@ -154,6 +157,7 @@ end
 local function clear_transient_state()
 	boosted_peds = {}
 	last_task_issue_sec = {}
+	upgraded_enter_task = {}
 	hurry_active = false
 	hurry_vehicle = nil
 	hurry_started_sec = 0.0
@@ -178,18 +182,15 @@ local function is_mission_or_blocked_state(): boolean
 		return true
 	end
 
+	if vise and vise.story and type(vise.story.is_mission_active) == "function" then
+		local ok_st, st_active = pcall(vise.story.is_mission_active)
+		if ok_st and st_active == true then
+			return true
+		end
+	end
+
 	local ok_mi1, has_mission_inv = safe_call("INVENTORY::_HAS_PLAYER_GOT_MISSION_INVENTORY", "->b")
 	if ok_mi1 and has_mission_inv then
-		return true
-	end
-
-	local ok_mi2, mission_inv_active = safe_call("INVENTORY::_CHECK_MISSION_INVENTORY_ACTIVE", "b->b", true)
-	if ok_mi2 and mission_inv_active then
-		return true
-	end
-
-	local ok_hud, mission_hud_vis = safe_call("HUD::_UI_IS_MISSION_HUD_ITEM_VISIBLE", "->b")
-	if ok_hud and mission_hud_vis then
 		return true
 	end
 
@@ -290,49 +291,50 @@ local function pick_free_passenger_seat(veh: string, claimed_seats: { [number]: 
 	return nil
 end
 
-local function is_companion_eligible(ped: string, veh_x: number, veh_y: number, veh_z: number): boolean
+local function get_companion_eligibility(ped: string, veh_x: number, veh_y: number, veh_z: number): (boolean, number)
 	local ok_ex, exists = safe_call("ENTITY::DOES_ENTITY_EXIST", "h->b", ped)
 	if not ok_ex or not exists then
-		return false
+		return false, 0.0
 	end
 
 	local ok_dead, dead = safe_call("ENTITY::IS_ENTITY_DEAD", "h->b", ped)
 	if ok_dead and dead then
-		return false
+		return false, 0.0
 	end
 
 	local ok_dying, dying = safe_call("PED::IS_PED_DEAD_OR_DYING", "h->b", ped)
 	if ok_dying and dying then
-		return false
+		return false, 0.0
 	end
 
 	local ok_rag, ragdoll = safe_call("PED::IS_PED_RAGDOLL", "h->b", ped)
 	if ok_rag and ragdoll then
-		return false
+		return false, 0.0
 	end
 
 	local ok_cuff, cuffed = safe_call("TASK::IS_PED_CUFFED", "h->b", ped)
 	if ok_cuff and cuffed then
-		return false
+		return false, 0.0
 	end
 
 	local ok_foot, on_foot = safe_call("PED::IS_PED_ON_FOOT", "h->b", ped)
 	local ok_ent, getting_in = safe_call("PED::IS_PED_GETTING_INTO_A_VEHICLE", "h->b", ped)
 	if not ((ok_foot and on_foot) or (ok_ent and getting_in)) then
-		return false
+		return false, 0.0
 	end
 
 	local ok_pos, px, py, pz = safe_call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", ped, true)
 	if not ok_pos or not is_finite_number(px) or not is_finite_number(py) or not is_finite_number(pz) then
-		return false
+		return false, 0.0
 	end
 
+	local dist_sq = distance_sq(px :: number, py :: number, pz :: number, veh_x, veh_y, veh_z)
 	local max_dist_sq = MAX_PARTNER_DISTANCE_M * MAX_PARTNER_DISTANCE_M
-	if distance_sq(px :: number, py :: number, pz :: number, veh_x, veh_y, veh_z) > max_dist_sq then
-		return false
+	if dist_sq > max_dist_sq then
+		return false, 0.0
 	end
 
-	return true
+	return true, math.sqrt(dist_sq)
 end
 
 local function tick(dt: number)
@@ -415,11 +417,20 @@ local function tick(dt: number)
 			last_hurry_approach_sec = elapsed_sec
 		end
 
-		local recent_hurry = (elapsed_sec - last_hurry_approach_sec) <= APPROACH_WINDOW_SEC
+		local dt_since_run = elapsed_sec - last_hurry_approach_sec
+		local recent_hurry = dt_since_run <= APPROACH_WINDOW_SEC
 		if recent_hurry then
 			hurry_active = true
 			hurry_vehicle = target_veh
 			hurry_started_sec = elapsed_sec
+			vise.log(
+				string.format(
+					"[partner_hurry] hurry triggered (dt_since_run=%.2fs, sprint_blend=%.1f, climb_rate=%.2fx)",
+					dt_since_run,
+					SPRINT_BLEND_RATIO,
+					CLIMB_IN_MOVE_RATE
+				)
+			)
 		else
 			-- Player walked casually up to the car: leave partner 100% vanilla.
 			hurry_active = false
@@ -483,7 +494,12 @@ local function tick(dt: number)
 				if boosted_peds[comp] then
 					clear_ped_overrides(comp)
 				end
-			elseif is_companion_eligible(comp, vx :: number, vy :: number, vz :: number) then
+			elseif (function()
+				local elig, comp_dist = get_companion_eligibility(comp, vx :: number, vy :: number, vz :: number)
+				if not elig then
+					return false
+				end
+
 				local already_entering_target = false
 				local ok_c_ent, c_entering = safe_call("PED::IS_PED_GETTING_INTO_A_VEHICLE", "h->b", comp)
 				if ok_c_ent and c_entering then
@@ -494,12 +510,18 @@ local function tick(dt: number)
 				end
 
 				local can_hurry = already_entering_target
-				if not already_entering_target then
+				-- Upgrade vanilla walk-to-car enter tasks ONCE while still >2.2m away so RAGE actually
+				-- runs at full 3.0 sprint blend ratio instead of ignoring SET_PED_MIN_MOVE_BLEND_RATIO.
+				local needs_sprint_upgrade = already_entering_target
+					and not upgraded_enter_task[comp]
+					and comp_dist > UPGRADE_ENTER_MIN_DIST_M
+
+				if (not already_entering_target) or needs_sprint_upgrade then
 					local seat = pick_free_passenger_seat(veh, claimed_seats)
 					if seat ~= nil then
 						can_hurry = true
 						local last_issue = last_task_issue_sec[comp]
-						if last_issue == nil or (elapsed_sec - last_issue) >= TASK_REISSUE_COOLDOWN_SEC then
+						if needs_sprint_upgrade or last_issue == nil or (elapsed_sec - last_issue) >= TASK_REISSUE_COOLDOWN_SEC then
 							if safe_call(
 								"TASK::TASK_ENTER_VEHICLE",
 								"h,h,i32,i32,f32,i32->",
@@ -511,9 +533,13 @@ local function tick(dt: number)
 								ENTER_FLAG_RESUME
 							) then
 								last_task_issue_sec[comp] = elapsed_sec
+								upgraded_enter_task[comp] = true
 							end
 						end
 					end
+				elseif already_entering_target and comp_dist <= UPGRADE_ENTER_MIN_DIST_M then
+					-- Already right at the door / climbing in: never re-issue TASK_ENTER_VEHICLE (prevents door stutter).
+					upgraded_enter_task[comp] = true
 				end
 
 				if can_hurry then
@@ -526,6 +552,9 @@ local function tick(dt: number)
 				elseif boosted_peds[comp] then
 					clear_ped_overrides(comp)
 				end
+				return true
+			end)() then
+				-- Handled eligible companion above.
 			else
 				if boosted_peds[comp] then
 					clear_ped_overrides(comp)

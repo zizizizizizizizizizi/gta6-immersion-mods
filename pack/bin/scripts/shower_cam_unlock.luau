@@ -12,8 +12,8 @@
 --      Keyboard:        F2
 --
 -- Controls while 360-degree orbit camera is active:
---   Right Stick (RX / RY):     Orbit 360 degrees horizontally & tilt vertically (-42 to +58 deg)
---   LB + Right Stick (RY):     Zoom closer / farther (0.75 m .. 2.50 m)  [Keyboard: ] / [ (RBRACKET / LBRACKET)]
+--   Right Stick (RX / RY):     Orbit 360 degrees horizontally & tilt vertically (-78 to +80 deg)
+--   LB + Right Stick (RY):     Zoom closer / farther (0.55 m .. 2.50 m)  [Keyboard: ] / [ (RBRACKET / LBRACKET)]
 --   LB + Left Stick (LY):      Raise / lower focus height (legs .. head)
 --   LB + D-Pad Left (or Home): Rotate character 180 degrees (ENTITY::SET_ENTITY_HEADING)
 --   LB + D-Pad Down (or F2):   Toggle orbit camera ON / OFF
@@ -85,23 +85,23 @@ local EXIT_MOVE_SPEED = 0.85
 local EXIT_GRACE_SEC = 0.60
 
 local DEFAULT_ORBIT_DIST = 1.45
-local MIN_ORBIT_DIST = 0.75
+local MIN_ORBIT_DIST = 0.55
 local MAX_ORBIT_DIST = 2.50
 local DEFAULT_ORBIT_PITCH = 10.0
-local MIN_ORBIT_PITCH = -42.0
-local MAX_ORBIT_PITCH = 58.0
+local MIN_ORBIT_PITCH = -78.0
+local MAX_ORBIT_PITCH = 80.0
 local DEFAULT_TARGET_Z_OFFSET = 0.20
-local MIN_TARGET_Z_OFFSET = -0.55
-local MAX_TARGET_Z_OFFSET = 0.65
+local MIN_TARGET_Z_OFFSET = -0.95
+local MAX_TARGET_Z_OFFSET = 0.90
 local DEFAULT_FOV = 52.0
 
 -- Wall/world collision pullback (verified 1.0.2.1 SHAPETEST LOS probes)
 local WALL_COLLISION_ENABLED = true
 local WALL_COLLISION_FLAGS = 17 -- SCRIPT_INCLUDE_MOVER (1) | SCRIPT_INCLUDE_OBJECT (16)
 local WALL_COLLISION_OPTIONS = 4 -- SCRIPT_SHAPETEST_OPTION_IGNORE_NO_COLLISION
-local WALL_PADDING_M = 0.22
-local MIN_COLLISION_DIST = 0.42
-local WHISKER_OFFSET_M = 0.14
+local WALL_PADDING_M = 0.14
+local MIN_COLLISION_DIST = 0.30
+local WHISKER_OFFSET_M = 0.08
 local COLLISION_REEXTEND_SPEED = 2.80
 
 local YAW_DEG_PER_SEC = 140.0
