@@ -46,6 +46,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <share.h>
 #include <span>
 #include <string>
 #include <string_view>
@@ -55,7 +56,7 @@
 namespace {
 
 constexpr const char* kPluginName    = "SnappyMenus";
-constexpr const char* kPluginVersion = "2.4.0";
+constexpr const char* kPluginVersion = "2.5.0";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 // Verified GTA VI 1.0.2.1 (game_scarlett_master.exe) PE identity.
@@ -79,12 +80,18 @@ constexpr uint64_t kRvaHudScreenVisible         = 0x000E87B0ull;
 constexpr uint64_t kRvaHudVisibility            = 0x052295A0ull;
 constexpr uint64_t kRvaGetHudMgr                = 0x04EC8B50ull;
 constexpr uint64_t kRvaHudScreenDefaultGetItem  = 0x04DF8430ull;
+constexpr uint64_t kRvaGetPauseFlag0            = 0x0523C900ull; // mov al, [rip+0x059819DA]; ret -> 0x0ABBE2E0 (bit 1 of _GET_PAUSE_STATE_FLAGS)
+constexpr uint64_t kRvaGetPauseFlag1            = 0x0523C910ull; // movzx eax, byte ptr [rip+0x059819CA]; ret -> 0x0ABBE2E1 (bit 2 of _GET_PAUSE_STATE_FLAGS)
+constexpr uint64_t kRvaGetPauseMenuFlag         = 0x04F7B6A0ull; // cmp byte ptr [rip+0x024CABD1], 0; setne al; ret -> 0x07446278 (bit 0: Pause Menu active)
 
 // Verified global data RVAs (1.0.2.1).
 constexpr uint64_t kRvaHudMgrPtr                = 0x0999ABD8ull; // g_HudMgr*
 constexpr uint64_t kRvaAlertScreenMgrPtr        = 0x09E24DF8ull; // g_AlertScreenMgr* (+0x14 u32 active)
 constexpr uint64_t kRvaPhotoModeFlags           = 0x0A02CF1Cull; // bit 5 (0x20) = Photo Mode pause active
 constexpr uint64_t kRvaUiScreenBlurTimer        = 0x078AEF20ull; // global pointer (void**) to 300ms backdrop blur/dim timer struct
+constexpr uint64_t kRvaPauseMenuFlag            = 0x07446278ull; // uint8_t Pause Menu paused flag (bit 0, live even while script ticks pause!)
+constexpr uint64_t kRvaPauseFlag0               = 0x0ABBE2E0ull; // uint8_t game paused flag (bit 1)
+constexpr uint64_t kRvaPauseFlag1               = 0x0ABBE2E1ull; // uint8_t system paused flag (bit 2)
 
 // Verified caller RVA ranges (1.0.2.1).
 // Note: 0x022B2B80..0x022B2C75 are the always-on freeroam gameplay HUD RetainedUI/Scaleform
@@ -115,8 +122,9 @@ constexpr uint32_t kHashPhotoModeScreen         = 0x440059D3u; // joaat("photo_m
 // Verified struct offsets (1.0.2.1).
 constexpr size_t   kOffHudMgrEntries            = 0x20u; // const HudScreenEntry* sorted 16B entries
 constexpr size_t   kOffHudMgrCount              = 0x28u; // uint16_t entry count
+constexpr size_t   kOffHudItemFlags             = 0x1Cu; // uint32_t visibility flags (bit 0 = hidden/background [0x04DA4370], bit 1 = force-visible [0x05090400])
 constexpr size_t   kOffHudItemSuppressed        = 0x20u; // uint16_t non-zero when suppressed
-constexpr size_t   kOffHudItemState             = 0x22u; // uint8_t (0=uninit, 1=closed/idle, 2=visible [0x05229600], >=2=active/closing [0x04E236F0])
+constexpr size_t   kOffHudItemState             = 0x22u; // uint8_t (0=uninit, 1=closed/idle, 2=visible [0x05229600], 3=closing [0x050BC790])
 constexpr size_t   kOffAlertScreenActive        = 0x14u; // uint32_t non-zero when AlertScreen active
 constexpr size_t   kOffRepeatTable              = 0x70u; // uint32_t[4] {delay, interval, delay, interval}
 constexpr size_t   kOffPromptStartMs            = 0x28u; // uint32_t startMs
@@ -132,6 +140,8 @@ constexpr uint64_t kNatIsScreenFadedOut         = 0x20D007B80AB8D37Full; // CAME
 constexpr uint64_t kNatIsScreenFadingOut        = 0x184772FFFD0C6410ull; // CAMERA::IS_SCREEN_FADING_OUT ()->b
 constexpr uint64_t kNatIsScreenFadingIn         = 0x005D10DBF313339Cull; // CAMERA::IS_SCREEN_FADING_IN ()->b
 constexpr uint64_t kNatIsPlayerSwitchInProgress = 0xAD6886E212DF34E0ull; // STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS ()->b
+constexpr uint64_t kNatGetPlayerIndex           = 0x26A8372BB81C7A4Full; // PLAYER::GET_PLAYER_INDEX ()->i32
+constexpr uint64_t kNatGetMinigameProgress      = 0x1B7E4CAC5E23FB0Full; // PLAYER::_GET_MINIGAME_INTERACTION_PROGRESS (i32)->f32 (-1.0 when idle, >=0 when [playerInfo+0x28]==6)
 
 // Exact prologue bytes verified against 1.0.2.1 game_scarlett_master.exe.
 constexpr std::array<uint8_t, 16> kSigRetainedUiAdvance = {
@@ -184,6 +194,15 @@ constexpr std::array<uint8_t, 16> kSigHudVisibility = {
 };
 constexpr std::array<uint8_t, 8> kSigGetHudMgr = {
     0x48, 0x8B, 0x05, 0x81, 0x20, 0xAD, 0x04, 0xC3
+};
+constexpr std::array<uint8_t, 7> kSigGetPauseFlag0 = {
+    0x8A, 0x05, 0xDA, 0x19, 0x98, 0x05, 0xC3
+};
+constexpr std::array<uint8_t, 8> kSigGetPauseFlag1 = {
+    0x0F, 0xB6, 0x05, 0xCA, 0x19, 0x98, 0x05, 0xC3
+};
+constexpr std::array<uint8_t, 11> kSigGetPauseMenuFlag = {
+    0x80, 0x3D, 0xD1, 0xAB, 0x4C, 0x02, 0x00, 0x0F, 0x95, 0xC0, 0xC3
 };
 
 struct HudScreenEntry {
@@ -284,6 +303,8 @@ struct ActiveTickScope {
 std::atomic<bool>     g_in_cutscene{true};
 std::atomic<bool>     g_in_photo_mode_tick{true};
 std::atomic<bool>     g_in_loading_or_fade{true};
+std::atomic<bool>     g_in_minigame{false};
+std::atomic<bool>     g_is_game_paused{false};
 std::atomic<bool>     g_atm_ui_active{false};
 std::atomic<uint64_t> g_ui_frame_counter{0u};
 
@@ -374,7 +395,7 @@ void open_log_file(const std::wstring& path)
         std::fclose(g_log_file);
         g_log_file = nullptr;
     }
-    _wfopen_s(&g_log_file, path.c_str(), L"w");
+    g_log_file = _wfsopen(path.c_str(), L"w", _SH_DENYNO);
 }
 
 void close_log_file()
@@ -879,6 +900,7 @@ bool is_alert_screen_active()
 bool is_hard_excluded()
 {
     return g_in_loading_or_fade.load(std::memory_order_relaxed) ||
+           g_in_minigame.load(std::memory_order_relaxed) ||
            is_in_cutscene_or_photo_mode() ||
            is_alert_screen_active();
 }
@@ -976,46 +998,87 @@ bool is_hud_screen_active_or_transitioning(uint32_t screen_hash)
     if (!item)
         return false;
     const uint64_t item_addr = reinterpret_cast<uint64_t>(item);
+    uint32_t flags1C    = 1u;
     uint16_t suppressed = 1u;
     uint8_t  state      = 0u;
-    if (!safe_read_pod(item_addr + kOffHudItemSuppressed, suppressed) ||
+    if (!safe_read_pod(item_addr + kOffHudItemFlags, flags1C) ||
+        !safe_read_pod(item_addr + kOffHudItemSuppressed, suppressed) ||
         !safe_read_pod(item_addr + kOffHudItemState, state)) {
         return false;
     }
-    return suppressed == 0u && state >= 2u;
+    // Match engine HudVisibility (0x052295A0 -> 0x04DA4370 & 0x05090400):
+    // bit 0 of [item+0x1C] marks a hidden/backgrounded cached screen (unless bit 1 forces visible).
+    // Ignoring flags1C caused cached closed screens in state>=2 to trigger SnappyMenus continuously
+    // during freeroam gameplay and minigames (e.g. bank safe keypad).
+    const bool visible_flag = ((flags1C & 1u) == 0u) || ((flags1C & 2u) != 0u);
+    return suppressed == 0u && state >= 2u && visible_flag;
+}
+
+// Live pause check reading engine pause globals (0x07446278 / 0x0ABBE2E0 / 0x0ABBE2E1) directly
+// so Pause sub-screen gating remains accurate even while GTA VI suspends script ticks during Pause Menu.
+bool is_game_paused_live()
+{
+    if (is_in_cutscene_or_photo_mode()) {
+        return false;
+    }
+    const uint64_t img_base = g_image_base.load(std::memory_order_acquire);
+    if (img_base != 0u) {
+        uint8_t pm = 0u;
+        uint8_t p0 = 0u;
+        uint8_t p1 = 0u;
+        if (safe_read_pod(img_base + kRvaPauseMenuFlag, pm) &&
+            safe_read_pod(img_base + kRvaPauseFlag0, p0) &&
+            safe_read_pod(img_base + kRvaPauseFlag1, p1)) {
+            return (pm != 0u) || (p0 != 0u) || (p1 != 0u);
+        }
+    }
+    return g_is_game_paused.load(std::memory_order_relaxed);
 }
 
 // Safe non-destructive menu screens where short PromptHoldTick holds (<= MaxSafeHoldMs) may be shortened.
 // Intentionally excludes saveload_menu (0xB16658E1) so save overwrite/delete holds stay 100% vanilla.
+// Pause sub-screens are strictly gated on live pause state so background freeroam UI never triggers.
 bool is_menu_or_shop_visible()
 {
-    return is_hud_screen_visible(kHashPauseMenu) ||
-           is_hud_screen_visible(kHashMapScreen) ||
-           is_hud_screen_visible(kHashShopMenu) ||
-           is_hud_screen_visible(kHashSettingsMenu) ||
+    if (is_hud_screen_visible(kHashPauseMenu) ||
+        is_hud_screen_visible(kHashMapScreen) ||
+        is_hud_screen_visible(kHashShopMenu)) {
+        return true;
+    }
+    if (!is_game_paused_live()) {
+        return false;
+    }
+    return is_hud_screen_visible(kHashSettingsMenu) ||
            is_hud_screen_visible(kHashProgress) ||
            is_hud_screen_visible(kHashHelpMenu) ||
            is_hud_screen_visible(kHashBrief) ||
            is_hud_screen_visible(kHashSocialMenu);
 }
 
-// All verified safe menu/map/shop/Pause sub-screens (state >= 2, suppressed == 0).
-// Strictly excludes freeroam HUD overlays such as hud_quick_select (weapon/item wheel) so live
-// gameplay HUD elements (including enemy/cop awareness indicators) are never accelerated.
+// All verified safe menu/map/shop/Pause sub-screens.
+// Top-level Pause, Map, and Shop screens require active non-hidden state (flags1C verified).
+// Pause sub-screens additionally require active live game pause so cached or background HUD
+// widgets (task_log, brief, help_menu, etc.) can NEVER accelerate freeroam UI or gameplay
+// minigames (bank safe keypad, hacking, lockpicking, terminals).
 bool is_menu_screen_active()
 {
-    return is_hud_screen_active_or_transitioning(kHashPauseMenu) ||
-           is_hud_screen_active_or_transitioning(kHashMapScreen) ||
-           is_hud_screen_active_or_transitioning(kHashShopMenu) ||
-           is_hud_screen_active_or_transitioning(kHashSettingsMenu) ||
-           is_hud_screen_active_or_transitioning(kHashProgress) ||
-           is_hud_screen_active_or_transitioning(kHashHelpMenu) ||
-           is_hud_screen_active_or_transitioning(kHashBrief) ||
-           is_hud_screen_active_or_transitioning(kHashSocialMenu) ||
-           is_hud_screen_active_or_transitioning(kHashSaveLoadMenu) ||
-           is_hud_screen_active_or_transitioning(kHashLobbyMenu) ||
-           is_hud_screen_active_or_transitioning(kHashSocialClubFeed) ||
-           is_hud_screen_active_or_transitioning(kHashTaskLog);
+    if (is_hud_screen_active_or_transitioning(kHashPauseMenu) ||
+        is_hud_screen_active_or_transitioning(kHashMapScreen) ||
+        is_hud_screen_active_or_transitioning(kHashShopMenu)) {
+        return true;
+    }
+    if (!is_game_paused_live()) {
+        return false;
+    }
+    return is_hud_screen_visible(kHashSettingsMenu) ||
+           is_hud_screen_visible(kHashProgress) ||
+           is_hud_screen_visible(kHashHelpMenu) ||
+           is_hud_screen_visible(kHashBrief) ||
+           is_hud_screen_visible(kHashSocialMenu) ||
+           is_hud_screen_visible(kHashSaveLoadMenu) ||
+           is_hud_screen_visible(kHashLobbyMenu) ||
+           is_hud_screen_visible(kHashSocialClubFeed) ||
+           is_hud_screen_visible(kHashTaskLog);
 }
 
 bool is_shop_menu_active()
@@ -1083,14 +1146,38 @@ void VISE_CALL on_script_tick(void* /*user*/, double /*dt_seconds*/)
     g_in_cutscene.store(cutscene, std::memory_order_relaxed);
 
     bool photo_mode_tick = true;
+    bool game_paused     = false;
+    uint32_t pause_flags = 0u;
     if (g_host) {
         vise::NativeCall pause{};
         if (g_host.invoke_native(kNatGetPauseStateFlags, pause) == VISE_OK) {
-            const uint32_t flags = pause.return_u32();
-            photo_mode_tick = (flags & 0x80u) != 0u;
+            pause_flags     = pause.return_u32();
+            photo_mode_tick = (pause_flags & 0x80u) != 0u;
+            game_paused     = ((pause_flags & 0x07u) != 0u) && !photo_mode_tick;
         }
     }
     g_in_photo_mode_tick.store(photo_mode_tick, std::memory_order_relaxed);
+    g_is_game_paused.store(game_paused, std::memory_order_relaxed);
+
+    // Explicit gameplay minigame exclusion (bank safe keypad, lockpicking, hacking, terminals):
+    // PLAYER::_GET_MINIGAME_INTERACTION_PROGRESS (0x04516E20) is pure read-only and returns
+    // >= 0.0f when [playerInfo + 0x28] == 6 (active minigame), or -1.0f when idle.
+    bool in_minigame = false;
+    if (g_host && !game_paused) {
+        vise::NativeCall pid_call{};
+        if (g_host.invoke_native(kNatGetPlayerIndex, pid_call) == VISE_OK) {
+            const int32_t player_idx = pid_call.return_i32();
+            if (player_idx >= 0) {
+                vise::NativeCall mg_call{};
+                mg_call.push_i32(player_idx);
+                if (g_host.invoke_native(kNatGetMinigameProgress, mg_call) == VISE_OK) {
+                    const float prog = mg_call.return_f32();
+                    in_minigame = std::isfinite(prog) && prog >= 0.0f;
+                }
+            }
+        }
+    }
+    g_in_minigame.store(in_minigame, std::memory_order_relaxed);
 
     const bool loading_screen =
         invoke_bool_0(kNatIsLoadingScreenActive, true) ||
@@ -1176,6 +1263,30 @@ void __fastcall detour_retained_ui_advance(void* mgr, float dt_sec, uint8_t a3, 
         if (scale > 1.0f && dt_sec < max_dt) {
             dt_sec = std::min(dt_sec * scale, max_dt);
             g_scaled_ui_frames.fetch_add(1u, std::memory_order_relaxed);
+        }
+    }
+
+    if (a3 == 2u && g_cfg.debug_log.load(std::memory_order_relaxed)) {
+        static std::atomic<uint64_t> s_last_dbg_ms{0u};
+        const uint64_t now_ms = GetTickCount64();
+        uint64_t prev_ms = s_last_dbg_ms.load(std::memory_order_relaxed);
+        if (prev_ms == 0u) {
+            s_last_dbg_ms.compare_exchange_strong(prev_ms, now_ms, std::memory_order_relaxed);
+        } else if ((now_ms - prev_ms) >= 3000u &&
+                   s_last_dbg_ms.compare_exchange_strong(prev_ms, now_ms, std::memory_order_relaxed)) {
+            log_line(VISE_LOG_INFO, false,
+                     "debug summary: ui=%llu tween=%llu sf=%llu blur=%llu shopCam=%llu scroll=%llu holds=%llu paused=%d menu=%d excl=%d minigame=%d",
+                     static_cast<unsigned long long>(g_scaled_ui_frames.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(g_scaled_tween_calls.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(g_fast_scaleform_calls.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(g_instant_blur_starts.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(g_snapped_shop_cams.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(g_scaled_scroll_calls.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(g_shortened_holds.load(std::memory_order_relaxed)),
+                     is_game_paused_live() ? 1 : 0,
+                     is_menu_screen_active() ? 1 : 0,
+                     is_hard_excluded() ? 1 : 0,
+                     g_in_minigame.load(std::memory_order_relaxed) ? 1 : 0);
         }
     }
 
@@ -1703,6 +1814,8 @@ void rollback_registrations()
     g_in_cutscene.store(true, std::memory_order_relaxed);
     g_in_photo_mode_tick.store(true, std::memory_order_relaxed);
     g_in_loading_or_fade.store(true, std::memory_order_relaxed);
+    g_in_minigame.store(false, std::memory_order_relaxed);
+    g_is_game_paused.store(false, std::memory_order_relaxed);
     g_atm_ui_active.store(false, std::memory_order_relaxed);
     g_better_atm_ext_active.store(false, std::memory_order_relaxed);
     g_better_atm_repeat_delay_ms.store(0u, std::memory_order_relaxed);
@@ -1800,7 +1913,10 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         verify_signature("PromptHoldTick", kRvaPromptHoldTick, kSigPromptHoldTick) &&
         verify_signature("HudScreenVisible", kRvaHudScreenVisible, kSigHudScreenVisible) &&
         verify_signature("HudVisibility", kRvaHudVisibility, kSigHudVisibility) &&
-        verify_signature("GetHudMgr", kRvaGetHudMgr, kSigGetHudMgr);
+        verify_signature("GetHudMgr", kRvaGetHudMgr, kSigGetHudMgr) &&
+        verify_signature("GetPauseFlag0", kRvaGetPauseFlag0, kSigGetPauseFlag0) &&
+        verify_signature("GetPauseFlag1", kRvaGetPauseFlag1, kSigGetPauseFlag1) &&
+        verify_signature("GetPauseMenuFlag", kRvaGetPauseMenuFlag, kSigGetPauseMenuFlag);
     if (!sigs_ok) {
         rollback_registrations();
         return VISE_OK;
@@ -1809,7 +1925,10 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     if (!is_readable_range(img.base_address + kRvaHudMgrPtr, sizeof(void*)) ||
         !is_readable_range(img.base_address + kRvaAlertScreenMgrPtr, sizeof(void*)) ||
         !is_readable_range(img.base_address + kRvaPhotoModeFlags, sizeof(uint8_t)) ||
-        !is_readable_range(img.base_address + kRvaUiScreenBlurTimer, sizeof(void*))) {
+        !is_readable_range(img.base_address + kRvaUiScreenBlurTimer, sizeof(void*)) ||
+        !is_readable_range(img.base_address + kRvaPauseMenuFlag, sizeof(uint8_t)) ||
+        !is_readable_range(img.base_address + kRvaPauseFlag0, sizeof(uint8_t)) ||
+        !is_readable_range(img.base_address + kRvaPauseFlag1, sizeof(uint8_t))) {
         log_line(VISE_LOG_WARN, true, "global HUD/alert/photo-mode/blur data RVAs unreadable — staying inert");
         rollback_registrations();
         return VISE_OK;

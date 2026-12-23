@@ -34,6 +34,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <share.h>
 #include <span>
 #include <string>
 #include <string_view>
@@ -260,7 +261,7 @@ void open_log_file(const std::wstring& path)
         std::fclose(g_log_file);
         g_log_file = nullptr;
     }
-    _wfopen_s(&g_log_file, path.c_str(), L"w");
+    g_log_file = _wfsopen(path.c_str(), L"w", _SH_DENYNO);
 }
 
 void close_log_file()

@@ -1,7 +1,11 @@
--- gym_showers.luau -- Working interactive gym & club showers for GTA VI (1.0.2.1) v3.2.0
+-- gym_showers.luau -- Working interactive gym & club showers for GTA VI (1.0.2.1) v3.3.0
 -- Runtime-only VISE Luau mod (no save-file writes, no new hotkeys — uses PromptHub).
 --
--- Features (v3.2.0 — millimeter-aligned chrome rain-shower discs, natural upright wash pose, FP/fade-safe):
+-- Features (v3.3.0 — strict calibrated indoor stalls + verified beach shower pole only, zero locker false triggers):
+-- - Indoor gym/apartment showers are strictly anchored to verified exact stall coordinates & room keys
+--   in KNOWN_SHOWER_SPOTS (zero unverified indoor prop-hash guessing that could match gym clothes lockers,
+--   ceiling lights, benches, or stall dividers), while outdoor prop detection strictly matches only the
+--   archetype-verified beach shower pole (`prop_am_beach_shower_01a`, 0x8AB599A425F7F1DC).
 -- - Tightly anchors PromptHub ("Take shower" / "Turn off shower") dead-center on the chrome wall
 --   valve (floor_z + 1.10 m, 0.95 m range) and places the water nozzle dead-center on the grey
 --   underside of each stall's chrome showerhead (bare upper-wall SHAPETEST snap avoiding rail
@@ -126,39 +130,18 @@ local EXCLUDED_MODELS: { [string]: boolean } = {
 	["0XFD8826F9926DCB1C"] = true, -- generic light emitter proxy -- vise-validate: model-hash
 }
 
--- Tier 1 dedicated shower fixtures mapped to floor offset from prop pivot.
-local PRIMARY_SHOWER_PROPS: { [string]: { floor_offset_z: number, wall_back_dist: number, label: string, needs_clutter: boolean?, is_beach_pole: boolean? } } = {
-	["0XBFC97A94C006BBE8"] = { floor_offset_z = -2.81, wall_back_dist = 0.70, label = "overhead_shower_B" }, -- Spots #2,#3 communal gym shower -- vise-validate: model-hash
-	["0X30951D502B07B4D2"] = { floor_offset_z = -1.72, wall_back_dist = 0.00, label = "wall_shower_bar_penthouse", needs_clutter = true }, -- Spot #15 wall shower bar (floor+1.72m) -- vise-validate: model-hash
-	["0X8AB599A425F7F1DC"] = { floor_offset_z = 0.00, wall_back_dist = 0.00, label = "prop_am_beach_shower_01a", is_beach_pole = true }, -- Beach shower pole -- vise-validate: model-hash
+-- Verified outdoor dedicated shower fixtures ONLY (MurmurHash3_x64_128 matched against real archetype names).
+-- Indoor showers MUST NEVER rely on unverified prop hashes (gym clothes lockers, ceiling lights, benches,
+-- or generic enclosure props) — indoor showers are strictly anchored to verified coordinates in KNOWN_SHOWER_SPOTS.
+local OUTDOOR_BEACH_SHOWER_PROPS: { [string]: { floor_offset_z: number, label: string } } = {
+	["0X8AB599A425F7F1DC"] = { floor_offset_z = 0.00, label = "prop_am_beach_shower_01a" }, -- Beach shower pole -- vise-validate: model-hash
 }
 
--- Tier 2 co-located stall floor anchors (strictly requires bathroom clutter + tight valve distance).
-local SECONDARY_STALL_PROPS: { [string]: { floor_offset_z: number, wall_back_dist: number, label: string } } = {
-	["0X949C31E3A13272A2"] = { floor_offset_z = 0.00, wall_back_dist = 0.35, label = "stall_enclosure_A" }, -- Spots #6,#7,#15 (floor pivot) -- vise-validate: model-hash
-	["0XBC8C7852750D8B19"] = { floor_offset_z = 0.00, wall_back_dist = 0.35, label = "stall_enclosure_B" }, -- Spots #6,#7,#15 (floor pivot) -- vise-validate: model-hash
-	["0XC9805472AA5E4997"] = { floor_offset_z = -0.015, wall_back_dist = 0.00, label = "communal_stall_anchor" }, -- Spots #2,#3 (wall-base floor pivot) -- vise-validate: model-hash
-}
-
--- Bathroom evidence clutter so vanity/wash props never falsely activate outside bathroom rooms.
-local BATHROOM_CLUTTER_PROPS: { [string]: boolean } = {
-	["0X61DCBCF5C99AC884"] = true, -- prop_am_towel_pile_4h_01a -- vise-validate: model-hash
-	["0XDEC67C39107735D9"] = true, -- prop_am_towel_pile_6h_01a -- vise-validate: model-hash
-	["0XE040B00A4AB9CB7A"] = true, -- prop_am_soap_bottle_02a -- vise-validate: model-hash
-	["0X02BAB860DE318ADE"] = true, -- prop_am_lotion_body_pharaoh_01a -- vise-validate: model-hash
-	["0XBBE3CAD3940B7162"] = true, -- prop_am_bleach_sanitox_01a -- vise-validate: model-hash
-	["0X0978C492F2D2670D"] = true, -- prop_am_bleach_02a -- vise-validate: model-hash
-	["0X5C7B5805ECD22F9D"] = true, -- prop_am_toiletroll_02a -- vise-validate: model-hash
-	["0X4D6ECE33DC5EAC06"] = true, -- prop_am_clutter_toiletries_13a -- vise-validate: model-hash
-	["0X72A819FADB1029E7"] = true, -- Spots #10,#11 stall base fixture -- vise-validate: model-hash
-	["0XFBEB5D6E37BCABCF"] = true, -- Spots #4,#5 bathroom fixture -- vise-validate: model-hash
-}
-
--- Verified stall centers (ceiling light / interior open space) & inward plumbing-wall normals
--- derived from all_spots.jsonl, vise_spot_logger.log, and live stall geometry across all 5 interiors.
+-- Verified indoor shower stall centers (open interior space) & inward plumbing-wall normals
+-- derived from all_spots.jsonl, vise_spot_logger.log, and visually verified live stall geometry across all 5 interiors.
 -- GTA heading convention: 0 deg = +Y (North), 90 deg = -X (West), 180 deg = -Y (South), 270 deg = +X (East).
 -- Inward normal from GTA heading: (wall_nx, wall_ny) = (-sin(hdg), cos(hdg)).
-type FallbackSpot = {
+type KnownShowerSpot = {
 	id: string,
 	room_key: number?,
 	floor_z: number,
@@ -175,7 +158,7 @@ type FallbackSpot = {
 	head_above_floor: number?, -- exact Z height of showerhead spray disc above floor_z
 }
 
-local FALLBACK_SPOTS: { FallbackSpot } = {
+local KNOWN_SHOWER_SPOTS: { KnownShowerSpot } = {
 	-- NB24_GYM_2_GFA_BESPOKE (0x86CE73241F87C368, room 0xB785CAC8, floor_z=6.286):
 	-- Visually verified square overhead rain-showerhead is on SOUTH plumbing wall (-Y, inward normal 0 deg = +Y), dead-centered on stall X!
 	{ id = "spot2_gym_locker_a", room_key = 0xB785CAC8, floor_z = 6.286, center_x = 1407.992, center_y = 1736.607, valve_x = 1407.992, valve_y = 1735.640, wall_nx = 0.0, wall_ny = 1.0, wall_hdg_deg = 0.0, lat_offset = 0.0, head_out = 0.36, head_above_floor = 2.15 },
@@ -1372,12 +1355,60 @@ local function destroy_scan_resources(vol: number, itemset: number)
 end
 
 local function scan_nearest_shower(ped: string, px: number, py: number, pz: number, interior_id: number, room_key: number): ShowerCandidate?
-	local best_beach_pole: ShowerCandidate? = nil
-	local best_primary_direct: ShowerCandidate? = nil
-	local best_primary_clutter: ShowerCandidate? = nil
-	local best_secondary: ShowerCandidate? = nil
-	local bath_clutter_near = false
+	-- Indoor detection: strictly anchored to verified exact stall coordinates & room keys in KNOWN_SHOWER_SPOTS.
+	-- Never runs indoor prop-hash guessing, so gym clothes lockers, benches, cabinets, and ceiling lights
+	-- can NEVER falsely trigger "Take shower".
+	if interior_id ~= 0 then
+		local best_known: ShowerCandidate? = nil
+		for _, spot in ipairs(KNOWN_SHOWER_SPOTS) do
+			if spot.room_key == nil or spot.room_key == room_key then
+				local dz = math.abs((pz - 1.0) - spot.floor_z)
+				local dx_c = px - spot.center_x
+				local dy_c = py - spot.center_y
+				local d2_c = math.sqrt(dx_c * dx_c + dy_c * dy_c)
+				local dx_v = px - spot.valve_x
+				local dy_v = py - spot.valve_y
+				local d2_v = math.sqrt(dx_v * dx_v + dy_v * dy_v)
+				if dz <= 1.8 and (d2_v <= 1.65 or d2_c <= 1.65) then
+					-- KNOWN_SHOWER_SPOTS have calibrated plumbing wall normals — disable 90-degree
+					-- orthogonal fallback rays so side divider walls/glass doors 0.65m away never hijack the snap.
+					local vx, vy, vz, hx, hy, hz, stx, sty, fnx, fny, fdeg, snapped = snap_valve_and_nozzle_to_wall(
+						ped, spot.center_x, spot.center_y, spot.floor_z, spot.valve_x, spot.valve_y, spot.wall_nx, spot.wall_ny, spot.wall_hdg_deg, false,
+						spot.lat_offset, spot.snap_bare_lat, spot.head_out, spot.head_above_floor
+					)
+					local vd2 = math.sqrt((vx - px) * (vx - px) + (vy - py) * (vy - py))
+					if vd2 <= PROMPT_RANGE_M then
+						local cand: ShowerCandidate = {
+							id = spot.id,
+							valve_x = vx,
+							valve_y = vy,
+							valve_z = vz,
+							head_x = hx,
+							head_y = hy,
+							head_z = hz,
+							stand_x = stx,
+							stand_y = sty,
+							floor_z = spot.floor_z,
+							wall_nx = fnx,
+							wall_ny = fny,
+							wall_hdg_deg = fdeg,
+							dist_2d = vd2,
+							source = spot.id,
+							snap_hit = snapped,
+							is_beach_pole = false,
+						}
+						if best_known == nil or vd2 < (best_known :: ShowerCandidate).dist_2d then
+							best_known = cand
+						end
+					end
+				end
+			end
+		end
+		return best_known
+	end
 
+	-- Outdoor detection (interior_id == 0): strictly matches verified dedicated outdoor beach shower poles.
+	local best_beach_pole: ShowerCandidate? = nil
 	local vol = -1
 	local itemset = 0
 	local ok_vol, v_raw = safe_call(
@@ -1428,116 +1459,41 @@ local function scan_nearest_shower(ped: string, px: number, py: number, pz: numb
 					if ok_ex and ex == true then
 						local ok_m, m_raw = safe_call("ENTITY::GET_ENTITY_MODEL", "h->u64", ent)
 						local model = if ok_m and type(m_raw) == "string" then string.upper(m_raw :: string) else ""
-						if model ~= "" and not EXCLUDED_MODELS[model] then
+						local b_info = if model ~= "" and not EXCLUDED_MODELS[model] then OUTDOOR_BEACH_SHOWER_PROPS[model] else nil
+						if b_info ~= nil then
 							local ok_p, ox, oy, oz = safe_call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", ent, true)
 							if ok_p and is_finite_number(ox) and is_finite_number(oy) and is_finite_number(oz) then
-								local dx_p = (ox :: number) - px
-								local dy_p = (oy :: number) - py
-								local d2_p = math.sqrt(dx_p * dx_p + dy_p * dy_p)
-								local d3_p = math.sqrt(dx_p * dx_p + dy_p * dy_p + ((oz :: number) - pz) * ((oz :: number) - pz))
-
-								if d3_p > 0.35 then
-									if BATHROOM_CLUTTER_PROPS[model] and d2_p <= 4.0 then
-										bath_clutter_near = true
-									end
-
-									local p_info = PRIMARY_SHOWER_PROPS[model]
-									if p_info ~= nil and (interior_id ~= 0 or p_info.is_beach_pole == true) then
-										local ok_oh, oh_raw = safe_call("ENTITY::GET_ENTITY_HEADING", "h->f32", ent)
-										local oh_rad = if ok_oh and is_finite_number(oh_raw) then (oh_raw :: number) else 0.0
-										local wnx, wny = dir_from_gta_hdg_rad(oh_rad)
-										local wdeg = gta_hdg_deg_from_dir(wnx, wny)
-										-- MUST-FIX C4: Fix Spot #2 East wall 0xBFC97A94C006BBE8 (hdg=270, wnx=+1 pointing
-										-- past the East wall into void): inward wall normal MUST face toward the player/room.
-										if p_info.is_beach_pole ~= true and (((px - (ox :: number)) * wnx + (py - (oy :: number)) * wny) < -0.15) then
-											wnx = -wnx
-											wny = -wny
-											wdeg = (wdeg + 180.0) % 360.0
-										end
-										local floor_z = (oz :: number) + p_info.floor_offset_z
-										local def_vx = (ox :: number) - wnx * p_info.wall_back_dist
-										local def_vy = (oy :: number) - wny * p_info.wall_back_dist
-										local vx, vy, vz, hx, hy, hz, stx, sty, fnx, fny, fdeg, snapped =
-											def_vx, def_vy, floor_z + VALVE_ABOVE_FLOOR_M,
-											(ox :: number), (oy :: number), floor_z + NOZZLE_ABOVE_FLOOR_M,
-											(ox :: number) + wnx * STAND_OUT_FROM_WALL_M, (oy :: number) + wny * STAND_OUT_FROM_WALL_M,
-											wnx, wny, wdeg, false
-										if p_info.is_beach_pole ~= true then
-											local probe_x = (ox :: number) + wnx * 0.45
-											local probe_y = (oy :: number) + wny * 0.45
-											vx, vy, vz, hx, hy, hz, stx, sty, fnx, fny, fdeg, snapped = snap_valve_and_nozzle_to_wall(
-												ped, probe_x, probe_y, floor_z, def_vx, def_vy, wnx, wny, wdeg, true
-											)
-										end
-										local vd2 = math.sqrt((vx - px) * (vx - px) + (vy - py) * (vy - py))
-										local cand: ShowerCandidate = {
+								local floor_z = (oz :: number) + b_info.floor_offset_z
+								local dz_p = math.abs((pz - 1.0) - floor_z)
+								if dz_p <= 2.2 then
+									local ok_oh, oh_raw = safe_call("ENTITY::GET_ENTITY_HEADING", "h->f32", ent)
+									local oh_rad = if ok_oh and is_finite_number(oh_raw) then (oh_raw :: number) else 0.0
+									local wnx, wny = dir_from_gta_hdg_rad(oh_rad)
+									local wdeg = gta_hdg_deg_from_dir(wnx, wny)
+									local vx = (ox :: number)
+									local vy = (oy :: number)
+									local vz = floor_z + VALVE_ABOVE_FLOOR_M
+									local vd2 = math.sqrt((vx - px) * (vx - px) + (vy - py) * (vy - py))
+									if vd2 <= PROMPT_RANGE_M and (best_beach_pole == nil or vd2 < (best_beach_pole :: ShowerCandidate).dist_2d) then
+										best_beach_pole = {
 											id = "prop:" .. model,
 											valve_x = vx,
 											valve_y = vy,
 											valve_z = vz,
-											head_x = hx,
-											head_y = hy,
-											head_z = hz,
-											stand_x = stx,
-											stand_y = sty,
+											head_x = vx,
+											head_y = vy,
+											head_z = floor_z + NOZZLE_ABOVE_FLOOR_M,
+											stand_x = vx + wnx * STAND_OUT_FROM_WALL_M,
+											stand_y = vy + wny * STAND_OUT_FROM_WALL_M,
 											floor_z = floor_z,
-											wall_nx = fnx,
-											wall_ny = fny,
-											wall_hdg_deg = fdeg,
+											wall_nx = wnx,
+											wall_ny = wny,
+											wall_hdg_deg = wdeg,
 											dist_2d = vd2,
-											source = p_info.label,
-											snap_hit = snapped,
-											is_beach_pole = p_info.is_beach_pole == true,
+											source = b_info.label,
+											snap_hit = false,
+											is_beach_pole = true,
 										}
-										if p_info.is_beach_pole == true then
-											if best_beach_pole == nil or vd2 < (best_beach_pole :: ShowerCandidate).dist_2d then
-												best_beach_pole = cand
-											end
-										elseif p_info.needs_clutter == true then
-											if best_primary_clutter == nil or vd2 < (best_primary_clutter :: ShowerCandidate).dist_2d then
-												best_primary_clutter = cand
-											end
-										else
-											if best_primary_direct == nil or vd2 < (best_primary_direct :: ShowerCandidate).dist_2d then
-												best_primary_direct = cand
-											end
-										end
-									end
-
-									local s_info = SECONDARY_STALL_PROPS[model]
-									if s_info ~= nil and interior_id ~= 0 then
-										local ok_oh, oh_raw = safe_call("ENTITY::GET_ENTITY_HEADING", "h->f32", ent)
-										local oh_rad = if ok_oh and is_finite_number(oh_raw) then (oh_raw :: number) else 0.0
-										local wnx, wny = dir_from_gta_hdg_rad(oh_rad)
-										local wdeg = gta_hdg_deg_from_dir(wnx, wny)
-										local floor_z = (oz :: number) + s_info.floor_offset_z
-										local def_vx = (ox :: number) - wnx * s_info.wall_back_dist
-										local def_vy = (oy :: number) - wny * s_info.wall_back_dist
-										local vx, vy, vz, hx, hy, hz, stx, sty, fnx, fny, fdeg, snapped = snap_valve_and_nozzle_to_wall(
-											ped, px, py, floor_z, def_vx, def_vy, wnx, wny, wdeg, true
-										)
-										local vd2 = math.sqrt((vx - px) * (vx - px) + (vy - py) * (vy - py))
-										if best_secondary == nil or vd2 < (best_secondary :: ShowerCandidate).dist_2d then
-											best_secondary = {
-												id = "stall:" .. model,
-												valve_x = vx,
-												valve_y = vy,
-												valve_z = vz,
-												head_x = hx,
-												head_y = hy,
-												head_z = hz,
-												stand_x = stx,
-												stand_y = sty,
-												floor_z = floor_z,
-												wall_nx = fnx,
-												wall_ny = fny,
-												wall_hdg_deg = fdeg,
-												dist_2d = vd2,
-												source = s_info.label,
-												snap_hit = snapped,
-												is_beach_pole = false,
-											}
-										end
 									end
 								end
 							end
@@ -1553,89 +1509,7 @@ local function scan_nearest_shower(ped: string, px: number, py: number, pz: numb
 		log_warn("scan_nearest_shower error: " .. tostring(scan_err))
 	end
 
-	-- Tier 1 (outdoor): dedicated beach shower poles within tight PROMPT_RANGE_M (0.95 m).
-	if best_beach_pole ~= nil and (best_beach_pole :: ShowerCandidate).dist_2d <= PROMPT_RANGE_M then
-		return best_beach_pole
-	end
-
-	-- Tier 2 (calibrated interiors): evaluate room_key-matched FALLBACK_SPOTS BEFORE generic indoor
-	-- PRIMARY_SHOWER_PROPS so indoor fixture props never shadow our visually calibrated interior offsets.
-	local best_fb_room: ShowerCandidate? = nil
-	local best_fb_clutter: ShowerCandidate? = nil
-	if interior_id ~= 0 then
-		for _, fb in ipairs(FALLBACK_SPOTS) do
-			local exact_room = (fb.room_key ~= nil and fb.room_key == room_key)
-			if exact_room or fb.room_key == nil or bath_clutter_near then
-				local dz = math.abs((pz - 1.0) - fb.floor_z)
-				local dx_c = px - fb.center_x
-				local dy_c = py - fb.center_y
-				local d2_c = math.sqrt(dx_c * dx_c + dy_c * dy_c)
-				local dx_v = px - fb.valve_x
-				local dy_v = py - fb.valve_y
-				local d2_v = math.sqrt(dx_v * dx_v + dy_v * dy_v)
-				if dz <= 1.8 and (d2_v <= 1.65 or d2_c <= 1.65) then
-					-- MUST-FIX C4: FALLBACK_SPOTS have known plumbing wall normals — disable 90-degree
-					-- orthogonal fallback rays so side divider walls/glass doors 0.65m away never hijack the snap.
-					local vx, vy, vz, hx, hy, hz, stx, sty, fnx, fny, fdeg, snapped = snap_valve_and_nozzle_to_wall(
-						ped, fb.center_x, fb.center_y, fb.floor_z, fb.valve_x, fb.valve_y, fb.wall_nx, fb.wall_ny, fb.wall_hdg_deg, false,
-						fb.lat_offset, fb.snap_bare_lat, fb.head_out, fb.head_above_floor
-					)
-					local vd2 = math.sqrt((vx - px) * (vx - px) + (vy - py) * (vy - py))
-					if vd2 <= PROMPT_RANGE_M then
-						local cand: ShowerCandidate = {
-							id = fb.id,
-							valve_x = vx,
-							valve_y = vy,
-							valve_z = vz,
-							head_x = hx,
-							head_y = hy,
-							head_z = hz,
-							stand_x = stx,
-							stand_y = sty,
-							floor_z = fb.floor_z,
-							wall_nx = fnx,
-							wall_ny = fny,
-							wall_hdg_deg = fdeg,
-							dist_2d = vd2,
-							source = fb.id,
-							snap_hit = snapped,
-							is_beach_pole = false,
-						}
-						if exact_room then
-							if best_fb_room == nil or vd2 < (best_fb_room :: ShowerCandidate).dist_2d then
-								best_fb_room = cand
-							end
-						else
-							if best_fb_clutter == nil or vd2 < (best_fb_clutter :: ShowerCandidate).dist_2d then
-								best_fb_clutter = cand
-							end
-						end
-					end
-				end
-			end
-		end
-		if best_fb_room ~= nil then
-			return best_fb_room
-		end
-	end
-
-	-- Tier 3 (generic indoor props): dedicated indoor shower props within tight PROMPT_RANGE_M (0.95 m) of the valve.
-	if best_primary_direct ~= nil and (best_primary_direct :: ShowerCandidate).dist_2d <= PROMPT_RANGE_M then
-		return best_primary_direct
-	end
-	if bath_clutter_near and best_primary_clutter ~= nil and (best_primary_clutter :: ShowerCandidate).dist_2d <= PROMPT_RANGE_M then
-		return best_primary_clutter
-	end
-
-	if best_fb_clutter ~= nil then
-		return best_fb_clutter
-	end
-
-	if bath_clutter_near and best_secondary ~= nil and (best_secondary :: ShowerCandidate).dist_2d <= PROMPT_RANGE_M then
-		return best_secondary
-	end
-
-	return nil
+	return best_beach_pole
 end
 
 local function start_shower(cand: ShowerCandidate, ped: string, player_idx: number)
@@ -2007,7 +1881,7 @@ local function tick(dt: number)
 	tick_prompt_hub(step_dt)
 end
 
-log_info("loaded v3.2.0 (dead-center chrome showerhead snap across 5 interiors + downward radians PTFX + real S_APPLY_OUTFIT undress/re-dress + upright standing wash + FP/fade-safe)")
+log_info("loaded v3.3.0 (verified KNOWN_SHOWER_SPOTS across 5 interiors + beach shower pole only, zero locker prop guessing + downward radians PTFX + real S_APPLY_OUTFIT undress/re-dress + upright standing wash + FP/fade-safe)")
 
 vise.on_tick(function(dt: number)
 	local ok, err = pcall(tick, dt)

@@ -1,6 +1,6 @@
 {
   "schema": "gta6-mod-pack.v1",
-  "pack_version": "2026.12.23-r1",
+  "pack_version": "2026.12.23-r2",
   "target_game_build": "1.0.2.1",
   "requires": {
     "runner": "skuza-oss/vodka",
@@ -163,30 +163,30 @@
     },
     {
       "id": "cutscene_photo_cam",
-      "name": "Cutscene Photo Mode Free Camera",
+      "name": "Photo Mode Free Camera (All Gameplay & Cutscenes)",
       "type": "asi",
-      "version": "2.5.0",
+      "version": "3.0.0",
       "source": "src/cutscene_photo_cam/CutscenePhotoCam.cpp",
       "hotkeys": [
         "End"
       ],
       "save_safe": true,
-      "summary": "Unlocks Photo Mode during story cutscenes, cinematics, and forced cameras while preserving exact pose, upright roll, and FOV (zero jump/zoom/roll), with calm 1.2 m/s framing movement (L3/Shift fast move, Ctrl precision), 0.75 rad/s look speed, and zero hot-path frame hitches. Normal gameplay Photo Mode untouched; live End toggle.",
+      "summary": "Turns Photo Mode into a true zero-jump 60 m free camera everywhere (normal on-foot/in-vehicle gameplay AND story cutscenes, cinematics, and forced cameras) while preserving exact entry pose, upright roll, and FOV (zero jump/zoom/orbit-snap), with calm 1.2 m/s framing movement (L3/Shift fast move, Ctrl precision), 0.75 rad/s look speed, working Reset Camera back to exact entry pose, all native Photo Mode UI features intact, and zero hot-path frame hitches. Set GameplayFreeCam=0 in .ini to restrict to cutscenes only; live End toggle.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/CutscenePhotoCam.asi",
           "install_rel": "bin/plugins/CutscenePhotoCam.asi",
-          "sha256": "955321a2f4f1b53c4f00021f20a3d2de32a364e06dc9b4ca80f29fe895f0a2b5",
-          "size_bytes": 262656,
+          "sha256": "4b7f848143a2902151cd659f5cee22e2b55550580440112864a330043aeb33f9",
+          "size_bytes": 265216,
           "preserve_if_exists": false
         },
         {
           "kind": "config",
           "pack_rel": "pack/bin/plugins/CutscenePhotoCam.ini",
           "install_rel": "bin/plugins/CutscenePhotoCam.ini",
-          "sha256": "790512eeb146e2e6e3eb0d977a09af3c3aa0ea491bb48bb46e1e89cb5cf24236",
-          "size_bytes": 1533,
+          "sha256": "1a9381a2cea99aa39669b39f5c777a2ceb90cb85da8a878cc4776db34a41a529",
+          "size_bytes": 1603,
           "preserve_if_exists": true
         }
       ],
@@ -206,7 +206,7 @@
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/InnocentBystander.asi",
           "install_rel": "bin/plugins/InnocentBystander.asi",
-          "sha256": "44039e3e89a0dcb84fb21f11baa1157e455e1d97d8c906d6dd02086598eb1d28",
+          "sha256": "2d9074aaae75c19ae35057b066e9104118ee9730fc5a8c2e22822566b70d72fd",
           "size_bytes": 238592,
           "preserve_if_exists": false
         },
@@ -228,20 +228,20 @@
       "id": "snappy_menus",
       "name": "Snappy / Fast Menus",
       "type": "asi",
-      "version": "2.4.0",
+      "version": "2.5.0",
       "source": "src/snappy_menus/SnappyMenus.cpp",
       "hotkeys": [
         "PageDown"
       ],
       "save_safe": true,
-      "summary": "Strictly menu-bucket-only (zero freeroam HUD mutations): makes Pause open (all 9 sub-screens), clean flash-free Pause<->Map transitions, shop transitions, 1ms blur-in, and 8-frame Scaleform fast-forward snap instant while leaving freeroam HUD, loading screens, cutscenes, Photo Mode, ATMs, and long holds 100% vanilla. Live PageDown toggle.",
+      "summary": "Strictly pause/menu-gated (zero freeroam HUD or minigame interference): makes Pause open (all 9 sub-screens), clean flash-free Pause<->Map transitions, shop transitions, 1ms blur-in, and 8-frame Scaleform fast-forward snap instant with strict screen-visibility + engine pause checks and explicit minigame exclusion (bank safe keypads, loading screens, cutscenes, Photo Mode, ATMs, and long holds stay 100% vanilla). Live PageDown toggle.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/SnappyMenus.asi",
           "install_rel": "bin/plugins/SnappyMenus.asi",
-          "sha256": "33f2625418d1ccdf7e996f88b3422aec117e8bb4b8bb83fbdebed4d94d7df6bc",
-          "size_bytes": 246272,
+          "sha256": "8b0c6a040bc4bb35e63c041ac10e2ad6ee65a410cd7440dd5cf5641441eb2b02",
+          "size_bytes": 247808,
           "preserve_if_exists": false
         },
         {
@@ -269,7 +269,7 @@
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/BetterAtm.asi",
           "install_rel": "bin/plugins/BetterAtm.asi",
-          "sha256": "7df184cae92b507a69643b8c1ae8eb77cee34d72a3258990f32760f6c0562fcd",
+          "sha256": "980ad7675b6ba0d9d589dfcdc2c8e61fd1154f37469c38ba218f6af10a83f7e8",
           "size_bytes": 217088,
           "preserve_if_exists": false
         },
@@ -288,17 +288,17 @@
       "id": "partner_hurry",
       "name": "Partner Hurry Into Car",
       "type": "luau",
-      "version": "1.3.0",
+      "version": "1.4.0",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "In freeroam, when you jog or sprint up to a car (~3.0s window), your partner (Jason/Lucia) and companions full-sprint to the vehicle and climb in 1.4x faster while preserving GTA VI's native companion boarding/ride AI (no premature car exit); casual walking stays 100% vanilla. Strictly gated OFF during missions, cutscenes, loading, and player switches.",
+      "summary": "In freeroam, when you jog or sprint up to a car (~3.0s window), your partner (Jason/Lucia) and companions full-sprint to the vehicle and climb in 1.4x faster using pure movement/rate boosts without ever issuing TASK_ENTER_VEHICLE over GTA VI native companion boarding/ride AI (eliminating premature partner car exits); casual walking stays 100% vanilla. Strictly gated OFF during missions, cutscenes, loading, and player switches.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/partner_hurry.luau",
           "install_rel": "bin/scripts/partner_hurry.luau",
-          "sha256": "10bc2c75f57509206979d93298d62e30c055c73f9cf7d7837359f25fa73c209e",
-          "size_bytes": 22081,
+          "sha256": "030ab4bfe8290625e0e070f43cb985acbda6d1a631f5385f0a3333c1d358d23b",
+          "size_bytes": 20166,
           "preserve_if_exists": false
         }
       ],
@@ -308,17 +308,17 @@
       "id": "gym_showers",
       "name": "Gym Bathroom Showers",
       "type": "luau",
-      "version": "3.2.0",
+      "version": "3.3.0",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Interactive gym, club, and beach showers with true vanilla safehouse parity: dead-center chrome rain-showerhead water alignment and wall-valve prompt anchoring across all 5 interiors, native GTA VI SHOWER audio (with looped spatial fallback), real inventory-based Modmee-compatible undress with guaranteed exact re-dress across every exit/interruption/respawn path, natural prop-free upright standing shower pose with walk-away cancel, first-person & camera-fade resilience, blood/dirt/sweat cleaning with wetness ramp, and auto-sync with shower_cam_unlock.",
+      "summary": "Interactive gym, club, and beach showers with true vanilla safehouse parity: dead-center chrome rain-showerhead water alignment and wall-valve prompt anchoring strictly calibrated to verified indoor shower stalls (zero false prompts on gym clothes lockers, zero indoor object scans) plus verified outdoor beach shower poles, native GTA VI SHOWER audio (with looped spatial fallback), real inventory-based Modmee-compatible undress with guaranteed exact re-dress across every exit/interruption/respawn path, natural prop-free upright standing shower pose with walk-away cancel, first-person & camera-fade resilience, blood/dirt/sweat cleaning with wetness ramp, and auto-sync with shower_cam_unlock.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/gym_showers.luau",
           "install_rel": "bin/scripts/gym_showers.luau",
-          "sha256": "72348ac00a0676792b524354ee71969bc819b1e17190aa361172cbb2e52bd65f",
-          "size_bytes": 81606,
+          "sha256": "899b5197605fa8fb71a3d358e02c7398794ba78d46a624064d73853b5e8d883b",
+          "size_bytes": 75443,
           "preserve_if_exists": false
         },
         {
@@ -408,26 +408,26 @@
       "id": "aggressive_drive_cam",
       "name": "Aggressive Vehicle Camera Follow",
       "type": "asi",
-      "version": "1.2.0",
+      "version": "1.5.0",
       "source": "src/aggressive_drive_cam/AggressiveDriveCam.cpp",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Strengthens third-person vehicle follow-camera auto-centering around low-speed corners (tunable in AggressiveDriveCam.ini) with zero hot-path hitches, yielding cleanly to manual look, VODKA F8, reverse gear, drive-by aiming, first-person view, Photo Mode, SimpleCamera, and cutscenes; zero DX12 hooks.",
+      "summary": "Strengthens third-person vehicle follow-camera auto-centering around low-speed and tight corners (tunable in AggressiveDriveCam.ini): removes the broken _IS_VEHICLE_CAM_RENDERING gate, adds a configurable 15% right-stick deadzone (ManualLookDeadzone=0.15) so subtle controller stick drift never suppresses auto-centering, cuts slow 1-2 s vanilla post-look recovery to a snappy 0.25 s ramp (tightening on corners), and yields cleanly to genuine manual look, VODKA F8, reverse gear, drive-by aiming, first-person view, cinematic auto-drive, Photo Mode, SimpleCamera, and cutscenes; zero DX12 hooks.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/AggressiveDriveCam.asi",
           "install_rel": "bin/plugins/AggressiveDriveCam.asi",
-          "sha256": "5b73e93a8428a69d4666f5ae371dcd4552dac16103e884ffdd66258e42cfa968",
-          "size_bytes": 237056,
+          "sha256": "ea002cb1a24bd7eb746e4c86edede6b9a64bc3f061f08550f0ce561981d5df60",
+          "size_bytes": 242176,
           "preserve_if_exists": false
         },
         {
           "kind": "config",
           "pack_rel": "pack/bin/plugins/AggressiveDriveCam.ini",
           "install_rel": "bin/plugins/AggressiveDriveCam.ini",
-          "sha256": "53f7095204c879a0cf85e15f082e2d678b20417472598ae09e2dcebe89ce936c",
-          "size_bytes": 3372,
+          "sha256": "bed0ca4f3af56c4e70e6cfbf9663d2240cc7f1689bef37fd45b9f01669e5f918",
+          "size_bytes": 3923,
           "preserve_if_exists": true
         }
       ],
@@ -508,7 +508,7 @@
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/AutoJacket.asi",
           "install_rel": "bin/plugins/AutoJacket.asi",
-          "sha256": "702aa391cdecd314dde63492ca8fc0c6104b8e91ea9ee3fa0cc42fdcb6da6cfa",
+          "sha256": "cc7e86194ed112f2d8b88023e103937f586fd59f267446c25d7379d2c3d453d7",
           "size_bytes": 221696,
           "preserve_if_exists": false
         },
