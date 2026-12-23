@@ -114,6 +114,7 @@ local EASE_IN_MS = 220
 local EASE_OUT_MS = 250
 local REASSERT_INTERVAL_SEC = 0.10
 local EXTERNAL_SHOWER_TTL_SEC = 2.0
+local PED_HIDDEN_GRACE_SEC = 0.75
 local ERROR_LOG_COOLDOWN_SEC = 10.0
 
 local NULL_U64 = "0x0000000000000000"
@@ -129,6 +130,8 @@ local tracked_ped: string? = nil
 local last_wetness = 0.0
 local stationary_indoor_sec = 0.0
 local last_outfit_hash = 0
+local ped_hidden_sec = 0.0
+local ped_hidden_latched = false
 
 local auto_active = false
 local auto_exit_at_sec = 0.0
@@ -576,6 +579,10 @@ local function reset_state(reason: string?, allow_natives: boolean)
 	last_wetness = 0.0
 	stationary_indoor_sec = 0.0
 	last_outfit_hash = 0
+	if reason ~= "ped_hidden" then
+		ped_hidden_sec = 0.0
+		ped_hidden_latched = false
+	end
 	auto_active = false
 	auto_exit_at_sec = 0.0
 	next_auto_retry_sec = 0.0
@@ -732,9 +739,10 @@ local function tick(dt: number)
 
 	-- 1. Hard safety gates: never touch cameras during loading screens, cutscenes, missions,
 	--    vehicles, combat, water/swimming, death, or Modmee editor (which hides the played ped).
+	--    On loading screen: pass allow_natives=false (zero entity/camera natives during unload).
 	local ok_load, loading = safe_call("DLC::GET_IS_LOADING_SCREEN_ACTIVE", "->b")
 	if not ok_load or loading then
-		reset_state("loading", true)
+		reset_state("loading", false)
 		return
 	end
 
@@ -780,10 +788,40 @@ local function tick(dt: number)
 		return
 	end
 
+	-- First-person camera, close-orbit wall pullback (<0.70m), & transient camera-close/outfit-swap fades
+	-- can briefly clear IS_ENTITY_VISIBLE. Exempt FP & close active orbit completely, and require continuous
+	-- non-FP invisibility >= PED_HIDDEN_GRACE_SEC before releasing ONCE and latching hidden (no sawtooth loop).
 	local ok_vis, is_visible = safe_call("ENTITY::IS_ENTITY_VISIBLE", "h->b", ped)
-	if not ok_vis or not is_visible then
-		reset_state("ped_hidden", true)
+	local ped_transient_hidden = false
+	if not ok_vis then
+		if not ped_hidden_latched then
+			ped_hidden_sec = PED_HIDDEN_GRACE_SEC
+			ped_hidden_latched = true
+			reset_state("ped_hidden", true)
+		end
 		return
+	elseif not is_visible then
+		local close_orbit_exempt = (auto_active or manual_active) and effective_dist < 0.70
+		local ok_fp_vis, fp_vis = safe_call("CAMERA::IS_FIRST_PERSON_CAMERA_ACTIVE", "b,b,b->b", true, true, true)
+		if close_orbit_exempt or (ok_fp_vis and fp_vis == true) then
+			ped_hidden_sec = 0.0
+			ped_hidden_latched = false
+		else
+			if ped_hidden_latched then
+				return
+			end
+			ped_hidden_sec += step_dt
+			if ped_hidden_sec >= PED_HIDDEN_GRACE_SEC then
+				ped_hidden_sec = PED_HIDDEN_GRACE_SEC
+				ped_hidden_latched = true
+				reset_state("ped_hidden", true)
+				return
+			end
+			ped_transient_hidden = true
+		end
+	else
+		ped_hidden_sec = 0.0
+		ped_hidden_latched = false
 	end
 
 	local story_mission = false
@@ -911,6 +949,7 @@ local function tick(dt: number)
 	end
 
 	-- 3. Manual toggle (LB + D-Pad Down on controller, or F2 on keyboard).
+	--    Always allow toggling OFF while already active; only gate NEW activation on not ped_transient_hidden.
 	local toggle_pressed, toggle_src = poll_manual_toggle_pressed()
 	if toggle_pressed then
 		if auto_active or manual_active then
@@ -921,7 +960,8 @@ local function tick(dt: number)
 			manual_active = false
 			destroy_orbit_cam(true)
 			vise.log("[shower_cam_unlock] orbit camera OFF (" .. toggle_src .. ")")
-		else
+			return
+		elseif not ped_transient_hidden then
 			suppressed_for_shower = false
 			local created = start_orbit_cam(ped)
 			if created then
@@ -947,8 +987,8 @@ local function tick(dt: number)
 				manual_active = false
 				vise.log("[shower_cam_unlock] manual orbit failed to create camera (" .. toggle_src .. ")")
 			end
+			return
 		end
-		return
 	end
 
 	-- 4. Automatic shower detection:
@@ -973,7 +1013,7 @@ local function tick(dt: number)
 		if shower_evidence and not suppressed_for_shower then
 			auto_exit_at_sec = elapsed_sec + EXIT_GRACE_SEC
 			if not auto_active then
-				if elapsed_sec < next_auto_retry_sec then
+				if ped_transient_hidden or elapsed_sec < next_auto_retry_sec then
 					return
 				end
 				local created = start_orbit_cam(ped)

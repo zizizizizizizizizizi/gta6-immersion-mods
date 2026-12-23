@@ -1,6 +1,6 @@
 {
   "schema": "gta6-mod-pack.v1",
-  "pack_version": "2026.12.22-r7",
+  "pack_version": "2026.12.23-r1",
   "target_game_build": "1.0.2.1",
   "requires": {
     "runner": "skuza-oss/vodka",
@@ -137,7 +137,7 @@
       "id": "shower_cam_unlock",
       "name": "Shower 360 Orbit Camera (Wall Collision)",
       "type": "luau",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "hotkeys": [
         "F2",
         "Home",
@@ -145,14 +145,14 @@
         "LB + D-Pad Left"
       ],
       "save_safe": true,
-      "summary": "360-degree controller orbit camera in safehouse and gym showers with 5-ray wall/floor collision stopping (relaxed 14cm clearance and wide -78..+80 deg pitch / -0.95..+0.90m height range so the actual walls and floor are the only limits), fixed radian 180-deg turn, and heartbeat sync with gym_showers.",
+      "summary": "360-degree controller orbit camera in safehouse and gym showers with 5-ray wall/floor collision stopping (relaxed 14cm clearance and wide -78..+80 deg pitch / -0.95..+0.90m height range so the actual walls and floor are the only limits), first-person/close-orbit/transient-fade resilience (zero premature ped_hidden exits), fixed radian 180-deg turn, and heartbeat sync with gym_showers.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/shower_cam_unlock.luau",
           "install_rel": "bin/scripts/shower_cam_unlock.luau",
-          "sha256": "abaf8a89237b164283216bc061bc5be44f082f4a41e978c2a0232e94a1f7b54c",
-          "size_bytes": 34344,
+          "sha256": "e35a7e239629a72940f752fbec1f745d71e5fdce909a3c08188690e9d6151a75",
+          "size_bytes": 35943,
           "preserve_if_exists": false
         }
       ],
@@ -308,17 +308,17 @@
       "id": "gym_showers",
       "name": "Gym Bathroom Showers",
       "type": "luau",
-      "version": "3.1.0",
+      "version": "3.2.0",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Interactive gym, club, and beach showers with true vanilla safehouse parity: wall-snapped chrome mixer-valve prompt anchoring, downward showerhead water stream, native GTA VI SHOWER audio (with looped spatial fallback), real inventory-based Modmee-compatible undress with guaranteed exact re-dress across every exit/interruption/respawn path, verified indoor wash animation with walk-away cancel, blood/dirt/sweat cleaning with wetness ramp, and auto-sync with shower_cam_unlock.",
+      "summary": "Interactive gym, club, and beach showers with true vanilla safehouse parity: dead-center chrome rain-showerhead water alignment and wall-valve prompt anchoring across all 5 interiors, native GTA VI SHOWER audio (with looped spatial fallback), real inventory-based Modmee-compatible undress with guaranteed exact re-dress across every exit/interruption/respawn path, natural prop-free upright standing shower pose with walk-away cancel, first-person & camera-fade resilience, blood/dirt/sweat cleaning with wetness ramp, and auto-sync with shower_cam_unlock.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/gym_showers.luau",
           "install_rel": "bin/scripts/gym_showers.luau",
-          "sha256": "37af79b15e944872ad9ba107a2be5bc83129fdc1bb49052e3defb9fe3535ae79",
-          "size_bytes": 75166,
+          "sha256": "72348ac00a0676792b524354ee71969bc819b1e17190aa361172cbb2e52bd65f",
+          "size_bytes": 81606,
           "preserve_if_exists": false
         },
         {

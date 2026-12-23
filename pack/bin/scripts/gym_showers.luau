@@ -1,11 +1,13 @@
--- gym_showers.luau -- Working interactive gym & club showers for GTA VI (1.0.2.1) v3.1.0
+-- gym_showers.luau -- Working interactive gym & club showers for GTA VI (1.0.2.1) v3.2.0
 -- Runtime-only VISE Luau mod (no save-file writes, no new hotkeys — uses PromptHub).
 --
--- Features (v3.1.0 — binary & asset-verified fixes for all 4 playtest bugs):
--- - Tightly anchors PromptHub ("Take shower" / "Turn off shower") right at the chrome wall valve
---   (floor_z + 1.10 m, 0.95 m range) using stall-center-origin SHAPETEST wall-snapping (primary
---   plumbing-wall ray on known stalls, plus orthogonal fallback on dynamic props) and places the
---   showerhead nozzle directly above (floor_z + 2.02 m, +0.28 m off tiled wall) across all 5 captured interiors.
+-- Features (v3.2.0 — millimeter-aligned chrome rain-shower discs, natural upright wash pose, FP/fade-safe):
+-- - Tightly anchors PromptHub ("Take shower" / "Turn off shower") dead-center on the chrome wall
+--   valve (floor_z + 1.10 m, 0.95 m range) and places the water nozzle dead-center on the grey
+--   underside of each stall's chrome showerhead (bare upper-wall SHAPETEST snap avoiding rail
+--   collision boxes + visually verified per-interior lateral/depth/height calibration across all 5
+--   interiors: NM09_GYM_1_GFA Stall A/B, NB24_GYM_2_GFA_BESPOKE, NB05_APT_1_F1A_BESPOKE,
+--   DN32C_GYM_1_GFA, and DS09_APT_1_F1A_BESPOKE).
 -- - Streams GTA VI's faucet-only shower PTFX (`scr_water` 0x65E674A1 -> `scr_liquid_water_shower`
 --   0x0F651096; fallback `anm_liquid` + `anm_smoke`) with binary-verified RADIANS rotation
 --   `(-math.pi + math.rad(15), 0, wall_hdg_rad)` (exact inverse of `PTFX_SetRot_01180580` so
@@ -17,11 +19,12 @@
 --   `MISC::_GET_APPEARANCE_OF_OUTFIT_COLLECTION` + `MISC::_HAS_OUTFIT_REQUEST_LOADED` +
 --   `INVENTORY::_APPLY_INVENTORY_ITEM_TO_PED` (0x019E4E60 -> S_APPLY_OUTFIT 0x02778520), keeping
 --   vanilla shower slot 0xA714BF1A armed so Modmee v0.42.0+bugfix8 yields cleanly on undress & re-dress.
--- - Plays verified freestanding indoor `scen_cat_stand` wash/relax scenarios via binary-verified
---   `TASK::TASK_START_SCENARIO_AT_POSITION` (radians heading facing the chrome valve, starting with
---   `stand_inwater_edgeofpool` 0x65A77D70 indoors / `prop_beachshower_wash` 0x5B1C6AD5 on beach poles)
---   with real post-start activation verification (`IS_PED_USING_ANY_SCENARIO` / `PED_HAS_USE_SCENARIO_TASK`),
---   automatic candidate fallback, and instant WASD / Left Stick walk-away cancellation.
+-- - Plays natural prop-free upright standing scenario (`stand_wait` 0xC6315488 -> fallback
+--   `stand_generic` 0x219B88D6; `prop_beachshower_wash` 0x5B1C6AD5 on beach poles) via
+--   binary-verified `TASK::TASK_START_SCENARIO_AT_POSITION` with activation check and
+--   instant WASD / Left Stick walk-away cancellation (zero leaning-on-nothing pool pose, zero hand props).
+-- - First-person & transient camera-fade resilient (`ped_hidden` exempt in FP + 0.75 s continuous
+--   debounce so Modmee editor sustained hide still exits cleanly).
 -- - Coordinates seamlessly with shower_cam_unlock.luau via vise.events ("gym_showers:state").
 
 local PromptHub = require("prompt_hub")
@@ -50,16 +53,17 @@ local MAX_WETNESS = 0.92
 local DRY_FADE_TARGET = 0.25
 
 local VALVE_ABOVE_FLOOR_M = 1.10
-local NOZZLE_ABOVE_FLOOR_M = 2.02 -- right at the chrome showerhead disc (~0.92 m above wall valve)
-local VALVE_OUT_FROM_WALL_M = 0.06
-local NOZZLE_OUT_FROM_WALL_M = 0.28
-local STAND_OUT_FROM_WALL_M = 0.48
+local NOZZLE_ABOVE_FLOOR_M = 2.065 -- visually verified dead-center on chrome rain-shower disc underside
+local VALVE_OUT_FROM_WALL_M = 0.08
+local NOZZLE_OUT_FROM_WALL_M = 0.345 -- visually verified dead-center on rain-shower disc from bare upper tiled wall
+local STAND_OUT_FROM_WALL_M = 0.56 -- directly under the 15-deg tilted downward water cone
 local WALL_SNAP_PROBE_M = 1.80
 local WALL_SNAP_MIN_DIST_M = 0.20
 local WALL_SNAP_MAX_DIST_M = 1.70
 local WALL_SNAP_FLAGS = 17 -- SCRIPT_INCLUDE_MOVER (1) | SCRIPT_INCLUDE_OBJECT (16)
 local WALL_SNAP_OPTIONS = 4 -- SCRIPT_SHAPETEST_OPTION_IGNORE_NO_COLLISION
 local MIN_NOZZLE_ABOVE_FEET_M = 1.82
+local PED_HIDDEN_GRACE_SEC = 0.75 -- ignore transient camera-close / outfit-swap invisibility; abort on sustained hide (e.g. Modmee editor)
 
 -- Outfit streaming delays & timeouts
 local UNDRESS_APPLY_DELAY_SEC = 0.05 -- ~3 frames so Modmee's shower_tick arms activity_holds_target first
@@ -94,15 +98,16 @@ local NATIVE_SHOWER_SOUNDSET_HASH = 0x106604C4 -- SoundSet containing RAIN + SHO
 local NATIVE_SHOWER_SOUND_HASH = 0xE72679D5 -- joaat("SHOWER")
 local AUDIO_LISTENER_INTERVAL_SEC = 0.10 -- 10 Hz throttled listener for fallback WAV
 
--- Verified GTA VI 1.0.2.1 freestanding (`scen_cat_stand`) empty-handed indoor wash/relax scenarios + beach prop scenario
+-- Verified GTA VI 1.0.2.1 freestanding (`scen_cat_stand`) zero-prop upright standing scenarios + beach prop scenario
+-- (zero hand props; avoids `stand_applysuntanlotion` 0x663E823F which spawns a lingering sunscreen tube prop,
+-- and avoids `stand_inwater_edgeofpool` 0x65A77D70 which awkwardly leaned arms sideways on an invisible pool edge).
 local INDOOR_SCENARIO_CANDIDATES: { number } = {
-	0x65A77D70, -- joaat("stand_inwater_edgeofpool") — empty-handed standing water/rinse idle (zero props!)
-	0x1F808E07, -- joaat("stand_mirror_oversink") — empty-handed freestanding sink/face wash motion
-	0xD9FB3C93, -- joaat("stand_stretch_arms") — empty-handed freestanding arms-up rinse/stretch fallback
+	0xC6315488, -- joaat("stand_wait") — live-proven prop-free relaxed upright standing under shower
+	0x219B88D6, -- joaat("stand_generic") — live-proven prop-free freestanding standing fallback
 }
 local OUTDOOR_BEACH_SCENARIO_CANDIDATES: { number } = {
 	0x5B1C6AD5, -- joaat("prop_beachshower_wash") — beach shower prop-bound scenario
-	0x65A77D70, -- joaat("stand_inwater_edgeofpool") — empty-handed freestanding fallback
+	0xC6315488, -- joaat("stand_wait") — prop-free upright standing fallback
 }
 local SCENARIO_VERIFY_DELAY_SEC = 0.35
 local WALK_AWAY_GRACE_SEC = 0.65
@@ -164,26 +169,34 @@ type FallbackSpot = {
 	wall_nx: number, -- unit vector pointing FROM plumbing wall INTO stall
 	wall_ny: number,
 	wall_hdg_deg: number,
+	lat_offset: number?, -- lateral shift RIGHT along wall tangent (-wall_ny, wall_nx) from center to showerhead
+	snap_bare_lat: number?, -- lateral shift for bare upper-wall SHAPETEST ray (avoids chrome rail collision)
+	head_out: number?, -- perpendicular distance from bare upper wall to showerhead spray disc center
+	head_above_floor: number?, -- exact Z height of showerhead spray disc above floor_z
 }
 
 local FALLBACK_SPOTS: { FallbackSpot } = {
-	-- NB24_GYM_2_GFA_BESPOKE (0x86CE73241F87C368, room 0xB785CAC8, floor_z=6.286): North plumbing wall Y=1737.32, inward 180 deg (0, -1), plus East wall X=1409.85, inward 90 deg (-1, 0)
-	{ id = "spot2_gym_locker_a", room_key = 0xB785CAC8, floor_z = 6.286, center_x = 1407.992, center_y = 1736.607, valve_x = 1407.992, valve_y = 1737.260, wall_nx = 0.0, wall_ny = -1.0, wall_hdg_deg = 180.0 },
-	{ id = "spot3_gym_locker_b", room_key = 0xB785CAC8, floor_z = 6.286, center_x = 1406.637, center_y = 1736.607, valve_x = 1406.637, valve_y = 1737.260, wall_nx = 0.0, wall_ny = -1.0, wall_hdg_deg = 180.0 },
-	{ id = "spot2_gym_locker_c_east", room_key = 0xB785CAC8, floor_z = 6.286, center_x = 1409.100, center_y = 1736.685, valve_x = 1409.850, valve_y = 1736.685, wall_nx = -1.0, wall_ny = 0.0, wall_hdg_deg = 90.0 },
-	-- NB05_APT_1_F1A_BESPOKE (0x6AFC58C7F2B8C16C, rooms 0xF5498857 & 0x0393A4EB, floor_z=22.060): plumbing wall along -wall_n (-0.766, +0.643) 0.60m from ceiling light center
-	{ id = "spot6_venue_shower_a", room_key = 0xF5498857, floor_z = 22.060, center_x = 1485.217, center_y = 2643.170, valve_x = 1484.757, valve_y = 2643.556, wall_nx = 0.766, wall_ny = -0.643, wall_hdg_deg = 230.0 },
-	{ id = "spot7_venue_shower_b", room_key = 0x0393A4EB, floor_z = 22.060, center_x = 1488.899, center_y = 2640.081, valve_x = 1488.439, valve_y = 2640.467, wall_nx = 0.766, wall_ny = -0.643, wall_hdg_deg = 230.0 },
-	-- NM09_GYM_1_GFA (0xB4F9D1D9D4238915, room 0x10BC07D0, floor_z=2.191): Stall pitch 1.30m along 250 deg (+0.940,-0.342).
-	-- Live-verified white-tiled showerhead plumbing wall sits +0.85m along 340 deg (+0.342,+0.940) from ceiling-light center; inward normal = 160 deg (-0.342, -0.940).
-	{ id = "spot10_spa_shower_a", room_key = 0x10BC07D0, floor_z = 2.191, center_x = -357.953, center_y = 1500.898, valve_x = -357.662, valve_y = 1501.697, wall_nx = -0.342, wall_ny = -0.940, wall_hdg_deg = 160.0 },
-	{ id = "spot11_spa_shower_b", room_key = 0x10BC07D0, floor_z = 2.191, center_x = -356.732, center_y = 1500.453, valve_x = -356.441, valve_y = 1501.252, wall_nx = -0.342, wall_ny = -0.940, wall_hdg_deg = 160.0 },
-	-- DN32C_GYM_1_GFA (0xE1EF4992A98DF4BB, rooms 0x9F506139 Jason & 0x91E0C65A Lucia, floor_z=1.971): grid axes 350/170 & 80/260
-	{ id = "spot12_club_shower_a", room_key = 0x9F506139, floor_z = 1.971, center_x = -845.160, center_y = -558.096, valve_x = -845.850, valve_y = -558.900, wall_nx = 0.174, wall_ny = 0.985, wall_hdg_deg = 350.0 },
-	{ id = "spot13_club_shower_b", room_key = 0x91E0C65A, floor_z = 1.971, center_x = -844.541, center_y = -550.772, valve_x = -844.420, valve_y = -550.150, wall_nx = -0.174, wall_ny = -0.985, wall_hdg_deg = 170.0 },
-	-- DS09_APT_1_F1A_BESPOKE (0xD2D03D3546702A73, rooms 0xA79140CB & 0xE8B17F65, floor_z=35.505): Spot #15 fixture 0x30951D502B07B4D2 @ (-1027.798, -976.455, 37.227) hdg=160
-	{ id = "spot14_penthouse_bath_a", room_key = 0xA79140CB, floor_z = 35.505, center_x = -1022.070, center_y = -972.190, valve_x = -1021.480, valve_y = -971.970, wall_nx = -0.940, wall_ny = 0.342, wall_hdg_deg = 70.0 },
-	{ id = "spot15_penthouse_shower", room_key = 0xE8B17F65, floor_z = 35.505, center_x = -1027.753, center_y = -977.535, valve_x = -1027.819, valve_y = -976.511, wall_nx = -0.342, wall_ny = -0.940, wall_hdg_deg = 160.0 },
+	-- NB24_GYM_2_GFA_BESPOKE (0x86CE73241F87C368, room 0xB785CAC8, floor_z=6.286):
+	-- Visually verified square overhead rain-showerhead is on SOUTH plumbing wall (-Y, inward normal 0 deg = +Y), dead-centered on stall X!
+	{ id = "spot2_gym_locker_a", room_key = 0xB785CAC8, floor_z = 6.286, center_x = 1407.992, center_y = 1736.607, valve_x = 1407.992, valve_y = 1735.640, wall_nx = 0.0, wall_ny = 1.0, wall_hdg_deg = 0.0, lat_offset = 0.0, head_out = 0.36, head_above_floor = 2.15 },
+	{ id = "spot3_gym_locker_b", room_key = 0xB785CAC8, floor_z = 6.286, center_x = 1406.637, center_y = 1736.607, valve_x = 1406.637, valve_y = 1735.640, wall_nx = 0.0, wall_ny = 1.0, wall_hdg_deg = 0.0, lat_offset = 0.0, head_out = 0.36, head_above_floor = 2.15 },
+	{ id = "spot2_gym_locker_c_east", room_key = 0xB785CAC8, floor_z = 6.286, center_x = 1409.100, center_y = 1736.685, valve_x = 1409.850, valve_y = 1736.685, wall_nx = -1.0, wall_ny = 0.0, wall_hdg_deg = 90.0, lat_offset = 0.0, head_out = 0.34, head_above_floor = 2.15 },
+	-- NB05_APT_1_F1A_BESPOKE (0x6AFC58C7F2B8C16C, rooms 0xF5498857 & 0x0393A4EB, floor_z=22.060):
+	-- Visually verified chrome showerhead sits on opposite tiled wall (+0.766, -0.643; inward normal 50 deg = (-0.766, +0.643)), shifted -0.55m left of ceiling light.
+	{ id = "spot6_venue_shower_a", room_key = 0xF5498857, floor_z = 22.060, center_x = 1485.217, center_y = 2643.170, valve_x = 1486.095, valve_y = 2643.151, wall_nx = -0.766, wall_ny = 0.643, wall_hdg_deg = 50.0, lat_offset = -0.55, snap_bare_lat = 0.0, head_out = 0.28, head_above_floor = 1.92 },
+	{ id = "spot7_venue_shower_b", room_key = 0x0393A4EB, floor_z = 22.060, center_x = 1488.899, center_y = 2640.081, valve_x = 1489.777, valve_y = 2640.062, wall_nx = -0.766, wall_ny = 0.643, wall_hdg_deg = 50.0, lat_offset = -0.55, snap_bare_lat = 0.0, head_out = 0.28, head_above_floor = 1.92 },
+	-- NM09_GYM_1_GFA (0xB4F9D1D9D4238915, room 0x10BC07D0, floor_z=2.191):
+	-- Laser + front/side close-up verified: bare upper tiled wall is 1.008m along 340 deg (+0.342,+0.940);
+	-- chrome rain-shower disc centers sit at lat=+0.065m (Stall A) and +0.165m (Stall B) along tangent (+0.940,-0.342),
+	-- out=0.345m from bare upper wall, z=floor_z+2.065m (snap_bare_lat=-0.25m avoids the chrome riser rail collision box!).
+	{ id = "spot10_spa_shower_a", room_key = 0x10BC07D0, floor_z = 2.191, center_x = -357.953, center_y = 1500.898, valve_x = -357.574, valve_y = 1501.748, wall_nx = -0.342, wall_ny = -0.940, wall_hdg_deg = 160.0, lat_offset = 0.065, snap_bare_lat = -0.25, head_out = 0.345, head_above_floor = 2.065 },
+	{ id = "spot11_spa_shower_b", room_key = 0x10BC07D0, floor_z = 2.191, center_x = -356.732, center_y = 1500.453, valve_x = -356.259, valve_y = 1501.269, wall_nx = -0.342, wall_ny = -0.940, wall_hdg_deg = 160.0, lat_offset = 0.165, snap_bare_lat = -0.25, head_out = 0.345, head_above_floor = 2.065 },
+	-- DN32C_GYM_1_GFA (0xE1EF4992A98DF4BB, rooms 0x9F506139 Jason & 0x91E0C65A Lucia, floor_z=1.971): visually verified showerhead +0.58m right on green-tile wall, z=+1.93m
+	{ id = "spot12_club_shower_a", room_key = 0x9F506139, floor_z = 1.971, center_x = -845.160, center_y = -558.096, valve_x = -845.890, valve_y = -558.893, wall_nx = 0.174, wall_ny = 0.985, wall_hdg_deg = 350.0, lat_offset = 0.58, snap_bare_lat = 0.0, head_out = 0.28, head_above_floor = 1.93 },
+	{ id = "spot13_club_shower_b", room_key = 0x91E0C65A, floor_z = 1.971, center_x = -844.541, center_y = -550.772, valve_x = -844.420, valve_y = -550.150, wall_nx = -0.174, wall_ny = -0.985, wall_hdg_deg = 170.0, lat_offset = 0.0, head_out = 0.28, head_above_floor = 1.93 },
+	-- DS09_APT_1_F1A_BESPOKE (0xD2D03D3546702A73, rooms 0xA79140CB & 0xE8B17F65, floor_z=35.505): visually verified showerhead -0.65m left on beige-tile wall, z=+1.90m
+	{ id = "spot14_penthouse_bath_a", room_key = 0xA79140CB, floor_z = 35.505, center_x = -1022.070, center_y = -972.190, valve_x = -1021.619, valve_y = -972.354, wall_nx = -0.940, wall_ny = 0.342, wall_hdg_deg = 70.0, lat_offset = 0.0, head_out = 0.28, head_above_floor = 1.90 },
+	{ id = "spot15_penthouse_shower", room_key = 0xE8B17F65, floor_z = 35.505, center_x = -1027.753, center_y = -977.535, valve_x = -1028.043, valve_y = -976.429, wall_nx = -0.342, wall_ny = -0.940, wall_hdg_deg = 160.0, lat_offset = -0.65, snap_bare_lat = 0.0, head_out = 0.28, head_above_floor = 1.90 },
 }
 
 local NULL_U64 = "0x0000000000000000"
@@ -286,6 +299,8 @@ local current_candidate: ShowerCandidate? = nil
 local tracked_ped: string? = nil
 local prev_health: number? = nil
 local prev_damaged_by_ped = false
+local ped_hidden_sec = 0.0
+local ped_hidden_latched = false
 local prompt_handle: any = nil
 local prompt_was_active = false
 
@@ -515,17 +530,32 @@ local function snap_valve_and_nozzle_to_wall(
 	nx: number,
 	ny: number,
 	hdg_deg: number,
-	allow_ortho_fallback: boolean?
+	allow_ortho_fallback: boolean?,
+	lat_offset: number?,
+	snap_bare_lat: number?,
+	head_out: number?,
+	head_above_floor: number?
 ): (number, number, number, number, number, number, number, number, number, number, number, boolean)
 	local valve_z = floor_z + VALVE_ABOVE_FLOOR_M
-	local nozzle_z = math.max(floor_z + NOZZLE_ABOVE_FLOOR_M, floor_z + MIN_NOZZLE_ABOVE_FEET_M)
+	local eff_head_above = if head_above_floor ~= nil then head_above_floor else NOZZLE_ABOVE_FLOOR_M
+	local eff_head_out = if head_out ~= nil then head_out else NOZZLE_OUT_FROM_WALL_M
+	local nozzle_z = math.max(floor_z + eff_head_above, floor_z + MIN_NOZZLE_ABOVE_FEET_M)
 
 	local len2 = math.sqrt(nx * nx + ny * ny)
 	local unx = if len2 > 0.01 then nx / len2 else 0.0
 	local uny = if len2 > 0.01 then ny / len2 else 1.0
+	-- Wall tangent pointing RIGHT when facing plumbing wall (-unx, -uny): cross(fwd, up) = (-uny, unx)
+	local tx = -uny
+	local ty = unx
+	local eff_lat = if lat_offset ~= nil then lat_offset else 0.0
+	local ray_lat = if snap_bare_lat ~= nil then snap_bare_lat else eff_lat
 
-	-- 1. Primary ray from open stall center directly toward configured plumbing wall (-unx, -uny).
-	local hit, hx, hy, wnx, wny, _ = cast_single_wall_ray(ped, probe_x, probe_y, valve_z, -unx, -uny)
+	-- 1. Primary ray from open stall center at showerhead height (bare upper tiled wall!) directly
+	--    toward configured plumbing wall (-unx, -uny). Using nozzle_z + snap_bare_lat avoids lower
+	--    tile ledges and chrome rail collision boxes that would otherwise push the nozzle forward.
+	local ray_sx = probe_x + tx * ray_lat
+	local ray_sy = probe_y + ty * ray_lat
+	local hit, hx, hy, wnx, wny, hit_dist = cast_single_wall_ray(ped, ray_sx, ray_sy, nozzle_z, -unx, -uny)
 
 	-- 2. For unknown dynamic props ONLY (allow_ortho_fallback == true), probe the 3 other orthogonal
 	--    wall directions if primary misses. Known FALLBACK_SPOTS disable orthogonal fallback so side
@@ -546,23 +576,33 @@ local function snap_valve_and_nozzle_to_wall(
 				wnx = awnx
 				wny = awny
 				best_dist = adist
+				hit_dist = adist
 			end
 		end
 	end
 
 	if hit then
-		local vx = hx + wnx * VALVE_OUT_FROM_WALL_M
-		local vy = hy + wny * VALVE_OUT_FROM_WALL_M
-		local nx_pos = hx + wnx * NOZZLE_OUT_FROM_WALL_M
-		local ny_pos = hy + wny * NOZZLE_OUT_FROM_WALL_M
-		local stx = hx + wnx * STAND_OUT_FROM_WALL_M
-		local sty = hy + wny * STAND_OUT_FROM_WALL_M
+		-- Project bare upper wall hit point along the hit wall's tangent onto the exact showerhead lateral line (eff_lat):
+		local wx = hx
+		local wy = hy
+		if snap_bare_lat ~= nil and math.abs(eff_lat - ray_lat) > 0.001 then
+			local wtx = -wny
+			local wty = wnx
+			wx = hx + wtx * (eff_lat - ray_lat)
+			wy = hy + wty * (eff_lat - ray_lat)
+		end
+		local vx = wx + wnx * VALVE_OUT_FROM_WALL_M
+		local vy = wy + wny * VALVE_OUT_FROM_WALL_M
+		local nx_pos = wx + wnx * eff_head_out
+		local ny_pos = wy + wny * eff_head_out
+		local stx = wx + wnx * STAND_OUT_FROM_WALL_M
+		local sty = wy + wny * STAND_OUT_FROM_WALL_M
 		local wdeg = gta_hdg_deg_from_dir(wnx, wny)
 		return vx, vy, valve_z, nx_pos, ny_pos, nozzle_z, stx, sty, wnx, wny, wdeg, true
 	end
 
-	local fallback_nx = default_vx + unx * (NOZZLE_OUT_FROM_WALL_M - VALVE_OUT_FROM_WALL_M)
-	local fallback_ny = default_vy + uny * (NOZZLE_OUT_FROM_WALL_M - VALVE_OUT_FROM_WALL_M)
+	local fallback_nx = default_vx + unx * (eff_head_out - VALVE_OUT_FROM_WALL_M)
+	local fallback_ny = default_vy + uny * (eff_head_out - VALVE_OUT_FROM_WALL_M)
 	local fallback_stx = default_vx + unx * (STAND_OUT_FROM_WALL_M - VALVE_OUT_FROM_WALL_M)
 	local fallback_sty = default_vy + uny * (STAND_OUT_FROM_WALL_M - VALVE_OUT_FROM_WALL_M)
 	return default_vx, default_vy, valve_z, fallback_nx, fallback_ny, nozzle_z, fallback_stx, fallback_sty, unx, uny, hdg_deg, false
@@ -1014,7 +1054,7 @@ local function tick_pending_undress(ped: string)
 	end
 end
 
-local function restore_saved_outfit(allow_natives: boolean, force_drop: boolean)
+local function restore_saved_outfit(allow_natives: boolean, force_drop: boolean, defer_apply: boolean?)
 	local who = saved_outfit_who
 	local prev_hash = saved_outfit_hash
 	local sc = saved_outfit_coll
@@ -1051,7 +1091,9 @@ local function restore_saved_outfit(allow_natives: boolean, force_drop: boolean)
 		restore_release_at = 0.0
 		restore_deadline = elapsed_sec + RESTORE_LOAD_TIMEOUT_SEC
 		restore_hard_deadline = elapsed_sec + RESTORE_HARD_CEILING_SEC
-		finalize_pending_restore(true, force_drop, nil)
+		if defer_apply ~= true then
+			finalize_pending_restore(true, force_drop, nil)
+		end
 		return
 	end
 
@@ -1175,7 +1217,7 @@ local function is_ped_in_active_scenario(ped: string): boolean
 	return ok_t and has_task == true
 end
 
-local function stop_shower_animation(allow_natives: boolean, hard_abort: boolean)
+local function stop_shower_animation(allow_natives: boolean, _hard_abort: boolean)
 	local was_launched = scenario_launched
 	scenario_launched = false
 	scenario_confirmed = false
@@ -1184,11 +1226,11 @@ local function stop_shower_animation(allow_natives: boolean, hard_abort: boolean
 	scenario_launch_sec = 0.0
 	scenario_first_launch_sec = 0.0
 	if allow_natives and was_launched and is_ped_alive(tracked_ped) then
-		if hard_abort then
-			safe_call("TASK::CLEAR_PED_TASKS_IMMEDIATELY", "h,b,b->", tracked_ped, false, true)
-		else
-			safe_call("TASK::CLEAR_PED_TASKS", "h,b->", tracked_ped, true)
-		end
+		-- Binary-verified 1.0.2.1 (0x044BD5C0 -> 0x01C976C0): arg2=false avoids physics/ragdoll reset,
+		-- arg3=true forces immediate full task stop (0x009C4A90 + event 0x9072A713 + 0x01C97AE0).
+		-- Follow with null-safe TASK::CLEAR_PED_SECONDARY_TASK (0x044BD4D0 -> 0x044F75D0) so no secondary anim/prop lingers.
+		safe_call("TASK::CLEAR_PED_TASKS_IMMEDIATELY", "h,b,b->", tracked_ped, false, true)
+		safe_call("TASK::CLEAR_PED_SECONDARY_TASK", "h->", tracked_ped)
 	end
 end
 
@@ -1282,8 +1324,9 @@ local function stop_shower(reason: string?, allow_natives: boolean, hard_abort: 
 	stop_audio(allow_natives)
 	stop_shower_animation(allow_natives, is_hard)
 	-- MUST-FIX C3: Only force-drop deferred restore on unload (or when natives are disallowed);
-	-- on damage/combat/death/cutscene/mission/arrest, keep restore_pending alive so ped re-dresses cleanly!
-	restore_saved_outfit(allow_natives, drop_restore)
+	-- on damage/combat/death/cutscene/mission/arrest/ped_hidden, keep restore_pending alive so ped re-dresses cleanly!
+	-- When ped is hidden (e.g. Modmee Character Editor open), defer INVENTORY::_APPLY_INVENTORY_ITEM_TO_PED until visible again.
+	restore_saved_outfit(allow_natives, drop_restore, reason == "ped_hidden")
 	active = false
 	next_heartbeat_sec = 0.0
 	prev_damaged_by_ped = false
@@ -1329,6 +1372,7 @@ local function destroy_scan_resources(vol: number, itemset: number)
 end
 
 local function scan_nearest_shower(ped: string, px: number, py: number, pz: number, interior_id: number, room_key: number): ShowerCandidate?
+	local best_beach_pole: ShowerCandidate? = nil
 	local best_primary_direct: ShowerCandidate? = nil
 	local best_primary_clutter: ShowerCandidate? = nil
 	local best_secondary: ShowerCandidate? = nil
@@ -1445,7 +1489,11 @@ local function scan_nearest_shower(ped: string, px: number, py: number, pz: numb
 											snap_hit = snapped,
 											is_beach_pole = p_info.is_beach_pole == true,
 										}
-										if p_info.needs_clutter == true then
+										if p_info.is_beach_pole == true then
+											if best_beach_pole == nil or vd2 < (best_beach_pole :: ShowerCandidate).dist_2d then
+												best_beach_pole = cand
+											end
+										elseif p_info.needs_clutter == true then
 											if best_primary_clutter == nil or vd2 < (best_primary_clutter :: ShowerCandidate).dist_2d then
 												best_primary_clutter = cand
 											end
@@ -1505,19 +1553,19 @@ local function scan_nearest_shower(ped: string, px: number, py: number, pz: numb
 		log_warn("scan_nearest_shower error: " .. tostring(scan_err))
 	end
 
-	-- Tier 1: dedicated shower props within tight PROMPT_RANGE_M (0.85 m) of the valve.
-	if best_primary_direct ~= nil and (best_primary_direct :: ShowerCandidate).dist_2d <= PROMPT_RANGE_M then
-		return best_primary_direct
-	end
-	if bath_clutter_near and best_primary_clutter ~= nil and (best_primary_clutter :: ShowerCandidate).dist_2d <= PROMPT_RANGE_M then
-		return best_primary_clutter
+	-- Tier 1 (outdoor): dedicated beach shower poles within tight PROMPT_RANGE_M (0.95 m).
+	if best_beach_pole ~= nil and (best_beach_pole :: ShowerCandidate).dist_2d <= PROMPT_RANGE_M then
+		return best_beach_pole
 	end
 
-	-- Tier 2: verified captured gym/spa/club/penthouse stalls with stall-center SHAPETEST wall-snap.
+	-- Tier 2 (calibrated interiors): evaluate room_key-matched FALLBACK_SPOTS BEFORE generic indoor
+	-- PRIMARY_SHOWER_PROPS so indoor fixture props never shadow our visually calibrated interior offsets.
+	local best_fb_room: ShowerCandidate? = nil
+	local best_fb_clutter: ShowerCandidate? = nil
 	if interior_id ~= 0 then
-		local best_fb: ShowerCandidate? = nil
 		for _, fb in ipairs(FALLBACK_SPOTS) do
-			if fb.room_key == nil or fb.room_key == room_key or bath_clutter_near then
+			local exact_room = (fb.room_key ~= nil and fb.room_key == room_key)
+			if exact_room or fb.room_key == nil or bath_clutter_near then
 				local dz = math.abs((pz - 1.0) - fb.floor_z)
 				local dx_c = px - fb.center_x
 				local dy_c = py - fb.center_y
@@ -1529,38 +1577,58 @@ local function scan_nearest_shower(ped: string, px: number, py: number, pz: numb
 					-- MUST-FIX C4: FALLBACK_SPOTS have known plumbing wall normals — disable 90-degree
 					-- orthogonal fallback rays so side divider walls/glass doors 0.65m away never hijack the snap.
 					local vx, vy, vz, hx, hy, hz, stx, sty, fnx, fny, fdeg, snapped = snap_valve_and_nozzle_to_wall(
-						ped, fb.center_x, fb.center_y, fb.floor_z, fb.valve_x, fb.valve_y, fb.wall_nx, fb.wall_ny, fb.wall_hdg_deg, false
+						ped, fb.center_x, fb.center_y, fb.floor_z, fb.valve_x, fb.valve_y, fb.wall_nx, fb.wall_ny, fb.wall_hdg_deg, false,
+						fb.lat_offset, fb.snap_bare_lat, fb.head_out, fb.head_above_floor
 					)
 					local vd2 = math.sqrt((vx - px) * (vx - px) + (vy - py) * (vy - py))
 					if vd2 <= PROMPT_RANGE_M then
-						if best_fb == nil or vd2 < (best_fb :: ShowerCandidate).dist_2d then
-							best_fb = {
-								id = fb.id,
-								valve_x = vx,
-								valve_y = vy,
-								valve_z = vz,
-								head_x = hx,
-								head_y = hy,
-								head_z = hz,
-								stand_x = stx,
-								stand_y = sty,
-								floor_z = fb.floor_z,
-								wall_nx = fnx,
-								wall_ny = fny,
-								wall_hdg_deg = fdeg,
-								dist_2d = vd2,
-								source = fb.id,
-								snap_hit = snapped,
-								is_beach_pole = false,
-							}
+						local cand: ShowerCandidate = {
+							id = fb.id,
+							valve_x = vx,
+							valve_y = vy,
+							valve_z = vz,
+							head_x = hx,
+							head_y = hy,
+							head_z = hz,
+							stand_x = stx,
+							stand_y = sty,
+							floor_z = fb.floor_z,
+							wall_nx = fnx,
+							wall_ny = fny,
+							wall_hdg_deg = fdeg,
+							dist_2d = vd2,
+							source = fb.id,
+							snap_hit = snapped,
+							is_beach_pole = false,
+						}
+						if exact_room then
+							if best_fb_room == nil or vd2 < (best_fb_room :: ShowerCandidate).dist_2d then
+								best_fb_room = cand
+							end
+						else
+							if best_fb_clutter == nil or vd2 < (best_fb_clutter :: ShowerCandidate).dist_2d then
+								best_fb_clutter = cand
+							end
 						end
 					end
 				end
 			end
 		end
-		if best_fb ~= nil then
-			return best_fb
+		if best_fb_room ~= nil then
+			return best_fb_room
 		end
+	end
+
+	-- Tier 3 (generic indoor props): dedicated indoor shower props within tight PROMPT_RANGE_M (0.95 m) of the valve.
+	if best_primary_direct ~= nil and (best_primary_direct :: ShowerCandidate).dist_2d <= PROMPT_RANGE_M then
+		return best_primary_direct
+	end
+	if bath_clutter_near and best_primary_clutter ~= nil and (best_primary_clutter :: ShowerCandidate).dist_2d <= PROMPT_RANGE_M then
+		return best_primary_clutter
+	end
+
+	if best_fb_clutter ~= nil then
+		return best_fb_clutter
 	end
 
 	if bath_clutter_near and best_secondary ~= nil and (best_secondary :: ShowerCandidate).dist_2d <= PROMPT_RANGE_M then
@@ -1670,7 +1738,7 @@ local function reset_tracking(reason: string?, allow_natives: boolean, drop_rest
 	stop_shower(reason, allow_natives, true, force_drop)
 	if force_drop or not allow_natives then
 		finalize_pending_restore(allow_natives, true, nil)
-	elseif restore_pending and restore_applied then
+	elseif restore_pending and restore_applied and reason ~= "ped_hidden" then
 		-- Phase-2 cleanup (S_APPLY_OUTFIT already succeeded; wait 80ms settle then release sc & restore prev_hash)
 		finalize_pending_restore(true, false, nil)
 	end
@@ -1678,6 +1746,10 @@ local function reset_tracking(reason: string?, allow_natives: boolean, drop_rest
 	tracked_ped = nil
 	prev_health = nil
 	prev_damaged_by_ped = false
+	if reason ~= "ped_hidden" and reason ~= "ped_changed" then
+		ped_hidden_sec = 0.0
+		ped_hidden_latched = false
+	end
 	next_scan_sec = elapsed_sec + SCAN_INTERVAL_SEC
 end
 
@@ -1776,6 +1848,8 @@ local function tick(dt: number)
 		return
 	end
 
+	-- Binary-verified 1.0.2.1 (0x03E8BB00 -> ResolvePedHandle 0x0526E340 -> 0x020A0A80):
+	-- PLAYER::IS_PLAYER_BEING_ARRESTED takes a 16-byte CPed handle ("h,b->b"), NOT i32 player_idx!
 	local ok_arr, arrested = safe_call("PLAYER::IS_PLAYER_BEING_ARRESTED", "h,b->b", ped, true)
 	if ok_arr and arrested == true then
 		reset_tracking("arrested", true, false)
@@ -1783,11 +1857,42 @@ local function tick(dt: number)
 		return
 	end
 
+	-- First-person camera & transient camera-close/outfit-swap fades can briefly clear IS_ENTITY_VISIBLE.
+	-- Exempt first-person camera completely, and require continuous non-FP invisibility >= PED_HIDDEN_GRACE_SEC
+	-- before aborting ONCE and latching hidden (no 0.75 s sawtooth reset loop while Modmee Character Editor is open).
 	local ok_vis, visible = safe_call("ENTITY::IS_ENTITY_VISIBLE", "h->b", ped)
-	if not ok_vis or visible ~= true then
-		reset_tracking("ped_hidden", true, false)
+	local ped_transient_hidden = false
+	if not ok_vis then
+		if not ped_hidden_latched then
+			ped_hidden_sec = PED_HIDDEN_GRACE_SEC
+			ped_hidden_latched = true
+			reset_tracking("ped_hidden", true, false)
+		end
 		tick_prompt_hub(step_dt)
 		return
+	elseif visible ~= true then
+		local ok_fp, fp_active = safe_call("CAMERA::IS_FIRST_PERSON_CAMERA_ACTIVE", "b,b,b->b", true, true, true)
+		if ok_fp and fp_active == true then
+			ped_hidden_sec = 0.0
+			ped_hidden_latched = false
+		else
+			if ped_hidden_latched then
+				tick_prompt_hub(step_dt)
+				return
+			end
+			ped_hidden_sec += step_dt
+			if ped_hidden_sec >= PED_HIDDEN_GRACE_SEC then
+				ped_hidden_sec = PED_HIDDEN_GRACE_SEC
+				ped_hidden_latched = true
+				reset_tracking("ped_hidden", true, false)
+				tick_prompt_hub(step_dt)
+				return
+			end
+			ped_transient_hidden = true
+		end
+	else
+		ped_hidden_sec = 0.0
+		ped_hidden_latched = false
 	end
 
 	local ok_veh, in_veh = safe_call("PED::IS_PED_IN_ANY_VEHICLE", "h,b,b,b->b", ped, false, false, false)
@@ -1825,7 +1930,8 @@ local function tick(dt: number)
 	end
 
 	-- Finalize any deferred re-dress waiting for saved_coll to finish streaming / settling
-	if restore_pending then
+	-- (never run on top of a transiently hidden ped or open Modmee Character Editor).
+	if restore_pending and not ped_transient_hidden then
 		finalize_pending_restore(true, false, player_idx)
 	end
 
@@ -1881,7 +1987,7 @@ local function tick(dt: number)
 				end
 			end
 		end
-	elseif elapsed_sec >= next_scan_sec then
+	elseif not ped_transient_hidden and elapsed_sec >= next_scan_sec then
 		-- 3. Throttled nearby fixture scan when idle so PromptHub activates cleanly right at the wall valve.
 		next_scan_sec = elapsed_sec + SCAN_INTERVAL_SEC
 		local ok_hp, hp_raw = safe_call("ENTITY::GET_ENTITY_HEALTH", "h->i32", ped)
@@ -1901,7 +2007,7 @@ local function tick(dt: number)
 	tick_prompt_hub(step_dt)
 end
 
-log_info("loaded v3.1.0 (stall-center 4-ray wall-snap + downward radians PTFX + real S_APPLY_OUTFIT undress/re-dress + verified indoor scen_cat_stand wash)")
+log_info("loaded v3.2.0 (dead-center chrome showerhead snap across 5 interiors + downward radians PTFX + real S_APPLY_OUTFIT undress/re-dress + upright standing wash + FP/fade-safe)")
 
 vise.on_tick(function(dt: number)
 	local ok, err = pcall(tick, dt)

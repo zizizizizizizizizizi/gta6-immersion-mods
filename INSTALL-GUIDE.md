@@ -47,7 +47,7 @@ Optional flags:
   - `custom_radio` (`v2.2.0`): `bin\plugins\CustomRadio.asi`, `bin\plugins\CustomRadio.ini`, `vise-mods\custom-radio\README.txt` (+ creates 25 empty `vise-mods\custom-radio\stations\<station>\` folders without touching existing music). See [`CUSTOM-RADIO-RECOMMENDED-SONGS.md`](CUSTOM-RADIO-RECOMMENDED-SONGS.md).
   - `world_seating` (`v1.2.0`): `bin\scripts\world_seating.luau` *(requires `vise-luau.asi` + `bin\scripts\lib\prompt_hub.luau`; optional synergy with `motel_sleep`)*.
   - `motel_sleep` (`v1.1.0`): `bin\scripts\motel_sleep.luau` *(requires `vise-luau.asi` + `bin\scripts\lib\prompt_hub.luau`; optional synergy with `world_seating`)*.
-  - `gym_showers` (`v3.1.0`): `bin\scripts\gym_showers.luau`, `bin\scripts\gym_showers\shower_loop.wav` *(requires `vise-luau.asi` + `bin\scripts\lib\prompt_hub.luau`; optional synergy with `shower_cam_unlock`)*.
+  - `gym_showers` (`v3.2.0`): `bin\scripts\gym_showers.luau`, `bin\scripts\gym_showers\shower_loop.wav` *(requires `vise-luau.asi` + `bin\scripts\lib\prompt_hub.luau`; optional synergy with `shower_cam_unlock`)*.
   - `unlock_bathrooms` (`v1.2.0`): `bin\scripts\unlock_bathrooms.luau` *(requires `vise-luau.asi`)*.
   - `partner_hurry` (`v1.3.0`): `bin\scripts\partner_hurry.luau` *(requires `vise-luau.asi`)*.
   - `auto_jacket` (`v1.1.1`): `bin\plugins\AutoJacket.asi`, `bin\plugins\AutoJacket.ini` *(starts ON, no hotkey by default)*.
@@ -59,7 +59,7 @@ Optional flags:
 - **Camera & Photo Mode:**
   - `cutscene_photo_cam` (`v2.5.0`): `bin\plugins\CutscenePhotoCam.asi`, `bin\plugins\CutscenePhotoCam.ini` *(calm `1.2 m/s` default; live toggle `End`, starts ON)*.
   - `aggressive_drive_cam` (`v1.2.0`): `bin\plugins\AggressiveDriveCam.asi`, `bin\plugins\AggressiveDriveCam.ini`.
-  - `shower_cam_unlock` (`v4.3.0`): `bin\scripts\shower_cam_unlock.luau` *(requires `vise-luau.asi`; auto-syncs with `gym_showers`)*.
+  - `shower_cam_unlock` (`v4.4.0`): `bin\scripts\shower_cam_unlock.luau` *(requires `vise-luau.asi`; auto-syncs with `gym_showers`)*.
 - **UI & Quality of Life:**
   - `snappy_menus` (`v2.4.0`): `bin\plugins\SnappyMenus.asi`, `bin\plugins\SnappyMenus.ini` *(live toggle `PageDown`, starts ON)*.
   - `better_atm` (`v3.1.0`): `bin\plugins\BetterAtm.asi`, `bin\plugins\BetterAtm.ini` *(flat `$500` step, constant hold speed)*.
