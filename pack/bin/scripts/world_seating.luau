@@ -61,6 +61,7 @@ local EXCLUDED_MODELS: { [string]: boolean } = {
 	["0X1B97E07448C99A4D"] = true, -- player-attached prop (#10-#15) -- vise-validate: model-hash
 	["0X8D28A90E1DA5D260"] = true, -- player-attached prop (#10-#15) -- vise-validate: model-hash
 	["0XAF1C624C4834319E"] = true, -- Lucia-attached prop (#13) -- vise-validate: model-hash
+	["0X47EB11BF1CAE33B6"] = true, -- Lucia-attached prop (IS_ENTITY_ATTACHED=1, Marbles #13-#15) -- vise-validate: model-hash
 }
 
 type KindSpec = {
@@ -72,6 +73,8 @@ type KindSpec = {
 	seat_z: number,
 	yaw_offset: number,
 	nap_eligible: boolean,
+	enter_anim: boolean?,
+	teleport_seat: boolean?,
 }
 
 -- RAGE furniture local +Y aligns with heading (behind the sitter on standard chairs);
@@ -131,6 +134,133 @@ local KIND_SPECS: { [string]: KindSpec } = {
 		seat_z = 0.42,
 		yaw_offset = math.pi,
 		nap_eligible = true,
+	},
+	booth = {
+		scenario = "sit_bench",
+		prompt = "Sit",
+		seats_x = { 0.0 },
+		seat_y = 0.0,
+		seat_z = 0.48,
+		yaw_offset = 0.0,
+		nap_eligible = false,
+		enter_anim = false,
+		teleport_seat = true,
+	},
+}
+
+-- Verified MLO-baked static interior booths (not runtime prop entities) keyed strictly by
+-- room_key + calibrated floor_z and seat coordinates/headings (zero false triggers elsewhere).
+-- Marbles fast-food diner: interior_name_hash=0x87604F9A30CFC0A2, room_key=0x5A566661, floor_z=10.065.
+-- All 8 Marbles booths (North wall n1..n4, South wall s1..s2, Center-south island c1..c2) are
+-- East-West double-sided red vinyl booths with two facing benches across each table (±0.72 m along
+-- wall axis 265.3 deg / 85.3 deg), paired for face-to-face Partner Auto-Sit.
+type BoothSeatDef = {
+	x: number,
+	y: number,
+	hdg_deg: number,
+	slot_id: number,
+}
+type KnownBoothSpot = {
+	id: string,
+	room_key: number,
+	floor_z: number,
+	cx: number,
+	cy: number,
+	seats: { BoothSeatDef },
+}
+
+local MARBLES_ROOM_KEY = 0x5A566661
+local KNOWN_BOOTH_SPOTS: { KnownBoothSpot } = {
+	-- North wall red vinyl booths (table centers verified via overhead lamp 0XCF5549D4942AFFCA + tabletop trays)
+	{
+		id = "marbles_booth_n1", -- Spot #13
+		room_key = MARBLES_ROOM_KEY,
+		floor_z = 10.065,
+		cx = -4415.656,
+		cy = 248.410,
+		seats = {
+			{ x = -4416.38, y = 248.32, hdg_deg = 265.3, slot_id = -0.72 },
+			{ x = -4414.95, y = 248.20, hdg_deg = 85.3, slot_id = 0.72 },
+		},
+	},
+	{
+		id = "marbles_booth_n2", -- Spot #14
+		room_key = MARBLES_ROOM_KEY,
+		floor_z = 10.065,
+		cx = -4413.468,
+		cy = 248.230,
+		seats = {
+			{ x = -4414.19, y = 248.14, hdg_deg = 265.3, slot_id = -0.72 },
+			{ x = -4412.76, y = 248.02, hdg_deg = 85.3, slot_id = 0.72 },
+		},
+	},
+	{
+		id = "marbles_booth_n3",
+		room_key = MARBLES_ROOM_KEY,
+		floor_z = 10.065,
+		cx = -4411.260,
+		cy = 248.048,
+		seats = {
+			{ x = -4411.98, y = 247.96, hdg_deg = 265.3, slot_id = -0.72 },
+			{ x = -4410.55, y = 247.84, hdg_deg = 85.3, slot_id = 0.72 },
+		},
+	},
+	{
+		id = "marbles_booth_n4",
+		room_key = MARBLES_ROOM_KEY,
+		floor_z = 10.065,
+		cx = -4409.066,
+		cy = 247.868,
+		seats = {
+			{ x = -4409.79, y = 247.78, hdg_deg = 265.3, slot_id = -0.72 },
+			{ x = -4408.36, y = 247.66, hdg_deg = 85.3, slot_id = 0.72 },
+		},
+	},
+	-- South wall red vinyl booths (table centers verified via overhead pendant 0X0C686280B006F6B0)
+	{
+		id = "marbles_booth_s1",
+		room_key = MARBLES_ROOM_KEY,
+		floor_z = 10.065,
+		cx = -4412.349,
+		cy = 234.794,
+		seats = {
+			{ x = -4413.05, y = 235.00, hdg_deg = 265.3, slot_id = -0.72 },
+			{ x = -4411.62, y = 234.88, hdg_deg = 85.3, slot_id = 0.72 },
+		},
+	},
+	{
+		id = "marbles_booth_s2",
+		room_key = MARBLES_ROOM_KEY,
+		floor_z = 10.065,
+		cx = -4410.155,
+		cy = 234.613,
+		seats = {
+			{ x = -4410.86, y = 234.82, hdg_deg = 265.3, slot_id = -0.72 },
+			{ x = -4409.43, y = 234.70, hdg_deg = 85.3, slot_id = 0.72 },
+		},
+	},
+	-- Center-south island red vinyl booths backed by blue divider wall (Spot #15 & sibling)
+	{
+		id = "marbles_booth_c1", -- Spot #15
+		room_key = MARBLES_ROOM_KEY,
+		floor_z = 10.065,
+		cx = -4415.750,
+		cy = 243.350,
+		seats = {
+			{ x = -4416.47, y = 243.26, hdg_deg = 265.3, slot_id = -0.72 },
+			{ x = -4415.04, y = 243.14, hdg_deg = 85.3, slot_id = 0.72 },
+		},
+	},
+	{
+		id = "marbles_booth_c2",
+		room_key = MARBLES_ROOM_KEY,
+		floor_z = 10.065,
+		cx = -4413.550,
+		cy = 243.170,
+		seats = {
+			{ x = -4414.27, y = 243.08, hdg_deg = 265.3, slot_id = -0.72 },
+			{ x = -4412.84, y = 242.96, hdg_deg = 85.3, slot_id = 0.72 },
+		},
 	},
 }
 
@@ -849,13 +979,39 @@ local function is_seat_occupied_by_peds(sx: number, sy: number, sz: number, bloc
 	return false
 end
 
+local function collect_nearby_known_booths(ped: string, px: number, py: number, pz: number): { KnownBoothSpot }
+	local near: { KnownBoothSpot } = {}
+	for _, spot in ipairs(KNOWN_BOOTH_SPOTS) do
+		local dx = spot.cx - px
+		local dy = spot.cy - py
+		if (dx * dx + dy * dy) <= ((SCAN_RADIUS_M + 2.0) * (SCAN_RADIUS_M + 2.0)) and math.abs(pz - spot.floor_z) <= 2.2 then
+			table.insert(near, spot)
+		end
+	end
+	if #near == 0 then
+		return near
+	end
+
+	local ok_int, iid_raw = safe_call("INTERIOR::GET_INTERIOR_FROM_ENTITY", "h->i32", ped)
+	if not ok_int or not is_finite_number(iid_raw) or math.floor(iid_raw :: number) == 0 then
+		return {}
+	end
+	local ok_rm, rkey_raw = safe_call("INTERIOR::GET_ROOM_KEY_FROM_ENTITY", "h->u32", ped)
+	if not ok_rm or not is_finite_number(rkey_raw) then
+		return {}
+	end
+	local cur_room = math.floor(rkey_raw :: number)
+	local matched: { KnownBoothSpot } = {}
+	for _, spot in ipairs(near) do
+		if cur_room == spot.room_key then
+			table.insert(matched, spot)
+		end
+	end
+	return matched
+end
+
 local function scan_seats(ped: string, px: number, py: number, pz: number)
 	local objs = scan_volume_entities(px, py, pz, SCAN_RADIUS_M, ENTITY_TYPE_OBJECT)
-	if #objs == 0 then
-		current_seat = nil
-		partner_seat_candidate = nil
-		return
-	end
 
 	-- Filter candidate furniture objects first before spending a second volume scan on nearby peds.
 	local matching: { { obj: string, def: PropDef, spec: KindSpec } } = {}
@@ -881,7 +1037,8 @@ local function scan_seats(ped: string, px: number, py: number, pz: number)
 		end
 	end
 
-	if #matching == 0 then
+	local known_booths = collect_nearby_known_booths(ped, px, py, pz)
+	if #matching == 0 and #known_booths == 0 then
 		current_seat = nil
 		partner_seat_candidate = nil
 		return
@@ -922,6 +1079,36 @@ local function scan_seats(ped: string, px: number, py: number, pz: number)
 						local_x = lx,
 						dist = d2,
 						nap_eligible = spec.nap_eligible,
+					})
+				end
+			end
+		end
+	end
+
+	local booth_spec = KIND_SPECS.booth
+	if booth_spec ~= nil then
+		for _, spot in ipairs(known_booths) do
+			local group_key = "booth:" .. spot.id
+			local sz = spot.floor_z + booth_spec.seat_z
+			for _, bs in ipairs(spot.seats) do
+				local sx = bs.x
+				local sy = bs.y
+				local sit_hdg = normalize_rad(math.rad(bs.hdg_deg))
+				local dx = sx - px
+				local dy = sy - py
+				local d2 = math.sqrt(dx * dx + dy * dy)
+				if not is_seat_occupied_by_peds(sx, sy, sz, blocking_peds) and seat_has_torso_clearance(ZERO_HANDLE, ped, sx, sy, sz, sit_hdg) then
+					table.insert(all_slots, {
+						ent = group_key,
+						kind = "booth",
+						model_name = spot.id,
+						x = sx,
+						y = sy,
+						z = sz,
+						heading_rad = sit_hdg,
+						local_x = bs.slot_id,
+						dist = d2,
+						nap_eligible = booth_spec.nap_eligible,
 					})
 				end
 			end
@@ -995,6 +1182,8 @@ local function try_seat_partner(player_seat: SeatSlot)
 		return
 	end
 	local scen_name = if ps.ent == player_seat.ent and spec.partner_scenario ~= nil then (spec.partner_scenario :: string) else spec.scenario
+	local use_enter_anim = if spec.enter_anim ~= nil then (spec.enter_anim :: boolean) else true
+	local use_teleport = if spec.teleport_seat ~= nil then (spec.teleport_seat :: boolean) else false
 	local ok_st = safe_call(
 		"TASK::TASK_START_SCENARIO_AT_POSITION",
 		"h,u32,v3,f32,i32,b,b,i32,f32,b->",
@@ -1005,8 +1194,8 @@ local function try_seat_partner(player_seat: SeatSlot)
 		ps.z,
 		ps.heading_rad,
 		-1,
-		true,
-		false,
+		use_enter_anim,
+		use_teleport,
 		0,
 		0.0,
 		false
@@ -1022,6 +1211,8 @@ local function start_seating(seat: SeatSlot, ped: string)
 	if spec == nil then
 		return
 	end
+	local use_enter_anim = if spec.enter_anim ~= nil then (spec.enter_anim :: boolean) else true
+	local use_teleport = if spec.teleport_seat ~= nil then (spec.teleport_seat :: boolean) else false
 	local ok_st = safe_call(
 		"TASK::TASK_START_SCENARIO_AT_POSITION",
 		"h,u32,v3,f32,i32,b,b,i32,f32,b->",
@@ -1032,8 +1223,8 @@ local function start_seating(seat: SeatSlot, ped: string)
 		seat.z,
 		seat.heading_rad,
 		-1,
-		true,
-		false,
+		use_enter_anim,
+		use_teleport,
 		0,
 		0.0,
 		false

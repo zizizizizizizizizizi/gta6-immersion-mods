@@ -58,7 +58,7 @@
 namespace {
 
 constexpr const char* kPluginName    = "AggressiveDriveCam";
-constexpr const char* kPluginVersion = "1.5.0";
+constexpr const char* kPluginVersion = "1.6.0";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 // Verified GTA VI 1.0.2.1 (game_scarlett_master.exe) PE identity.
@@ -83,6 +83,12 @@ constexpr uint64_t kRvaControlGetEntry          = 0x0501BDA0ull; // void(void* t
 constexpr uint64_t kRvaControlGetInput          = 0x0501BC50ull; // void*(void* entry)
 constexpr uint64_t kRvaControlReadAxis          = 0x04DB8640ull; // float(void* input, i32 idx, u32 flags)
 constexpr uint64_t kRvaGlobalInputFlags         = 0x0A9B3F50ull; // uint32_t global CControl read flags
+// Verified CVehicle / CVehicleControl throttle helpers (1.0.2.1, from VEHICLE::_GET_VEHICLE_STEERING_ANGLE 0x04AAA740
+// and CVehicleControl::GetThrottle 0x04EC2D60 channel hash 0xEA0151DC).
+constexpr uint64_t kRvaResolveVehicle           = 0x00D35050ull; // void*(const vise::NativeHandle* h)
+constexpr uint64_t kRvaGetVehicleControl        = 0x04EC2D10ull; // void*(uint32_t vehPoolId)
+constexpr uint64_t kRvaGetVehicleThrottle       = 0x04EC2D60ull; // float(void* vehControl)
+constexpr size_t   kOffVehiclePoolId            = 0x009Cu;       // uint32_t [CVehicle + 0x9C]
 
 // Verified AutoCenterHelper struct offsets (1.0.2.1, from 0x0585D4E0 / 0x00B69A10 / 0x00B69E10).
 constexpr size_t kOffHelperProfileCount   = 0x000Cu; // uint32_t
@@ -155,10 +161,22 @@ constexpr float kMinManualDelaySecBound  = 0.15f;
 constexpr float kMaxManualDelaySecBound  = 5.00f;
 constexpr float kMinManualDeadzoneBound  = 0.00f;
 constexpr float kMaxManualDeadzoneBound  = 0.45f;
+constexpr float kMinCoastBoostScale      = 0.00f;
+constexpr float kMaxCoastBoostScale      = 1.00f;
+constexpr float kMinThrottleAttackTau    = 0.01f;
+constexpr float kMaxThrottleAttackTau    = 1.00f;
+constexpr float kMinThrottleReleaseTau   = 0.05f;
+constexpr float kMaxThrottleReleaseTau   = 3.00f;
+constexpr float kMinLaunchSpeedBound     = 0.05f;
+constexpr float kMaxLaunchSpeedBound     = 10.00f;
+constexpr float kMinSteerWakeRadBound    = 0.03f;
+constexpr float kMaxSteerWakeRadBound    = 1.00f;
+constexpr float kMinYawRateWakeBound     = 0.05f;
+constexpr float kMaxYawRateWakeBound     = 2.00f;
 constexpr float kMinPitchMultBound       = 0.50f;
 constexpr float kMaxPitchMultBound       = 2.00f;
 constexpr float kReverseThresholdMps     = -0.35f;
-constexpr float kCornerTurnWakeRad       = 0.35f; // ~20 deg heading divergence wakes post-look recovery promptly
+constexpr float kGasActiveThreshold      = 0.08f;
 
 // Exact prologues verified against 1.0.2.1 game_scarlett_master.exe.
 constexpr std::array<uint8_t, 16> kSigUpdateSuppression = {
@@ -202,6 +220,18 @@ constexpr std::array<uint8_t, 12> kSigControlGetInput = {
 constexpr std::array<uint8_t, 12> kSigControlReadAxis = {
     0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCF, 0x44, 0x89, 0xC6
 };
+constexpr std::array<uint8_t, 16> kSigResolveVehicle = {
+    0x56, 0x48, 0x83, 0xEC, 0x20, 0xE8, 0x76, 0x22,
+    0x70, 0xFF, 0x48, 0x85, 0xC0, 0x74, 0x1E, 0x48
+};
+constexpr std::array<uint8_t, 16> kSigGetVehicleControl = {
+    0x89, 0xC8, 0x25, 0x00, 0x00, 0x3E, 0x00, 0x3D,
+    0x00, 0x00, 0x04, 0x00, 0x75, 0x3A, 0x81, 0xE1
+};
+constexpr std::array<uint8_t, 16> kSigGetVehicleThrottle = {
+    0x48, 0x83, 0xEC, 0x28, 0x48, 0x8D, 0x54, 0x24,
+    0x20, 0x49, 0xB8, 0x00, 0x00, 0x00, 0x00, 0xDC
+};
 
 // Verified 1.0.2.1 native hashes (profiles/natives.1.0.2.1.json & thunk-verified ABIs).
 constexpr uint64_t kNatIsLoadingScreenActive    = 0x6F9A64F38E2B40A7ull; // ()->b   DLC::GET_IS_LOADING_SCREEN_ACTIVE
@@ -227,6 +257,8 @@ constexpr uint64_t kNatIsGameplayHintActive     = 0xFDDC69CD2E8ECC64ull; // ()->
 constexpr uint64_t kNatIsPedDoingDriveby        = 0xE4070D404D3F7933ull; // (h)->b  PED::IS_PED_DOING_DRIVEBY
 constexpr uint64_t kNatIsPlayerFreeAiming       = 0xB41E31626C906982ull; // (i32)->b PLAYER::IS_PLAYER_FREE_AIMING
 constexpr uint64_t kNatGetEntitySpeedVector     = 0x95BE623A0D24F67Eull; // (h,b)->v3 ENTITY::GET_ENTITY_SPEED_VECTOR
+constexpr uint64_t kNatGetEntityRotVelocity     = 0x9749C5EA51F1FB46ull; // (h)->v3   ENTITY::GET_ENTITY_ROTATION_VELOCITY
+constexpr uint64_t kNatGetVehicleSteeringAngle  = 0x44C7D18B3358FD04ull; // (h)->f32  VEHICLE::_GET_VEHICLE_STEERING_ANGLE
 constexpr uint64_t kNatGetEntityModel           = 0x6DEF2C9A2589560Cull; // (h)->u64 ENTITY::GET_ENTITY_MODEL
 constexpr uint64_t kNatIsModelCar               = 0x53852E42645E00E9ull; // (u64)->b VEHICLE::IS_THIS_MODEL_A_CAR
 constexpr uint64_t kNatIsModelQuadbike          = 0xEAFCEB0E8164EABFull; // (u64)->b VEHICLE::IS_THIS_MODEL_A_QUADBIKE
@@ -246,6 +278,9 @@ using GetActiveControlFn     = void*(__fastcall*)();
 using ControlGetEntryFn      = void(__fastcall*)(void* tbl, uint8_t mode, void** out_entry, uint32_t id, uint8_t extra);
 using ControlGetInputFn      = void*(__fastcall*)(void* entry);
 using ControlReadAxisFn      = float(__fastcall*)(void* input, int32_t idx, uint32_t flags);
+using ResolveVehicleFn       = void*(__fastcall*)(const vise::NativeHandle* h);
+using GetVehicleControlFn    = void*(__fastcall*)(uint32_t veh_pool_id);
+using GetVehicleThrottleFn   = float(__fastcall*)(void* veh_ctrl);
 
 vise::Host    g_host{};
 vise_handle_t g_hook_update_suppression{};
@@ -268,6 +303,9 @@ std::atomic<GetActiveControlFn>     g_get_active_control{nullptr};
 std::atomic<ControlGetEntryFn>      g_control_get_entry{nullptr};
 std::atomic<ControlGetInputFn>      g_control_get_input{nullptr};
 std::atomic<ControlReadAxisFn>      g_control_read_axis{nullptr};
+std::atomic<ResolveVehicleFn>       g_resolve_vehicle{nullptr};
+std::atomic<GetVehicleControlFn>    g_get_vehicle_control{nullptr};
+std::atomic<GetVehicleThrottleFn>   g_get_vehicle_throttle{nullptr};
 
 std::atomic<uint32_t> g_active_hook_calls{0u};
 std::atomic<uint32_t> g_active_tick_calls{0u};
@@ -317,41 +355,71 @@ struct Config {
     std::atomic<float> low_speed_strength_floor{1.00f}; // Floor on global auto-center strength at low cornering speeds
     std::atomic<float> low_speed_rate_floor{1.00f};     // Floor on yaw rate target (clamped so total blend <= 1.0)
     std::atomic<float> min_heading_rate_k{25.0f};       // Stiffness floor for yaw-rate smoothing spring (+0x48)
-    std::atomic<float> min_forward_speed_mps{0.50f};    // Forward speed where low-speed boost begins (~1.8 km/h)
-    std::atomic<float> full_follow_speed_mps{2.50f};    // Forward speed where low-speed boost reaches 100% (~9.0 km/h)
-    std::atomic<float> post_look_ramp_sec{0.25f};       // Ramp-in time AFTER manual-look cooldown expires
-    std::atomic<float> manual_look_delay_scale{0.35f};  // Scales post-manual-look pause (0.35 cuts 2.5s vanilla lockout)
-    std::atomic<float> min_manual_look_delay_sec{0.35f};
-    std::atomic<float> max_manual_look_delay_sec{0.75f};
-    std::atomic<float> manual_look_deadzone{0.15f};     // Radial deadzone filtering 1e-6 right-stick drift in IsManualLook
-    std::atomic<float> pitch_follow_mult{1.00f};        // 1.0 = keep vertical pitch 100% vanilla
-    std::atomic<int>   reverse_cooldown_ms{450};        // Cooldown after reversing before re-enabling
-    std::atomic<bool>  apply_to_bikes{true};            // Apply to motorcycles & bicycles
-    std::atomic<bool>  apply_to_boats{false};           // Off by default (boats/jetskis have wide turn radius)
+    std::atomic<float> min_forward_speed_mps{0.50f};         // Coasting forward speed where light boost begins (~1.8 km/h)
+    std::atomic<float> full_follow_speed_mps{2.50f};         // Coasting forward speed where coasting boost reaches CoastBoostScale
+    std::atomic<float> launch_min_forward_speed_mps{0.15f};  // Gas-pedal launch speed where full boost begins (~0.5 km/h)
+    std::atomic<float> launch_full_forward_speed_mps{0.80f}; // Gas-pedal launch speed where boost reaches 100% (~2.9 km/h)
+    std::atomic<float> coast_boost_scale{0.32f};             // Relaxed off-gas coasting auto-center scale (gas = 1.00)
+    std::atomic<float> throttle_attack_tau_sec{0.06f};       // Fast smooth kick-in when pressing gas
+    std::atomic<float> throttle_release_tau_sec{0.45f};      // Gradual ease-off when lifting off gas
+    std::atomic<float> post_look_hold_sec{1.40f};            // Natural hold delay after releasing manual look (straight/coasting)
+    std::atomic<float> active_turn_post_look_hold_sec{0.60f};// Shortened hold ONLY when actively steering/turning AND pressing gas
+    std::atomic<float> post_look_ramp_sec{0.35f};            // Smooth ramp-in time AFTER post-look hold expires
+    std::atomic<float> manual_look_delay_scale{0.55f};       // Scales profile future hold delay when [top+0x20] > 0
+    std::atomic<float> min_manual_look_delay_sec{0.60f};
+    std::atomic<float> max_manual_look_delay_sec{1.40f};
+    std::atomic<float> manual_look_deadzone{0.08f};          // Tight radial deadzone filtering right-stick drift (enter manual look)
+    std::atomic<float> manual_look_release_deadzone{0.04f};  // Hysteresis release deadzone (exit manual look smoothly)
+    std::atomic<float> steer_wake_threshold_rad{0.14f};      // Real wheel steering angle (~8 deg) for active-turn detection
+    std::atomic<float> yaw_rate_wake_threshold_rps{0.22f};   // Real vehicle yaw rate (~12.6 deg/s) for active-turn detection
+    std::atomic<float> pitch_follow_mult{1.00f};             // 1.0 = keep vertical pitch 100% vanilla
+    std::atomic<int>   reverse_cooldown_ms{450};             // Cooldown after reversing before re-enabling
+    std::atomic<bool>  apply_to_bikes{true};                 // Apply to motorcycles & bicycles
+    std::atomic<bool>  apply_to_boats{false};                // Off by default (boats/jetskis have wide turn radius)
     std::atomic<bool>  debug_log{false};
 };
 
 Config g_cfg{};
 
-// Tear-free atomic packed snapshot of {forward_speed_mps, low_speed_factor} published by
-// on_script_tick and consumed by camera hooks (single 64-bit atomic load/store -> zero torn reads).
+// Tear-free atomic packed snapshot of {fwd_cm_s, effective_boost, smooth_gas, flags}
+// published by on_script_tick and consumed by camera hooks (single 64-bit atomic load/store).
+constexpr uint16_t kSnapFlagActiveGasTurn = 0x0001u;
+constexpr uint16_t kSnapFlagPressingGas   = 0x0002u;
+constexpr uint16_t kSnapFlagTurningNow    = 0x0004u;
+
 struct DriveStateSnapshot {
     float forward_speed_mps = 0.0f;
-    float low_speed_factor  = 0.0f;
+    float effective_boost   = 0.0f;
+    float smooth_gas        = 0.0f;
+    bool  active_gas_turn   = false;
+    bool  pressing_gas      = false;
+    bool  turning_now       = false;
 };
 
-uint64_t pack_drive_state(float fwd_mps, float low_speed_factor) noexcept
+uint64_t pack_drive_state(float fwd_mps, float effective_boost, float smooth_gas, uint16_t flags) noexcept
 {
-    const uint32_t lo = std::bit_cast<uint32_t>(fwd_mps);
-    const uint32_t hi = std::bit_cast<uint32_t>(low_speed_factor);
-    return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32u);
+    const uint16_t spd_cm = static_cast<uint16_t>(
+        std::clamp(std::lround(std::clamp(fwd_mps, 0.0f, 655.0f) * 100.0f), 0l, 65535l));
+    const uint16_t eb_u16 = static_cast<uint16_t>(
+        std::clamp(std::lround(std::clamp(effective_boost, 0.0f, 1.0f) * 65535.0f), 0l, 65535l));
+    const uint16_t sg_u16 = static_cast<uint16_t>(
+        std::clamp(std::lround(std::clamp(smooth_gas, 0.0f, 1.0f) * 65535.0f), 0l, 65535l));
+    return static_cast<uint64_t>(spd_cm) |
+           (static_cast<uint64_t>(eb_u16) << 16u) |
+           (static_cast<uint64_t>(sg_u16) << 32u) |
+           (static_cast<uint64_t>(flags)  << 48u);
 }
 
 DriveStateSnapshot unpack_drive_state(uint64_t packed) noexcept
 {
     DriveStateSnapshot snap{};
-    snap.forward_speed_mps = std::bit_cast<float>(static_cast<uint32_t>(packed & 0xFFFFFFFFull));
-    snap.low_speed_factor  = std::bit_cast<float>(static_cast<uint32_t>(packed >> 32u));
+    snap.forward_speed_mps = static_cast<float>(packed & 0xFFFFull) * 0.01f;
+    snap.effective_boost   = static_cast<float>((packed >> 16u) & 0xFFFFull) / 65535.0f;
+    snap.smooth_gas        = static_cast<float>((packed >> 32u) & 0xFFFFull) / 65535.0f;
+    const uint16_t flags   = static_cast<uint16_t>((packed >> 48u) & 0xFFFFull);
+    snap.active_gas_turn   = (flags & kSnapFlagActiveGasTurn) != 0u;
+    snap.pressing_gas      = (flags & kSnapFlagPressingGas)   != 0u;
+    snap.turning_now       = (flags & kSnapFlagTurningNow)    != 0u;
     return snap;
 }
 
@@ -359,25 +427,37 @@ std::atomic<uint64_t> g_packed_drive_state{0ull};
 std::atomic<bool>     g_drive_eligible{false};
 std::atomic<uint64_t> g_state_epoch{1u};
 
-// Script-thread-only state (cached vehicle model check, reverse hysteresis, hotkey polling).
+// Script-thread-only state (cached vehicle model check, reverse hysteresis, throttle smoothing, hotkey).
 vise::NativeHandle g_cached_veh{};
 bool               g_cached_veh_allowed = false;
 uint64_t           g_reverse_until_ms   = 0u;
 uint64_t           g_last_key_poll_ms   = 0u;
 bool               g_toggle_was_down    = false;
+float              g_smooth_gas         = 0.0f;
+uint64_t           g_last_tick_ms       = 0u;
 
-// Camera-thread-only state (meta+0x42 dt tracker, guarded by epoch).
-uint64_t g_last_cam_epoch  = 0u;
-void*    g_last_helper_ptr = nullptr;
-int64_t  g_last_qpc_tick   = 0;
+// Camera-thread-only state (meta+0x42 dt tracker, hysteresis manual-look state, post-look hold timer;
+// all guarded by g_state_epoch so vehicle exit / reverse / Photo Mode / pause resets cleanly).
+uint64_t g_last_cam_epoch       = 0u;
+void*    g_last_helper_ptr      = nullptr;
+int64_t  g_last_qpc_tick        = 0;
+uint64_t g_last_sup_epoch       = 0u;
+void*    g_last_sup_helper      = nullptr;
+bool     g_in_manual_look       = false;
+bool     g_has_recent_look      = false;
+bool     g_look_ramp_started    = false;
+uint32_t g_last_genuine_look_ms = 0u;
+uint32_t g_look_ramp_start_ms   = 0u;
 
 // Telemetry counters.
 std::atomic<uint64_t> g_boosted_frames{0u};
 std::atomic<uint64_t> g_linear_dt_frames{0u};
 std::atomic<uint64_t> g_supp_ramps{0u};
+std::atomic<uint64_t> g_post_look_holds{0u};
 std::atomic<uint64_t> g_cooldown_clamps{0u};
 std::atomic<uint64_t> g_manual_look_skips{0u};
 std::atomic<uint64_t> g_drift_skips{0u};
+std::atomic<uint64_t> g_active_gas_turn_wakes{0u};
 
 // Diagnostic gate-skip telemetry (read only when DebugLog=1).
 std::atomic<uint64_t> g_diag_sup_calls{0u};
@@ -597,25 +677,65 @@ void load_config(const std::wstring& path)
             g_cfg.full_follow_speed_mps.store(
                 parse_float_clamped(val, 2.50f, kMinFullSpeedBound, kMaxFullSpeedBound),
                 std::memory_order_relaxed);
+        } else if (key == "LAUNCHMINFORWARDSPEEDMPS") {
+            g_cfg.launch_min_forward_speed_mps.store(
+                parse_float_clamped(val, 0.15f, kMinLaunchSpeedBound, kMaxLaunchSpeedBound),
+                std::memory_order_relaxed);
+        } else if (key == "LAUNCHFULLFORWARDSPEEDMPS") {
+            g_cfg.launch_full_forward_speed_mps.store(
+                parse_float_clamped(val, 0.80f, 0.20f, kMaxLaunchSpeedBound),
+                std::memory_order_relaxed);
+        } else if (key == "COASTBOOSTSCALE") {
+            g_cfg.coast_boost_scale.store(
+                parse_float_clamped(val, 0.32f, kMinCoastBoostScale, kMaxCoastBoostScale),
+                std::memory_order_relaxed);
+        } else if (key == "THROTTLEATTACKTAUSEC") {
+            g_cfg.throttle_attack_tau_sec.store(
+                parse_float_clamped(val, 0.06f, kMinThrottleAttackTau, kMaxThrottleAttackTau),
+                std::memory_order_relaxed);
+        } else if (key == "THROTTLERELEASETAUSEC") {
+            g_cfg.throttle_release_tau_sec.store(
+                parse_float_clamped(val, 0.45f, kMinThrottleReleaseTau, kMaxThrottleReleaseTau),
+                std::memory_order_relaxed);
+        } else if (key == "POSTLOOKHOLDSEC") {
+            g_cfg.post_look_hold_sec.store(
+                parse_float_clamped(val, 1.40f, kMinManualDelaySecBound, kMaxManualDelaySecBound),
+                std::memory_order_relaxed);
+        } else if (key == "ACTIVETURNPOSTLOOKHOLDSEC") {
+            g_cfg.active_turn_post_look_hold_sec.store(
+                parse_float_clamped(val, 0.60f, kMinManualDelaySecBound, kMaxManualDelaySecBound),
+                std::memory_order_relaxed);
         } else if (key == "POSTLOOKRAMPSEC") {
             g_cfg.post_look_ramp_sec.store(
-                parse_float_clamped(val, 0.25f, kMinPostLookRampSec, kMaxPostLookRampSec),
+                parse_float_clamped(val, 0.35f, kMinPostLookRampSec, kMaxPostLookRampSec),
                 std::memory_order_relaxed);
         } else if (key == "MANUALLOOKDELAYSCALE") {
             g_cfg.manual_look_delay_scale.store(
-                parse_float_clamped(val, 0.35f, kMinManualDelayScale, kMaxManualDelayScale),
+                parse_float_clamped(val, 0.55f, kMinManualDelayScale, kMaxManualDelayScale),
                 std::memory_order_relaxed);
         } else if (key == "MINMANUALLOOKDELAYSEC") {
             g_cfg.min_manual_look_delay_sec.store(
-                parse_float_clamped(val, 0.35f, kMinManualDelaySecBound, kMaxManualDelaySecBound),
+                parse_float_clamped(val, 0.60f, kMinManualDelaySecBound, kMaxManualDelaySecBound),
                 std::memory_order_relaxed);
         } else if (key == "MAXMANUALLOOKDELAYSEC") {
             g_cfg.max_manual_look_delay_sec.store(
-                parse_float_clamped(val, 0.75f, kMinManualDelaySecBound, kMaxManualDelaySecBound),
+                parse_float_clamped(val, 1.40f, kMinManualDelaySecBound, kMaxManualDelaySecBound),
                 std::memory_order_relaxed);
         } else if (key == "MANUALLOOKDEADZONE") {
             g_cfg.manual_look_deadzone.store(
-                parse_float_clamped(val, 0.15f, kMinManualDeadzoneBound, kMaxManualDeadzoneBound),
+                parse_float_clamped(val, 0.08f, kMinManualDeadzoneBound, kMaxManualDeadzoneBound),
+                std::memory_order_relaxed);
+        } else if (key == "MANUALLOOKRELEASEDEADZONE") {
+            g_cfg.manual_look_release_deadzone.store(
+                parse_float_clamped(val, 0.04f, kMinManualDeadzoneBound, kMaxManualDeadzoneBound),
+                std::memory_order_relaxed);
+        } else if (key == "STEERWAKETHRESHOLDRAD") {
+            g_cfg.steer_wake_threshold_rad.store(
+                parse_float_clamped(val, 0.14f, kMinSteerWakeRadBound, kMaxSteerWakeRadBound),
+                std::memory_order_relaxed);
+        } else if (key == "YAWRATEWAKETHRESHOLDRPS") {
+            g_cfg.yaw_rate_wake_threshold_rps.store(
+                parse_float_clamped(val, 0.22f, kMinYawRateWakeBound, kMaxYawRateWakeBound),
                 std::memory_order_relaxed);
         } else if (key == "PITCHFOLLOWMULTIPLIER") {
             g_cfg.pitch_follow_mult.store(
@@ -651,23 +771,43 @@ void load_config(const std::wstring& path)
     if (max_del < min_del) {
         g_cfg.max_manual_look_delay_sec.store(min_del, std::memory_order_relaxed);
     }
+    const float lmin = g_cfg.launch_min_forward_speed_mps.load(std::memory_order_relaxed);
+    const float lfull = g_cfg.launch_full_forward_speed_mps.load(std::memory_order_relaxed);
+    if (lfull < lmin + 0.15f) {
+        g_cfg.launch_full_forward_speed_mps.store(lmin + 0.15f, std::memory_order_relaxed);
+    }
+    const float hold_s = g_cfg.post_look_hold_sec.load(std::memory_order_relaxed);
+    const float turn_hold_s = g_cfg.active_turn_post_look_hold_sec.load(std::memory_order_relaxed);
+    if (turn_hold_s > hold_s) {
+        g_cfg.active_turn_post_look_hold_sec.store(hold_s, std::memory_order_relaxed);
+    }
+    const float dz = g_cfg.manual_look_deadzone.load(std::memory_order_relaxed);
+    const float rel_dz = g_cfg.manual_look_release_deadzone.load(std::memory_order_relaxed);
+    if (rel_dz > dz) {
+        g_cfg.manual_look_release_deadzone.store(dz, std::memory_order_relaxed);
+    }
 
     log_line(VISE_LOG_INFO, true,
-             "config loaded: enabled=%d speed_mult=%.2fx spring_k=[%.1f..%.1f] damp>=%.2f str_floor=%.2f rate_floor=%.2f spd=[%.2f..%.2f]m/s delay=%.2fx[%.2f..%.2fs] ramp=%.2fs deadzone=%.2f bikes=%d boats=%d toggle_vk=0x%02X debug=%d",
+             "config loaded: enabled=%d speed_mult=%.2fx spring_k=[%.1f..%.1f] damp>=%.2f coast=%.2f launch=[%.2f..%.2f]m/s spd=[%.2f..%.2f]m/s tau=[%.2f/%.2f]s hold=%.2fs(turn=%.2fs) ramp=%.2fs dz=%.2f(rel=%.2f) steer>=%.2frad yaw>=%.2frps bikes=%d boats=%d toggle_vk=0x%02X debug=%d",
              g_cfg.enabled.load() ? 1 : 0,
              g_cfg.follow_speed_mult.load(),
              g_cfg.min_heading_spring_k.load(),
              g_cfg.max_heading_spring_k.load(),
              g_cfg.min_damping_ratio.load(),
-             g_cfg.low_speed_strength_floor.load(),
-             g_cfg.low_speed_rate_floor.load(),
+             g_cfg.coast_boost_scale.load(),
+             g_cfg.launch_min_forward_speed_mps.load(),
+             g_cfg.launch_full_forward_speed_mps.load(),
              g_cfg.min_forward_speed_mps.load(),
              g_cfg.full_follow_speed_mps.load(),
-             g_cfg.manual_look_delay_scale.load(),
-             g_cfg.min_manual_look_delay_sec.load(),
-             g_cfg.max_manual_look_delay_sec.load(),
+             g_cfg.throttle_attack_tau_sec.load(),
+             g_cfg.throttle_release_tau_sec.load(),
+             g_cfg.post_look_hold_sec.load(),
+             g_cfg.active_turn_post_look_hold_sec.load(),
              g_cfg.post_look_ramp_sec.load(),
              g_cfg.manual_look_deadzone.load(),
+             g_cfg.manual_look_release_deadzone.load(),
+             g_cfg.steer_wake_threshold_rad.load(),
+             g_cfg.yaw_rate_wake_threshold_rps.load(),
              g_cfg.apply_to_bikes.load() ? 1 : 0,
              g_cfg.apply_to_boats.load() ? 1 : 0,
              g_cfg.toggle_vk.load(),
@@ -874,6 +1014,54 @@ bool invoke_vec3_hb(uint64_t hash, vise::NativeHandle h, bool b, vise::Vec3& out
     return std::isfinite(out_v.x) && std::isfinite(out_v.y) && std::isfinite(out_v.z);
 }
 
+bool invoke_vec3_h(uint64_t hash, vise::NativeHandle h, vise::Vec3& out_v)
+{
+    vise::NativeCall nc{};
+    nc.push_handle(h);
+    if (g_host.invoke_native(hash, nc) != VISE_OK) return false;
+    out_v = nc.return_vec3();
+    return std::isfinite(out_v.x) && std::isfinite(out_v.y) && std::isfinite(out_v.z);
+}
+
+bool invoke_f32_h(uint64_t hash, vise::NativeHandle h, float& out_f)
+{
+    vise::NativeCall nc{};
+    nc.push_handle(h);
+    if (g_host.invoke_native(hash, nc) != VISE_OK) return false;
+    out_f = nc.return_f32();
+    return std::isfinite(out_f);
+}
+
+// Script-thread-only safe reader for CVehicleControl::GetThrottle (0x04EC2D60).
+// Matches VEHICLE::_GET_VEHICLE_STEERING_ANGLE (0x04AAA740) -> ResolveVeh(0x00D35050) ->
+// [veh+0x9C] -> GetVehControl(0x04EC2D10) -> GetThrottle(0x04EC2D60). Zero hot-path VirtualQuery.
+bool read_vehicle_throttle_safe(vise::NativeHandle veh, float& out_throttle) noexcept
+{
+    out_throttle = 0.0f;
+    if (!veh.valid()) return false;
+    const auto fn_resolve  = g_resolve_vehicle.load(std::memory_order_acquire);
+    const auto fn_get_ctrl = g_get_vehicle_control.load(std::memory_order_acquire);
+    const auto fn_get_thr  = g_get_vehicle_throttle.load(std::memory_order_acquire);
+    if (!fn_resolve || !fn_get_ctrl || !fn_get_thr) return false;
+
+    void* const veh_ptr = fn_resolve(&veh);
+    if (!veh_ptr) return false;
+    uint32_t pool_id = 0u;
+    if (!safe_read_pod(reinterpret_cast<uint64_t>(veh_ptr) + kOffVehiclePoolId, pool_id) || pool_id == 0u) {
+        return false;
+    }
+
+    void* const ctrl = fn_get_ctrl(pool_id);
+    if (!ctrl || !is_canonical_user_addr(reinterpret_cast<uint64_t>(ctrl), 0x30u)) {
+        return false;
+    }
+
+    const float raw = fn_get_thr(ctrl);
+    if (!std::isfinite(raw)) return false;
+    out_throttle = std::clamp(raw, 0.0f, 1.0f);
+    return true;
+}
+
 bool same_handle(vise::NativeHandle a, vise::NativeHandle b)
 {
     return a.lo == b.lo && a.hi == b.hi;
@@ -914,14 +1102,17 @@ void invalidate_drive_state(bool clear_cached_veh)
         g_state_epoch.fetch_add(1u, std::memory_order_acq_rel);
     }
     if (clear_cached_veh) {
+        g_smooth_gas = 0.0f;
         g_cached_veh = {};
         g_cached_veh_allowed = false;
     }
 }
 
-void publish_drive_state(float fwd_mps, float low_speed_factor)
+void publish_drive_state(float fwd_mps, float effective_boost, float smooth_gas, uint16_t flags)
 {
-    g_packed_drive_state.store(pack_drive_state(fwd_mps, low_speed_factor), std::memory_order_release);
+    g_packed_drive_state.store(
+        pack_drive_state(fwd_mps, effective_boost, smooth_gas, flags),
+        std::memory_order_release);
     g_drive_eligible.store(true, std::memory_order_release);
 }
 
@@ -1030,20 +1221,27 @@ enum class ManualLookState : uint8_t {
     Genuine = 2u,
 };
 
-ManualLookState classify_manual_look(const ResolvedProfile& prof, float& out_mag) noexcept
+ManualLookState classify_manual_look(const ResolvedProfile& prof, float& out_mag, bool update_hysteresis) noexcept
 {
     out_mag = 0.0f;
     const auto is_manual_look = g_is_manual_look.load(std::memory_order_acquire);
-    if (!is_manual_look) return ManualLookState::Genuine; // fail-closed
+    if (!is_manual_look) {
+        if (update_hysteresis) g_in_manual_look = true;
+        return ManualLookState::Genuine; // fail-closed
+    }
 
     const uint8_t raw_manual = is_manual_look(prof.input_ctx, prof.meta);
     if (raw_manual == 0u) {
+        if (update_hysteresis) g_in_manual_look = false;
         return ManualLookState::None;
     }
 
-    const float deadzone = g_cfg.manual_look_deadzone.load(std::memory_order_relaxed);
-    if (deadzone <= 0.0001f) {
+    const float enter_dz   = g_cfg.manual_look_deadzone.load(std::memory_order_relaxed);
+    const float release_dz = std::min(enter_dz, g_cfg.manual_look_release_deadzone.load(std::memory_order_relaxed));
+    const float active_dz  = g_in_manual_look ? release_dz : enter_dz;
+    if (enter_dz <= 0.0001f) {
         out_mag = 1.0f;
+        if (update_hysteresis) g_in_manual_look = true;
         return ManualLookState::Genuine;
     }
 
@@ -1053,6 +1251,7 @@ ManualLookState classify_manual_look(const ResolvedProfile& prof, float& out_mag
     if (!safe_read_pod(meta_addr + kOffMetaUseCtrlFlag, use_ctrl) ||
         !safe_read_pod(meta_addr + kOffMetaUseIn8CFlag, use_in8c)) {
         out_mag = 1.0f;
+        if (update_hysteresis) g_in_manual_look = true;
         return ManualLookState::Genuine;
     }
 
@@ -1063,11 +1262,13 @@ ManualLookState classify_manual_look(const ResolvedProfile& prof, float& out_mag
         const auto fn_read_axis = g_control_read_axis.load(std::memory_order_acquire);
         if (!fn_get_ctrl || !fn_get_entry || !fn_get_input || !fn_read_axis || g_image_base == 0u) {
             out_mag = 1.0f;
+            if (update_hysteresis) g_in_manual_look = true;
             return ManualLookState::Genuine;
         }
         void* const ctrl_ptr = fn_get_ctrl();
         if (!ctrl_ptr) {
             out_mag = 1.0f;
+            if (update_hysteresis) g_in_manual_look = true;
             return ManualLookState::Genuine;
         }
         const uint64_t ca = reinterpret_cast<uint64_t>(ctrl_ptr);
@@ -1087,6 +1288,7 @@ ManualLookState classify_manual_look(const ResolvedProfile& prof, float& out_mag
             !safe_read_pod(ca + kOffCtrlLookXExt, ext_x) ||
             !safe_read_pod(g_image_base + kRvaGlobalInputFlags, gflags)) {
             out_mag = 1.0f;
+            if (update_hysteresis) g_in_manual_look = true;
             return ManualLookState::Genuine;
         }
 
@@ -1098,6 +1300,7 @@ ManualLookState classify_manual_look(const ResolvedProfile& prof, float& out_mag
         void* const in_x = fn_get_input(e_x);
         if (!in_y || !in_x) {
             out_mag = 1.0f;
+            if (update_hysteresis) g_in_manual_look = true;
             return ManualLookState::Genuine;
         }
 
@@ -1105,12 +1308,15 @@ ManualLookState classify_manual_look(const ResolvedProfile& prof, float& out_mag
         const float ax_x = fn_read_axis(in_x, 0, gflags);
         if (!std::isfinite(ax_x) || !std::isfinite(ax_y)) {
             out_mag = 1.0f;
+            if (update_hysteresis) g_in_manual_look = true;
             return ManualLookState::Genuine;
         }
 
         const float mag = std::hypot(ax_x, ax_y);
         out_mag = mag;
-        return (mag < deadzone) ? ManualLookState::Drift : ManualLookState::Genuine;
+        const bool is_genuine = (mag >= active_dz);
+        if (update_hysteresis) g_in_manual_look = is_genuine;
+        return is_genuine ? ManualLookState::Genuine : ManualLookState::Drift;
     }
 
     if (use_in8c != 0u) {
@@ -1118,29 +1324,15 @@ ManualLookState classify_manual_look(const ResolvedProfile& prof, float& out_mag
         if (safe_read_pod(reinterpret_cast<uint64_t>(prof.input_ctx) + kOffInputCtxMag, mag) &&
             std::isfinite(mag)) {
             out_mag = std::fabs(mag);
-            return (out_mag < deadzone) ? ManualLookState::Drift : ManualLookState::Genuine;
+            const bool is_genuine = (out_mag >= active_dz);
+            if (update_hysteresis) g_in_manual_look = is_genuine;
+            return is_genuine ? ManualLookState::Genuine : ManualLookState::Drift;
         }
     }
 
     out_mag = 1.0f;
+    if (update_hysteresis) g_in_manual_look = true;
     return ManualLookState::Genuine;
-}
-
-bool is_turning_corner_now(uint64_t helper_addr) noexcept
-{
-    float* p_cur_h = nullptr;
-    float* p_tgt_h = nullptr;
-    float cur_h = 0.0f;
-    float tgt_h = 0.0f;
-    if (safe_read_pod(helper_addr + kOffHelperCurHeadingPtr, p_cur_h) &&
-        safe_read_pod(helper_addr + kOffHelperTargetHeadPtr, p_tgt_h) &&
-        p_cur_h && p_tgt_h &&
-        safe_read_pod(reinterpret_cast<uint64_t>(p_cur_h), cur_h) &&
-        safe_read_pod(reinterpret_cast<uint64_t>(p_tgt_h), tgt_h) &&
-        std::isfinite(cur_h) && std::isfinite(tgt_h)) {
-        return std::fabs(wrap_angle_rad(tgt_h - cur_h)) >= kCornerTurnWakeRad;
-    }
-    return false;
 }
 
 uint32_t read_vanilla_max_ramp_ms(const uint8_t* meta) noexcept
@@ -1195,9 +1387,20 @@ void __fastcall detour_update_suppression(void* helper)
     ResolvedProfile prof{};
     if (!resolve_helper_profile(helper, prof)) return;
 
+    const uint64_t cur_epoch = g_state_epoch.load(std::memory_order_acquire);
+    if (cur_epoch != g_last_sup_epoch || helper != g_last_sup_helper) {
+        g_last_sup_epoch       = cur_epoch;
+        g_last_sup_helper      = helper;
+        g_in_manual_look       = false;
+        g_has_recent_look      = false;
+        g_look_ramp_started    = false;
+        g_last_genuine_look_ms = 0u;
+        g_look_ramp_start_ms   = 0u;
+    }
+
     const DriveStateSnapshot snap = unpack_drive_state(g_packed_drive_state.load(std::memory_order_acquire));
-    if (!std::isfinite(snap.forward_speed_mps) || !std::isfinite(snap.low_speed_factor) ||
-        snap.low_speed_factor <= 0.0001f || !g_drive_eligible.load(std::memory_order_acquire)) {
+    if (!std::isfinite(snap.forward_speed_mps) || !std::isfinite(snap.effective_boost) ||
+        snap.effective_boost <= 0.0001f || !g_drive_eligible.load(std::memory_order_acquire)) {
         return;
     }
 
@@ -1209,19 +1412,28 @@ void __fastcall detour_update_suppression(void* helper)
     }
 
     float look_mag = 0.0f;
-    const ManualLookState ml_state = classify_manual_look(prof, look_mag);
+    const ManualLookState ml_state = classify_manual_look(prof, look_mag, true);
 
+    const bool  active_turn = snap.active_gas_turn;
+    const float hold_sec = active_turn
+        ? g_cfg.active_turn_post_look_hold_sec.load(std::memory_order_relaxed)
+        : g_cfg.post_look_hold_sec.load(std::memory_order_relaxed);
+    const float hold_ms = hold_sec * 1000.0f;
     const float delay_scale = g_cfg.manual_look_delay_scale.load(std::memory_order_relaxed);
-    const float min_ms = g_cfg.min_manual_look_delay_sec.load(std::memory_order_relaxed) * 1000.0f;
-    const float max_ms = g_cfg.max_manual_look_delay_sec.load(std::memory_order_relaxed) * 1000.0f;
 
-    // 1. Genuine intentional right-stick / manual look: ALWAYS yield 100% (suppression stays 1.0).
-    //    If this profile wrote a future hold delay (top+0x20 > 0), scale/clamp resumeTimeMs.
+    // 1. Genuine intentional right-stick / manual look: ALWAYS yield 100% (suppression stays 1.0)
+    //    and latch g_last_genuine_look_ms so releasing the stick honors PostLookHoldSec cleanly.
     if (ml_state == ManualLookState::Genuine) {
         g_manual_look_skips.fetch_add(1u, std::memory_order_relaxed);
+        g_has_recent_look      = true;
+        g_look_ramp_started    = false;
+        g_last_genuine_look_ms = now_ms;
+        g_look_ramp_start_ms   = 0u;
         const int32_t orig_delay_ms = static_cast<int32_t>(after_resume_ms - now_ms);
         if (orig_delay_ms > 0 && orig_delay_ms < 15000) {
-            const float scaled_ms = std::clamp(static_cast<float>(orig_delay_ms) * delay_scale, min_ms, max_ms);
+            const float min_ms = g_cfg.min_manual_look_delay_sec.load(std::memory_order_relaxed) * 1000.0f;
+            const float max_ms = g_cfg.max_manual_look_delay_sec.load(std::memory_order_relaxed) * 1000.0f;
+            const float scaled_ms = std::clamp(static_cast<float>(orig_delay_ms) * delay_scale, min_ms, std::min(max_ms, hold_ms));
             if (scaled_ms < static_cast<float>(orig_delay_ms)) {
                 const uint32_t next_resume_ms = now_ms + static_cast<uint32_t>(scaled_ms);
                 if (safe_write_pod(prof.helper_addr + kOffHelperResumeTimeMs, next_resume_ms)) {
@@ -1232,10 +1444,10 @@ void __fastcall detour_update_suppression(void* helper)
         return;
     }
 
-    // 2. Sub-deadzone stick drift (1e-6 < mag < ManualLookDeadzone): vanilla's IsManualLook
+    // 2. Sub-deadzone stick drift (1e-6 < mag < active deadzone): vanilla's IsManualLook
     //    returned 1 and orig(helper) falsely slammed suppression=1.0 and resumeTimeMs=now_ms.
     //    Restore pre-call resumeTimeMs and suppression so drift cannot latch or ignore turns,
-    //    then fall through cleanly so any genuine prior cooldown/ramp keeps decaying.
+    //    then fall through cleanly so any genuine prior hold/ramp continues undisturbed.
     if (ml_state == ManualLookState::Drift) {
         g_drift_skips.fetch_add(1u, std::memory_order_relaxed);
         if (have_before_resume) {
@@ -1246,52 +1458,98 @@ void __fastcall detour_update_suppression(void* helper)
         (void)safe_write_pod(prof.helper_addr + kOffHelperSuppression, after_supp);
     }
 
-    // 3. No genuine manual look active.
-    //    Subcase A: future hold cooldown still pending (e.g., profiles where [top+0x20] > 0).
-    const int32_t remaining_ms = static_cast<int32_t>(after_resume_ms - now_ms);
-    if (remaining_ms > 0) {
-        if (remaining_ms < 15000) {
-            float cap_ms = max_ms;
-            if (is_turning_corner_now(prof.helper_addr)) {
-                cap_ms = std::min(cap_ms, min_ms);
+    // 3. Explicit post-look hold & smooth ramp-in after releasing a genuine manual look.
+    //    Straight / coasting holds PostLookHoldSec (1.40s default) so looking around feels natural.
+    //    Actively steering/turning + pressing gas (verified wheel steering or vehicle yaw rate +
+    //    CVehicleControl::GetThrottle) shortens the hold to ActiveTurnPostLookHoldSec (0.60s).
+    if (g_has_recent_look) {
+        const int32_t elapsed_ms = static_cast<int32_t>(now_ms - g_last_genuine_look_ms);
+        if (elapsed_ms < 0 || elapsed_ms > 15000) {
+            g_has_recent_look   = false;
+            g_look_ramp_started = false;
+        } else {
+            const float elapsed_s = static_cast<float>(elapsed_ms) * 0.001f;
+            float ramp_s = g_cfg.post_look_ramp_sec.load(std::memory_order_relaxed);
+            if (active_turn) {
+                ramp_s = std::max(0.15f, ramp_s * 0.70f);
             }
-            if (static_cast<float>(remaining_ms) > cap_ms) {
-                const uint32_t clamped_resume_ms = now_ms + static_cast<uint32_t>(cap_ms);
-                if (safe_write_pod(prof.helper_addr + kOffHelperResumeTimeMs, clamped_resume_ms)) {
-                    g_cooldown_clamps.fetch_add(1u, std::memory_order_relaxed);
+
+            if (!g_look_ramp_started && elapsed_s < hold_sec) {
+                (void)safe_write_pod(prof.helper_addr + kOffHelperSuppression, 1.0f);
+                (void)safe_write_pod(prof.helper_addr + kOffHelperResumeTimeMs, now_ms);
+                g_post_look_holds.fetch_add(1u, std::memory_order_relaxed);
+                return;
+            }
+
+            // Latch monotonic ramp start once hold expires so straightening the wheel slightly
+            // mid-corner never snaps suppression back to 1.0 and freezes the camera mid-swing.
+            if (!g_look_ramp_started) {
+                g_look_ramp_started  = true;
+                g_look_ramp_start_ms = now_ms;
+                if (active_turn && elapsed_s < g_cfg.post_look_hold_sec.load(std::memory_order_relaxed)) {
+                    g_active_gas_turn_wakes.fetch_add(1u, std::memory_order_relaxed);
                 }
+            }
+
+            const int32_t ramp_elapsed_ms = static_cast<int32_t>(now_ms - g_look_ramp_start_ms);
+            const float ramp_elapsed_s = (ramp_elapsed_ms > 0) ? (static_cast<float>(ramp_elapsed_ms) * 0.001f) : 0.0f;
+            if (ramp_elapsed_s < ramp_s) {
+                const float t = std::clamp(ramp_elapsed_s / ramp_s, 0.0f, 1.0f);
+                const float smooth_t = t * t * (3.0f - 2.0f * t);
+                const float target_supp = std::clamp(1.0f - smooth_t, 0.0f, 1.0f);
+                if (safe_write_pod(prof.helper_addr + kOffHelperSuppression, target_supp)) {
+                    g_supp_ramps.fetch_add(1u, std::memory_order_relaxed);
+                }
+                (void)safe_write_pod(prof.helper_addr + kOffHelperResumeTimeMs, now_ms);
+                return;
+            }
+
+            // Hold + smooth ramp complete: backdate resumeTimeMs past vanilla's meta[0x18..0x1C]
+            // ramp tail so vanilla naturally stays at suppression == 0.0.
+            const uint32_t clear_back_ms = read_vanilla_max_ramp_ms(prof.meta);
+            const uint32_t cleared_resume_ms = now_ms - clear_back_ms;
+            if (safe_write_pod(prof.helper_addr + kOffHelperSuppression, 0.0f)) {
+                g_supp_ramps.fetch_add(1u, std::memory_order_relaxed);
+            }
+            if (safe_write_pod(prof.helper_addr + kOffHelperResumeTimeMs, cleared_resume_ms)) {
+                g_cooldown_clamps.fetch_add(1u, std::memory_order_relaxed);
+            }
+            g_has_recent_look   = false;
+            g_look_ramp_started = false;
+            return;
+        }
+    }
+
+    // 4. Residual vanilla cooldown/ramp guard (when no recent genuine look was tracked by us,
+    //    e.g., resuming immediately after exiting pause/vehicle entry).
+    const int32_t remaining_ms = static_cast<int32_t>(after_resume_ms - now_ms);
+    if (remaining_ms > 0 && remaining_ms < 15000) {
+        if (static_cast<float>(remaining_ms) > hold_ms) {
+            const uint32_t clamped_resume_ms = now_ms + static_cast<uint32_t>(hold_ms);
+            if (safe_write_pod(prof.helper_addr + kOffHelperResumeTimeMs, clamped_resume_ms)) {
+                g_cooldown_clamps.fetch_add(1u, std::memory_order_relaxed);
             }
         }
         return;
     }
 
-    //    Subcase B: hold delay expired (or [top+0x20] == 0 in standard 1.0.2.1 driving profiles,
-    //    where vanilla still enforces a 1.0s-2.0s post-look ramp via meta[0x18..0x1C]).
-    //    Because orig(helper) recomputes [helper+0x17C] statelessly from (now_ms - resumeTimeMs)
-    //    every frame, cap [helper+0x17C] directly to target_max_supp during PostLookRampSec,
-    //    and once PostLookRampSec completes while vanilla's rSec tail is still active, clamp
-    //    resumeTimeMs back past vanilla's max ramp window so vanilla naturally settles at 0.0.
     if (!std::isfinite(after_supp) || after_supp <= 0.0001f) {
         return;
     }
 
     const int32_t since_resume_ms = -remaining_ms;
-    float ramp_s = g_cfg.post_look_ramp_sec.load(std::memory_order_relaxed);
-    if (is_turning_corner_now(prof.helper_addr)) {
-        ramp_s = std::max(0.08f, ramp_s * 0.60f);
-    }
+    const float ramp_s = active_turn
+        ? std::max(0.15f, g_cfg.post_look_ramp_sec.load(std::memory_order_relaxed) * 0.70f)
+        : g_cfg.post_look_ramp_sec.load(std::memory_order_relaxed);
     const float elapsed_s = static_cast<float>(since_resume_ms) * 0.001f;
     const float target_max_supp = std::clamp(1.0f - (elapsed_s / ramp_s), 0.0f, 1.0f);
-
     if (target_max_supp <= 0.0001f) {
         const uint32_t clear_back_ms = read_vanilla_max_ramp_ms(prof.meta);
         const uint32_t cleared_resume_ms = now_ms - clear_back_ms;
-        const bool w_supp = safe_write_pod(prof.helper_addr + kOffHelperSuppression, 0.0f);
-        const bool w_res  = safe_write_pod(prof.helper_addr + kOffHelperResumeTimeMs, cleared_resume_ms);
-        if (w_supp) {
+        if (safe_write_pod(prof.helper_addr + kOffHelperSuppression, 0.0f)) {
             g_supp_ramps.fetch_add(1u, std::memory_order_relaxed);
         }
-        if (w_res) {
+        if (safe_write_pod(prof.helper_addr + kOffHelperResumeTimeMs, cleared_resume_ms)) {
             g_cooldown_clamps.fetch_add(1u, std::memory_order_relaxed);
         }
     } else if (after_supp > target_max_supp) {
@@ -1328,8 +1586,8 @@ void __fastcall detour_update_orientation(void* helper)
 
     const uint64_t cur_epoch = g_state_epoch.load(std::memory_order_acquire);
     const DriveStateSnapshot snap = unpack_drive_state(g_packed_drive_state.load(std::memory_order_acquire));
-    if (!std::isfinite(snap.forward_speed_mps) || !std::isfinite(snap.low_speed_factor) ||
-        snap.low_speed_factor <= 0.0001f || !g_drive_eligible.load(std::memory_order_acquire)) {
+    if (!std::isfinite(snap.forward_speed_mps) || !std::isfinite(snap.effective_boost) ||
+        snap.effective_boost <= 0.0001f || !g_drive_eligible.load(std::memory_order_acquire)) {
         g_diag_ori_not_elig.fetch_add(1u, std::memory_order_relaxed);
         orig(helper);
         return;
@@ -1362,7 +1620,7 @@ void __fastcall detour_update_orientation(void* helper)
     }
 
     float ori_look_mag = 0.0f;
-    if (classify_manual_look(prof, ori_look_mag) == ManualLookState::Genuine) {
+    if (classify_manual_look(prof, ori_look_mag, false) == ManualLookState::Genuine) {
         g_diag_ori_manual.fetch_add(1u, std::memory_order_relaxed);
         orig(helper);
         return;
@@ -1466,8 +1724,10 @@ void __fastcall detour_update_orientation(void* helper)
         safe_read_pod(addr_pitch_spr_k, orig_pitch_spr_k) &&
         std::isfinite(orig_pitch_spr_k);
 
-    // Load user tuning parameters.
-    const float lsf          = snap.low_speed_factor;
+    // Load user tuning parameters & throttle-modulated effective boost.
+    // On gas (eb = 1.00): full snappy cornering boost; coasting off-gas (eb = CoastBoostScale):
+    // smoothly eases down to relaxed low-strength centering.
+    const float eb           = snap.effective_boost;
     const float speed_mult   = g_cfg.follow_speed_mult.load(std::memory_order_relaxed);
     const float min_spr_k    = g_cfg.min_heading_spring_k.load(std::memory_order_relaxed);
     const float max_spr_k    = g_cfg.max_heading_spring_k.load(std::memory_order_relaxed);
@@ -1477,25 +1737,26 @@ void __fastcall detour_update_orientation(void* helper)
     const float min_rate_k   = g_cfg.min_heading_rate_k.load(std::memory_order_relaxed);
     const float pitch_mult   = g_cfg.pitch_follow_mult.load(std::memory_order_relaxed);
 
-    // 1. Raise global strength floor smoothly at low cornering speeds.
-    const float new_str = std::clamp(std::max(orig_str, lsf * str_floor), 0.0f, 1.0f);
+    // 1. Raise global strength floor smoothly based on effective_boost (gas vs coast).
+    const float new_str = std::clamp(std::max(orig_str, eb * str_floor), 0.0f, 1.0f);
 
     // 2. Raise heading follow rate target, strictly clamped so AngleLerp (0x053EDE80)
     //    blend = (1 - supp) * new_str * prof.head_scale * rate NEVER exceeds 1.0 (zero overshoot!).
     const float denom_h = new_str * prof.head_scale;
     const float max_safe_rate = (denom_h > 1e-4f) ? (1.0f / denom_h) : 1.0f;
     const float new_rate = std::clamp(
-        std::max(orig_rate, lsf * rate_floor),
+        std::max(orig_rate, eb * rate_floor),
         0.0f,
         std::min(1.0f, max_safe_rate));
 
     // 3. Ensure rate smoothing spring (+0x48) catches up quickly on corner entry.
-    const float new_rate_k = std::max(orig_rate_k, lsf * min_rate_k);
+    const float new_rate_k = std::max(orig_rate_k, eb * min_rate_k);
 
-    // 4. Boost angular spring natural frequency by speed_mult (k = omega^2) with low-speed floor,
-    //    and enforce critical damping (>= 1.0) so the camera locks cleanly without oscillation.
-    const float scaled_k  = orig_spr_k * speed_mult * speed_mult;
-    const float floor_k   = lsf * min_spr_k;
+    // 4. Boost angular spring natural frequency scaled by effective_boost (gas = full mult,
+    //    coasting = eased mult & floor), enforcing critical damping (>= 1.0).
+    const float eff_mult  = 1.0f + eb * (speed_mult - 1.0f);
+    const float scaled_k  = orig_spr_k * eff_mult * eff_mult;
+    const float floor_k   = eb * min_spr_k;
     const float target_k  = std::max(orig_spr_k, std::max(scaled_k, floor_k));
     const float new_spr_k = std::clamp(target_k, orig_spr_k, std::max(orig_spr_k, max_spr_k));
     const float new_damp  = std::max(orig_damp, min_damp);
@@ -1589,9 +1850,11 @@ void __fastcall detour_update_orientation(void* helper)
     const uint64_t n = g_boosted_frames.fetch_add(1u, std::memory_order_relaxed) + 1u;
     if (n == 1u) {
         log_line(VISE_LOG_INFO, true,
-                 "first vehicle auto-center boost applied: fwd=%.2fm/s lsf=%.2f meta42=%u profH=%.2f supp=%.2f str=%.2f->%.2f rate=%.2f->%.2f sprK=%.1f->%.1f damp=%.2f->%.2f",
+                 "first vehicle auto-center boost applied: fwd=%.2fm/s eb=%.2f gas=%.2f turn=%d meta42=%u profH=%.2f supp=%.2f str=%.2f->%.2f rate=%.2f->%.2f sprK=%.1f->%.1f damp=%.2f->%.2f",
                  snap.forward_speed_mps,
-                 lsf,
+                 eb,
+                 snap.smooth_gas,
+                 snap.active_gas_turn ? 1 : 0,
                  static_cast<unsigned>(prof.linear_dt),
                  prof.head_scale,
                  supp,
@@ -1601,10 +1864,12 @@ void __fastcall detour_update_orientation(void* helper)
                  orig_damp, new_damp);
     } else if (g_cfg.debug_log.load(std::memory_order_relaxed) && (n % 300u) == 0u) {
         log_line(VISE_LOG_DEBUG, false,
-                 "boost frame #%llu: fwd=%.2fm/s lsf=%.2f str=%.2f->%.2f rate=%.2f->%.2f sprK=%.1f->%.1f",
+                 "boost frame #%llu: fwd=%.2fm/s eb=%.2f gas=%.2f turn=%d str=%.2f->%.2f rate=%.2f->%.2f sprK=%.1f->%.1f",
                  static_cast<unsigned long long>(n),
                  snap.forward_speed_mps,
-                 lsf,
+                 eb,
+                 snap.smooth_gas,
+                 snap.active_gas_turn ? 1 : 0,
                  orig_str, new_str,
                  orig_rate, new_rate,
                  orig_spr_k, new_spr_k);
@@ -1653,18 +1918,22 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
         s_last_summary_ms = now_ms;
         const uint64_t bf = g_boosted_frames.load(std::memory_order_relaxed);
         const uint64_t sr = g_supp_ramps.load(std::memory_order_relaxed);
+        const uint64_t ph = g_post_look_holds.load(std::memory_order_relaxed);
         const uint64_t cc = g_cooldown_clamps.load(std::memory_order_relaxed);
         const uint64_t ml = g_manual_look_skips.load(std::memory_order_relaxed);
         const uint64_t dr = g_drift_skips.load(std::memory_order_relaxed);
+        const uint64_t tw = g_active_gas_turn_wakes.load(std::memory_order_relaxed);
         const uint64_t ld = g_linear_dt_frames.load(std::memory_order_relaxed);
-        const uint64_t tot = bf + sr + cc + ml + dr + ld;
+        const uint64_t tot = bf + sr + ph + cc + ml + dr + tw + ld;
         if (tot != s_last_sum_total) {
             s_last_sum_total = tot;
             log_line(VISE_LOG_INFO, false,
-                     "periodic summary: boosted=%llu supp_ramps=%llu cooldown_clamps=%llu manual_skips=%llu drift_ignored=%llu linear_dt=%llu",
+                     "periodic summary: boosted=%llu post_holds=%llu supp_ramps=%llu cooldown_clamps=%llu turn_wakes=%llu manual_skips=%llu drift_ignored=%llu linear_dt=%llu",
                      static_cast<unsigned long long>(bf),
+                     static_cast<unsigned long long>(ph),
                      static_cast<unsigned long long>(sr),
                      static_cast<unsigned long long>(cc),
+                     static_cast<unsigned long long>(tw),
                      static_cast<unsigned long long>(ml),
                      static_cast<unsigned long long>(dr),
                      static_cast<unsigned long long>(ld));
@@ -1737,16 +2006,48 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
     vise::Vec3 local_vel{};
     const bool vel_ok = invoke_vec3_hb(kNatGetEntitySpeedVector, veh, true, local_vel);
 
+    // Read real vehicle steering angle, yaw angular velocity, and CVehicleControl throttle.
+    float throttle_val = 0.0f;
+    const bool thr_ok = read_vehicle_throttle_safe(veh, throttle_val);
+    float steer_rad = 0.0f;
+    const bool steer_ok = invoke_f32_h(kNatGetVehicleSteeringAngle, veh, steer_rad);
+    vise::Vec3 rot_vel{};
+    const bool rot_ok = invoke_vec3_h(kNatGetEntityRotVelocity, veh, rot_vel);
+
+    float dt_s = 1.0f / 60.0f;
+    if (g_last_tick_ms > 0u && now_ms > g_last_tick_ms) {
+        dt_s = std::clamp(static_cast<float>(now_ms - g_last_tick_ms) * 0.001f, 0.001f, 0.100f);
+    }
+    g_last_tick_ms = now_ms;
+
+    const float gas_raw = thr_ok ? smoothstep01(0.05f, 0.25f, throttle_val) : 0.0f;
+    const float tau_s = (gas_raw > g_smooth_gas)
+        ? g_cfg.throttle_attack_tau_sec.load(std::memory_order_relaxed)
+        : g_cfg.throttle_release_tau_sec.load(std::memory_order_relaxed);
+    const float alpha = 1.0f - std::exp(-dt_s / std::max(tau_s, 0.005f));
+    g_smooth_gas = std::clamp(g_smooth_gas + (gas_raw - g_smooth_gas) * alpha, 0.0f, 1.0f);
+
+    const float steer_thresh = g_cfg.steer_wake_threshold_rad.load(std::memory_order_relaxed);
+    const float yaw_thresh   = g_cfg.yaw_rate_wake_threshold_rps.load(std::memory_order_relaxed);
+    const bool  pressing_gas = (thr_ok && throttle_val >= kGasActiveThreshold) || (g_smooth_gas >= 0.20f);
+    const bool  turning_now  = (steer_ok && std::fabs(steer_rad) >= steer_thresh) ||
+                               (rot_ok && std::fabs(rot_vel.z) >= yaw_thresh);
+    const bool  active_gas_turn = pressing_gas && turning_now;
+
     if (log_diag_now) {
         s_last_diag_ms = now_ms;
         const uint64_t mdl = invoke_u64_handle(kNatGetEntityModel, veh);
         log_line(VISE_LOG_DEBUG, false,
-                 "diag(driver): gcam=%d fpFull=%d fpAct=%d aim=%d beh=%d cine=%d hint=%d faim=%d dby=%d mdl=0x%llX(ok=%d) velOk=%d(%.2f,%.2f,%.2f) | sup=%llu ori=%llu(elig=%llu dir=%llu orb=%llu prof=%llu(cnt=%u) suppHi=%llu(s=%.2f,h=%.2f) man=%llu/%llu drift=%llu clamp=%llu ramp=%llu rev=%d ptr=%llu wr=%llu boost=%llu)",
+                 "diag(driver): gcam=%d fpFull=%d fpAct=%d aim=%d beh=%d cine=%d hint=%d faim=%d dby=%d mdl=0x%llX(ok=%d) velOk=%d(%.2f,%.2f,%.2f) thr=%d(%.2f,sg=%.2f) str=%d(%.2f) yaw=%d(%.2f) turn=%d | sup=%llu ori=%llu(elig=%llu dir=%llu orb=%llu prof=%llu(cnt=%u) suppHi=%llu(s=%.2f,h=%.2f) man=%llu/%llu drift=%llu hold=%llu wake=%llu clamp=%llu ramp=%llu rev=%d ptr=%llu wr=%llu boost=%llu)",
                  gcam ? 1 : 0, fp_full ? 1 : 0, fp_act ? 1 : 0,
                  aim_cam ? 1 : 0, behind ? 1 : 0, cine ? 1 : 0, hint ? 1 : 0,
                  freeaim ? 1 : 0, driveby ? 1 : 0,
                  static_cast<unsigned long long>(mdl), model_ok ? 1 : 0,
                  vel_ok ? 1 : 0, local_vel.x, local_vel.y, local_vel.z,
+                 thr_ok ? 1 : 0, throttle_val, g_smooth_gas,
+                 steer_ok ? 1 : 0, steer_rad,
+                 rot_ok ? 1 : 0, rot_vel.z,
+                 active_gas_turn ? 1 : 0,
                  static_cast<unsigned long long>(g_diag_sup_calls.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_diag_ori_calls.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_diag_ori_not_elig.load(std::memory_order_relaxed)),
@@ -1760,6 +2061,8 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
                  static_cast<unsigned long long>(g_manual_look_skips.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_diag_ori_manual.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_drift_skips.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_post_look_holds.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_active_gas_turn_wakes.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_cooldown_clamps.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_supp_ramps.load(std::memory_order_relaxed)),
                  (now_ms < g_reverse_until_ms || local_vel.y < kReverseThresholdMps) ? 1 : 0,
@@ -1778,6 +2081,7 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
     if (fwd_mps < kReverseThresholdMps) {
         const int cool_ms = g_cfg.reverse_cooldown_ms.load(std::memory_order_relaxed);
         g_reverse_until_ms = now_ms + static_cast<uint64_t>(std::max(0, cool_ms));
+        g_smooth_gas = 0.0f;
         invalidate_drive_state(false);
         return;
     }
@@ -1787,15 +2091,26 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
         return;
     }
 
-    const float min_spd  = g_cfg.min_forward_speed_mps.load(std::memory_order_relaxed);
-    const float full_spd = g_cfg.full_follow_speed_mps.load(std::memory_order_relaxed);
-    const float lsf      = smoothstep01(min_spd, full_spd, fwd_mps);
-    if (lsf <= 0.0001f) {
+    const float min_spd    = g_cfg.min_forward_speed_mps.load(std::memory_order_relaxed);
+    const float full_spd   = g_cfg.full_follow_speed_mps.load(std::memory_order_relaxed);
+    const float launch_min = g_cfg.launch_min_forward_speed_mps.load(std::memory_order_relaxed);
+    const float launch_ful = g_cfg.launch_full_forward_speed_mps.load(std::memory_order_relaxed);
+    const float coast_scl  = g_cfg.coast_boost_scale.load(std::memory_order_relaxed);
+
+    const float coast_f = smoothstep01(min_spd, full_spd, fwd_mps) * coast_scl;
+    const float gas_f   = smoothstep01(launch_min, launch_ful, fwd_mps);
+    const float effective_boost = std::clamp(coast_f + g_smooth_gas * (gas_f - coast_f), 0.0f, 1.0f);
+
+    if (effective_boost <= 0.0001f) {
         invalidate_drive_state(false);
         return;
     }
 
-    publish_drive_state(fwd_mps, lsf);
+    uint16_t flags = 0u;
+    if (active_gas_turn) flags |= kSnapFlagActiveGasTurn;
+    if (pressing_gas)    flags |= kSnapFlagPressingGas;
+    if (turning_now)     flags |= kSnapFlagTurningNow;
+    publish_drive_state(fwd_mps, effective_boost, g_smooth_gas, flags);
 }
 
 void rollback_registrations()
@@ -1840,12 +2155,24 @@ void rollback_registrations()
         g_control_get_entry.store(nullptr, std::memory_order_release);
         g_control_get_input.store(nullptr, std::memory_order_release);
         g_control_read_axis.store(nullptr, std::memory_order_release);
-        g_image_base       = 0;
-        g_image_size       = 0;
-        g_reverse_until_ms = 0u;
-        g_last_cam_epoch   = 0u;
-        g_last_helper_ptr  = nullptr;
-        g_last_qpc_tick    = 0;
+        g_resolve_vehicle.store(nullptr, std::memory_order_release);
+        g_get_vehicle_control.store(nullptr, std::memory_order_release);
+        g_get_vehicle_throttle.store(nullptr, std::memory_order_release);
+        g_image_base           = 0;
+        g_image_size           = 0;
+        g_reverse_until_ms     = 0u;
+        g_smooth_gas           = 0.0f;
+        g_last_tick_ms         = 0u;
+        g_last_cam_epoch       = 0u;
+        g_last_helper_ptr      = nullptr;
+        g_last_qpc_tick        = 0;
+        g_last_sup_epoch       = 0u;
+        g_last_sup_helper      = nullptr;
+        g_in_manual_look       = false;
+        g_has_recent_look      = false;
+        g_look_ramp_started    = false;
+        g_last_genuine_look_ms = 0u;
+        g_look_ramp_start_ms   = 0u;
     }
 }
 
@@ -1917,7 +2244,10 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         verify_signature("GetActiveControl",         kRvaGetActiveControl,         kSigGetActiveControl) &&
         verify_signature("ControlGetEntry",          kRvaControlGetEntry,          kSigControlGetEntry) &&
         verify_signature("ControlGetInput",          kRvaControlGetInput,          kSigControlGetInput) &&
-        verify_signature("ControlReadAxis",          kRvaControlReadAxis,          kSigControlReadAxis);
+        verify_signature("ControlReadAxis",          kRvaControlReadAxis,          kSigControlReadAxis) &&
+        verify_signature("ResolveVehicle",           kRvaResolveVehicle,           kSigResolveVehicle) &&
+        verify_signature("GetVehicleControl",        kRvaGetVehicleControl,        kSigGetVehicleControl) &&
+        verify_signature("GetVehicleThrottle",       kRvaGetVehicleThrottle,       kSigGetVehicleThrottle);
     if (!sigs_ok) {
         rollback_registrations();
         return VISE_OK;
@@ -1933,6 +2263,9 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     g_control_get_entry.store(reinterpret_cast<ControlGetEntryFn>(g_image_base + kRvaControlGetEntry), std::memory_order_release);
     g_control_get_input.store(reinterpret_cast<ControlGetInputFn>(g_image_base + kRvaControlGetInput), std::memory_order_release);
     g_control_read_axis.store(reinterpret_cast<ControlReadAxisFn>(g_image_base + kRvaControlReadAxis), std::memory_order_release);
+    g_resolve_vehicle.store(reinterpret_cast<ResolveVehicleFn>(g_image_base + kRvaResolveVehicle), std::memory_order_release);
+    g_get_vehicle_control.store(reinterpret_cast<GetVehicleControlFn>(g_image_base + kRvaGetVehicleControl), std::memory_order_release);
+    g_get_vehicle_throttle.store(reinterpret_cast<GetVehicleThrottleFn>(g_image_base + kRvaGetVehicleThrottle), std::memory_order_release);
 
     auto st = api.register_hook<void(__fastcall)(void*)>(
         kRvaUpdateSuppression, &detour_update_suppression, &g_orig_update_suppression_raw, &g_hook_update_suppression,
@@ -1986,11 +2319,13 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
                            vise_handle_valid(g_tick_handle);
     if (had_hooks) {
         log_line(VISE_LOG_INFO, true,
-                 "shutdown: unregistering 2 hooks & tick (boosted_frames=%llu linear_dt_frames=%llu supp_ramps=%llu cooldown_clamps=%llu manual_look_skips=%llu drift_ignored=%llu)",
+                 "shutdown: unregistering 2 hooks & tick (boosted_frames=%llu linear_dt_frames=%llu post_holds=%llu supp_ramps=%llu cooldown_clamps=%llu turn_wakes=%llu manual_look_skips=%llu drift_ignored=%llu)",
                  static_cast<unsigned long long>(g_boosted_frames.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_linear_dt_frames.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_post_look_holds.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_supp_ramps.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_cooldown_clamps.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_active_gas_turn_wakes.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_manual_look_skips.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_drift_skips.load(std::memory_order_relaxed)));
     } else {

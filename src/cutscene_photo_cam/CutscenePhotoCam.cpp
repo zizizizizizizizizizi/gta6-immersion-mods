@@ -1,10 +1,11 @@
-// CutscenePhotoCam.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (v3.0.0)
+// CutscenePhotoCam.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (v3.1.0)
 //
 // Turns GTA VI's native Photo Mode into a true zero-jump free camera EVERYWHERE —
 // normal gameplay (on-foot and in-vehicle) AND cutscenes, load-in city cinematics,
 // scripted scenes, and cinematic cameras — while preserving 100% of native Photo Mode
 // features (Lens/FOV, DOF/Aperture/Focus, Roll, Filters, Hide HUD, Capture, Reset Camera,
-// and clean exit back to gameplay):
+// live Free Cam <-> vanilla Orbit Cam switching in normal gameplay Photo Mode, and crisp
+// DLSS + Ray Reconstruction + Raw Reflections + Frame Generation while moving):
 //
 //   1. camPhotoModeDirector::UpdateState (RVA 0x03223910):
 //      Unlocks capability flags so EnsureCamera always instantiates full Photo Mode camera
@@ -13,9 +14,17 @@
 //      while keeping fixed-preview UI screens (photo_flags & 0x10) untouched.
 //   2. PhotoCam_0x12FB39D9::Update (RVA 0x03222D50):
 //      Active for every unlocked Photo Mode free-cam session:
-//        - Sets [cam + 0xC4] |= 0x04 to bypass player-ped orbit tether / collision pull-in /
-//          rewind while preserving native Photo Mode UI Lens/FOV, DOF/Aperture/Focus, Roll,
-//          Filters, HUD hide, and Capture.
+//        - Temporarily sets [cam + 0xC4] (camFrame::m_Flags) |= 0x04 ONLY during orig(cam)
+//          so 0x03222E06 skips player-ped orbit tether / collision pull-in / rewind, then
+//          immediately clears the cut bits (0x0C) on normal moving/idle frames! Leaving
+//          camFrame::FLAG_HAS_CUT_POSITION (0x04) set after orig(cam) caused CViewport::
+//          SetFromCamFrame (0x00874F5D / 0x008753C3) and 0x00347E57 to invalidate prev-view
+//          motion vectors and assert DLSSNR.Reset on every moving frame (root cause of
+//          DLSS/Ray Reconstruction blur/grain during Free Cam motion).
+//        - Supports live Free Cam <-> vanilla Orbit Cam toggle during normal gameplay Photo
+//          Mode via ToggleKey (End) or configurable PadModeToggle (default R3, verified 100%
+//          unused in Photo Studio HUD while L3 is native Reset Camera), with 0.00 m / 0.00 deg
+//          live-frame recapture when switching Orbit -> Free Cam.
 //        - On frame 0, snapshots the exact live camera pose from [dir + 0x280..0x2BF]
 //          (Right/Front/Up + unpacked world Pos) and exact live FOV from [cam + 0x70] before
 //          orig(cam) runs so opening Photo Mode causes ZERO position, angle, roll, or FOV jump.
@@ -65,7 +74,7 @@
 namespace {
 
 constexpr const char* kPluginName    = "CutscenePhotoCam";
-constexpr const char* kPluginVersion = "3.0.0";
+constexpr const char* kPluginVersion = "3.1.0";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 constexpr float kPi     = 3.14159265358979323846f;
@@ -73,10 +82,10 @@ constexpr float kTwoPi  = 6.28318530717958647692f;
 constexpr float kDeg2Rad = kPi / 180.0f;
 constexpr float kMaxPitchRad = 85.0f * kDeg2Rad;
 
-// Native Photo Mode feel constants (v2.4.0): gentle default speed, non-linear stick/trigger
+// Native Photo Mode feel constants (v3.1.0): brisker default speed, non-linear stick/trigger
 // curve, exponential damping, and OrbitOrient hysteresis to prevent double-sensitivity.
-constexpr float kDefaultFreeCamSpeed     = 2.5f;  // m/s (matches normal Photo Mode framing pace)
-constexpr float kDefaultFreeCamLookSpeed = 1.0f;  // rad/s (~57 deg/s) for fallback look
+constexpr float kDefaultFreeCamSpeed     = 2.4f;  // m/s (brisk framing pace; L3/Shift=6.0, Ctrl=0.84)
+constexpr float kDefaultFreeCamLookSpeed = 0.90f; // rad/s (~52 deg/s) for fallback look
 constexpr float kFastSpeedMult           = 2.5f;  // L3 / Shift
 constexpr float kSlowSpeedMult           = 0.35f; // Ctrl
 constexpr float kStickDeadzone           = 0.16f;
@@ -132,8 +141,12 @@ constexpr size_t kOffCamFrameFront        = 0x0030u; // float[4] Front (preserve
 constexpr size_t kOffCamFrameUp           = 0x0040u; // float[4] Up    (preserve w lane)
 constexpr size_t kOffCamFramePos          = 0x0050u; // float[4] 32m XY tile-packed Pos (z raw, w=uint16(tx)|(uint16(ty)<<16))
 constexpr size_t kOffCamFov               = 0x0070u; // float FOV degrees [1..130]
-constexpr size_t kOffCamUpdateFlags       = 0x00C4u; // uint16_t bit 0x04 skips r15 collision/spherecast/rewind
+constexpr size_t kOffCamUpdateFlags       = 0x00C4u; // uint16_t camFrame::m_Flags (+0x20+0xA4): bit 0x04=HasCutPosition, 0x08=HasCutOrientation
 constexpr size_t kOffCamSecFrameRight     = 0x00D0u; // float[4] secondary frame Right (when [cam+0x29C] & 2)
+constexpr size_t kOffCamSecUpdateFlags    = 0x0174u; // uint16_t secondary camFrame::m_Flags (+0xD0+0xA4)
+constexpr uint16_t kCamFlagHasCutPos      = 0x0004u;
+constexpr uint16_t kCamFlagHasCutOrient   = 0x0008u;
+constexpr uint16_t kCamFlagCutMask        = kCamFlagHasCutPos | kCamFlagHasCutOrient;
 constexpr size_t kOffCamFrameSelector     = 0x029Cu; // uint8_t bit 0x02 selects secondary frame
 constexpr size_t kOffCamOrbitYaw          = 0x1260u; // float OrbitOrient yaw (rad, atan2(-front.x, front.y))
 constexpr size_t kOffCamOrbitPitch        = 0x1264u; // float OrbitOrient pitch (rad, asin(front.z))
@@ -191,7 +204,12 @@ struct XInputState {
     uint32_t      dwPacketNumber;
     XInputGamepad Gamepad;
 };
-constexpr uint16_t kPadLeftThumb = 0x0040u;
+constexpr uint16_t kPadBack       = 0x0020u;
+constexpr uint16_t kPadLeftThumb  = 0x0040u;
+constexpr uint16_t kPadRightThumb = 0x0080u;
+constexpr uint16_t kPadLeftShoulder  = 0x0100u;
+constexpr uint16_t kPadRightShoulder = 0x0200u;
+constexpr uint16_t kPadDefaultModeToggle = kPadRightThumb; // R3 (verified 100% unused in live Photo Studio HUD; L3 is native Reset Camera)
 
 using UpdateStateFn        = void(__fastcall*)(void* dir);
 using PhotoCamUpdateFn     = void(__fastcall*)(void* cam);
@@ -261,8 +279,9 @@ std::atomic<float> g_free_cam_radius{60.0f};
 std::atomic<float> g_free_cam_speed{kDefaultFreeCamSpeed};
 std::atomic<float> g_free_cam_look_speed{kDefaultFreeCamLookSpeed};
 std::atomic<float> g_min_wide_fov_deg{75.0f};
-std::atomic<bool>  g_debug_log{false};
-std::atomic<int>   g_toggle_vk{VK_END};
+std::atomic<bool>     g_debug_log{false};
+std::atomic<int>      g_toggle_vk{VK_END};
+std::atomic<uint16_t> g_pad_mode_toggle_mask{kPadDefaultModeToggle};
 
 std::atomic<bool> g_xinput_resolve_tried{false};
 
@@ -270,15 +289,18 @@ std::atomic<bool> g_xinput_resolve_tried{false};
 std::atomic<void*> g_photo_dir{nullptr};
 std::atomic<bool>  g_freecam_session{false};
 std::atomic<bool>  g_session_is_gameplay{false};
+std::atomic<bool>  g_gameplay_mode_free{true}; // live gameplay Free Cam (true) vs vanilla Orbit Cam (false)
 std::atomic<bool>  g_pending_native_reset{false};
 std::atomic<float> g_entry_live_fov{0.0f};
 bool               g_toggle_was_down        = false;
+bool               g_pad_toggle_was_down    = false;
 uint64_t           g_last_key_poll_ms       = 0;
 bool               g_unlocked_this_entry    = false;
 bool               g_logged_cam_this_entry  = false;
 bool               g_logged_disabled_notice = false;
 std::atomic<uint64_t> g_unlock_count{0u};
 std::atomic<uint64_t> g_freecam_frames{0u};
+std::atomic<uint64_t> g_mode_toggles{0u};
 std::mutex         g_fc_roll_mutex;
 FreeCamState       g_fc{};
 
@@ -513,6 +535,33 @@ int parse_vk_name(std::string_view raw, std::string& canonical_out)
     return VK_END;
 }
 
+uint16_t parse_pad_combo(std::string_view raw, std::string& canonical_out)
+{
+    const std::string s = trim_upper(raw);
+    if (s.empty() || s == "NONE" || s == "OFF" || s == "0") {
+        canonical_out = "NONE";
+        return 0u;
+    }
+    if (s == "L3+R3" || s == "LS+RS" || s == "R3+L3" || s == "RS+LS") {
+        canonical_out = "L3+R3";
+        return kPadLeftThumb | kPadRightThumb;
+    }
+    if (s == "R3" || s == "RS") {
+        canonical_out = "R3";
+        return kPadRightThumb;
+    }
+    if (s == "BACK" || s == "VIEW" || s == "SELECT") {
+        canonical_out = "BACK";
+        return kPadBack;
+    }
+    if (s == "LB+RB") {
+        canonical_out = "LB+RB";
+        return kPadLeftShoulder | kPadRightShoulder;
+    }
+    canonical_out = "L3+R3 (fallback)";
+    return kPadDefaultModeToggle;
+}
+
 float read_ini_float(const std::wstring& ini_path, const wchar_t* section,
                      const wchar_t* key, float def_val, float min_val, float max_val)
 {
@@ -544,11 +593,19 @@ void load_config(const std::wstring& ini_path)
     char key_utf8[64] = {};
     WideCharToMultiByte(CP_UTF8, 0, key_w, -1, key_utf8, static_cast<int>(sizeof(key_utf8) - 1), nullptr, nullptr);
 
+    wchar_t pad_w[64] = {};
+    GetPrivateProfileStringW(L"General", L"PadModeToggle", L"R3", pad_w, static_cast<DWORD>(std::size(pad_w)), ini_path.c_str());
+    char pad_utf8[64] = {};
+    WideCharToMultiByte(CP_UTF8, 0, pad_w, -1, pad_utf8, static_cast<int>(sizeof(pad_utf8) - 1), nullptr, nullptr);
+
     std::string key_label;
     const int vk = parse_vk_name(key_utf8, key_label);
+    std::string pad_label;
+    const uint16_t pad_mask = parse_pad_combo(pad_utf8, pad_label);
 
     g_enabled.store(enabled, std::memory_order_relaxed);
     g_gameplay_free_cam.store(gameplay_fc, std::memory_order_relaxed);
+    g_gameplay_mode_free.store(gameplay_fc, std::memory_order_relaxed);
     g_override_script_locks.store(override_locks, std::memory_order_relaxed);
     g_preserve_cutscene_pose.store(preserve_pose, std::memory_order_relaxed);
     g_free_cam_radius.store(radius_m, std::memory_order_relaxed);
@@ -557,13 +614,14 @@ void load_config(const std::wstring& ini_path)
     g_min_wide_fov_deg.store(min_wide_fov, std::memory_order_relaxed);
     g_debug_log.store(debug_log, std::memory_order_relaxed);
     g_toggle_vk.store(vk, std::memory_order_relaxed);
+    g_pad_mode_toggle_mask.store(pad_mask, std::memory_order_relaxed);
 
     log_line(VISE_LOG_INFO, true,
-             "config: Enabled=%d GameplayFreeCam=%d OverrideScriptLocks=%d PreservePose=%d FreeCamRadius=%.1fm Speed=%.1fm/s LookSpeed=%.2frad/s MinWideFov=%.1f DebugLog=%d ToggleKey=%s (vk=0x%02X)",
+             "config: Enabled=%d GameplayFreeCam=%d OverrideScriptLocks=%d PreservePose=%d FreeCamRadius=%.1fm Speed=%.1fm/s LookSpeed=%.2frad/s MinWideFov=%.1f DebugLog=%d ToggleKey=%s (vk=0x%02X) PadModeToggle=%s (0x%04X)",
              enabled ? 1 : 0, gameplay_fc ? 1 : 0, override_locks ? 1 : 0, preserve_pose ? 1 : 0,
              static_cast<double>(radius_m), static_cast<double>(speed_mps), static_cast<double>(look_speed_rps),
              static_cast<double>(min_wide_fov),
-             debug_log ? 1 : 0, key_label.c_str(), vk);
+             debug_log ? 1 : 0, key_label.c_str(), vk, pad_label.c_str(), static_cast<unsigned>(pad_mask));
 }
 
 // ---- Memory, XInput & signature verification --------------------------------------------------
@@ -752,11 +810,22 @@ bool is_gamepad_allowed()
     return pid == GetCurrentProcessId();
 }
 
+void toggle_gameplay_photo_mode(const char* source)
+{
+    const bool next = !g_gameplay_mode_free.load(std::memory_order_acquire);
+    g_gameplay_mode_free.store(next, std::memory_order_release);
+    const uint64_t tc = g_mode_toggles.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    log_line(VISE_LOG_INFO, true,
+             "gameplay photo mode switch #%llu (%s) -> %s",
+             static_cast<unsigned long long>(tc),
+             source,
+             next ? "FREE CAM" : "ORBIT CAM");
+}
+
+bool is_alert_screen_active();
+
 void poll_toggle_hotkey()
 {
-    const int vk = g_toggle_vk.load(std::memory_order_relaxed);
-    if (vk <= 0)
-        return;
     const uint64_t now = GetTickCount64();
     if (now - g_last_key_poll_ms < 32u)
         return;
@@ -771,23 +840,66 @@ void poll_toggle_hotkey()
         s_last_summary_ms = now;
         const uint64_t u = g_unlock_count.load(std::memory_order_relaxed);
         const uint64_t f = g_freecam_frames.load(std::memory_order_relaxed);
-        const uint64_t tot = u + f;
+        const uint64_t t = g_mode_toggles.load(std::memory_order_relaxed);
+        const uint64_t tot = u + f + t;
         if (tot != s_last_sum_total) {
             s_last_sum_total = tot;
             log_line(VISE_LOG_INFO, false,
-                     "periodic summary: unlocks=%llu freecam_frames=%llu",
+                     "periodic summary: unlocks=%llu freecam_frames=%llu mode_toggles=%llu",
                      static_cast<unsigned long long>(u),
-                     static_cast<unsigned long long>(f));
+                     static_cast<unsigned long long>(f),
+                     static_cast<unsigned long long>(t));
         }
     }
 
-    const bool down = is_game_foreground() && ((GetAsyncKeyState(vk) & 0x8000) != 0);
-    if (down && !g_toggle_was_down) {
-        const bool next = !g_enabled.load(std::memory_order_relaxed);
-        g_enabled.store(next, std::memory_order_relaxed);
-        log_line(VISE_LOG_INFO, true, "live toggle -> %s", next ? "ENABLED" : "DISABLED");
+    const bool alert_open = is_alert_screen_active();
+    const bool in_gameplay_photo =
+        !alert_open &&
+        g_freecam_session.load(std::memory_order_acquire) &&
+        g_session_is_gameplay.load(std::memory_order_acquire) &&
+        g_enabled.load(std::memory_order_relaxed) &&
+        g_preserve_cutscene_pose.load(std::memory_order_relaxed);
+
+    const int vk = g_toggle_vk.load(std::memory_order_relaxed);
+    if (vk > 0) {
+        const bool down = is_game_foreground() && ((GetAsyncKeyState(vk) & 0x8000) != 0);
+        if (down && !g_toggle_was_down) {
+            if (in_gameplay_photo) {
+                toggle_gameplay_photo_mode("keyboard");
+            } else {
+                const bool next = !g_enabled.load(std::memory_order_relaxed);
+                g_enabled.store(next, std::memory_order_relaxed);
+                log_line(VISE_LOG_INFO, true, "live toggle -> %s", next ? "ENABLED" : "DISABLED");
+            }
+        }
+        g_toggle_was_down = down;
     }
-    g_toggle_was_down = down;
+
+    // Controller Free Cam <-> Orbit Cam live toggle strictly inside normal gameplay Photo Mode
+    // (cutscenes/cinematics stay Free Cam unlocked). Polls System32 XInput slots 0..3.
+    const uint16_t pad_mask = g_pad_mode_toggle_mask.load(std::memory_order_relaxed);
+    if (in_gameplay_photo && pad_mask != 0u && is_gamepad_allowed()) {
+        resolve_xinput();
+        const auto xinput_fn = std::atomic_ref<XInputGetStateFn>(g_xinput_get_state).load(std::memory_order_acquire);
+        bool pad_down = false;
+        if (xinput_fn) {
+            for (uint32_t slot = 0u; slot < 4u; ++slot) {
+                XInputState pad{};
+                if (xinput_fn(slot, &pad) != 0u)
+                    continue;
+                if ((pad.Gamepad.wButtons & pad_mask) == pad_mask) {
+                    pad_down = true;
+                    break;
+                }
+            }
+        }
+        if (pad_down && !g_pad_toggle_was_down) {
+            toggle_gameplay_photo_mode("gamepad");
+        }
+        g_pad_toggle_was_down = pad_down;
+    } else {
+        g_pad_toggle_was_down = false;
+    }
 }
 
 // Reads GTA VI's live Photo Mode UI Roll slider angle ONLY after camPhotoModeSettingsBehavior::OnActivate
@@ -895,10 +1007,14 @@ void __fastcall detour_update_state(void* dir)
 
     // Binary-verified (1.0.2.1): camPhotoModeDirector::Update (0x00BE0780) clears
     // [dir + 0x436] & 0x08 (Reset Camera request) at RVA 0x00BE0878 AFTER UpdateState
-    // returns and BEFORE PhotoCam_0x12FB39D9::Update runs. Capture it here so native
-    // Reset Camera (LS / Ctrl) always resets our free-cam cleanly to the initial shot.
+    // returns and BEFORE PhotoCam_0x12FB39D9::Update runs. Capture it here ONLY while Free Cam
+    // is active so a native Reset Camera done in vanilla Orbit Cam never fires later on re-entry.
+    const bool freecam_consuming_reset =
+        g_freecam_session.load(std::memory_order_acquire) &&
+        (!g_session_is_gameplay.load(std::memory_order_acquire) ||
+         g_gameplay_mode_free.load(std::memory_order_acquire));
     uint8_t pre_lock436 = 0u;
-    if (dir && safe_read_pod(dir_addr + kOffDirectorLockFlags, pre_lock436) &&
+    if (freecam_consuming_reset && dir && safe_read_pod(dir_addr + kOffDirectorLockFlags, pre_lock436) &&
         (pre_lock436 & 0x08u) != 0u) {
         g_pending_native_reset.store(true, std::memory_order_release);
     }
@@ -910,9 +1026,11 @@ void __fastcall detour_update_state(void* dir)
     orig(dir);
 
     uint8_t post_lock436 = 0u;
-    if (dir && safe_read_pod(dir_addr + kOffDirectorLockFlags, post_lock436) &&
+    if (freecam_consuming_reset && dir && safe_read_pod(dir_addr + kOffDirectorLockFlags, post_lock436) &&
         (post_lock436 & 0x08u) != 0u) {
         g_pending_native_reset.store(true, std::memory_order_release);
+    } else if (!freecam_consuming_reset) {
+        g_pending_native_reset.store(false, std::memory_order_release);
     }
 
     poll_toggle_hotkey();
@@ -940,9 +1058,11 @@ void __fastcall detour_update_state(void* dir)
     if ((photo_flags & 0x20u) == 0 || (flags434 & 0x02u) == 0) {
         g_freecam_session.store(false, std::memory_order_release);
         g_session_is_gameplay.store(false, std::memory_order_release);
+        g_gameplay_mode_free.store(g_gameplay_free_cam.load(std::memory_order_relaxed), std::memory_order_release);
         g_unlocked_this_entry    = false;
         g_logged_cam_this_entry  = false;
         g_logged_disabled_notice = false;
+        g_pad_toggle_was_down    = false;
         reset_freecam_state();
         return;
     }
@@ -1079,7 +1199,7 @@ void write_cam_frame(uint8_t* c, Vec3 right, Vec3 front, Vec3 up, Vec3 world_pos
     }
 }
 
-void init_freecam_from_snapshot(void* cam, const uint8_t* dir)
+void init_freecam_from_snapshot(void* cam, const uint8_t* dir, bool prefer_live_cam_frame)
 {
     const uint64_t cam_addr = reinterpret_cast<uint64_t>(cam);
     const uint64_t dir_addr = reinterpret_cast<uint64_t>(dir);
@@ -1089,7 +1209,7 @@ void init_freecam_from_snapshot(void* cam, const uint8_t* dir)
     Vec3 anchor{};
 
     bool used_snapshot = false;
-    if (dir) {
+    if (!prefer_live_cam_frame && dir) {
         float sr[4] = {}, sf[4] = {}, su[4] = {}, sp[4] = {};
         if (safe_read_pod(dir_addr + kOffDirectorCamRight, sr) &&
             safe_read_pod(dir_addr + kOffDirectorCamFront, sf) &&
@@ -1111,11 +1231,16 @@ void init_freecam_from_snapshot(void* cam, const uint8_t* dir)
     }
 
     if (!used_snapshot) {
+        size_t base_off = kOffCamFrameRight;
+        uint8_t frame_sel = 0u;
+        if (safe_read_pod(cam_addr + kOffCamFrameSelector, frame_sel) && (frame_sel & 0x02u) != 0u) {
+            base_off = kOffCamSecFrameRight;
+        }
         float cr[4] = {}, cf[4] = {}, cu[4] = {}, cp[4] = {};
-        if (safe_read_pod(cam_addr + kOffCamFrameRight, cr) &&
-            safe_read_pod(cam_addr + kOffCamFrameFront, cf) &&
-            safe_read_pod(cam_addr + kOffCamFrameUp, cu) &&
-            safe_read_pod(cam_addr + kOffCamFramePos, cp)) {
+        if (safe_read_pod(cam_addr + base_off + 0x00u, cr) &&
+            safe_read_pod(cam_addr + base_off + 0x10u, cf) &&
+            safe_read_pod(cam_addr + base_off + 0x20u, cu) &&
+            safe_read_pod(cam_addr + base_off + 0x30u, cp)) {
             init_right = vec_normalize({ cr[0], cr[1], cr[2] }, init_right);
             init_front = vec_normalize({ cf[0], cf[1], cf[2] }, init_front);
             init_up    = vec_normalize({ cu[0], cu[1], cu[2] }, init_up);
@@ -1206,27 +1331,27 @@ void __fastcall detour_photo_cam_update(void* cam)
         return;
     }
 
-    // Pass through untouched whenever free-cam session is inactive or disabled.
+    // Pass through untouched whenever free-cam session is inactive, disabled, OR the user
+    // toggled to vanilla Orbit Cam live during normal gameplay Photo Mode.
+    const bool is_gameplay = g_session_is_gameplay.load(std::memory_order_acquire);
+    const bool mode_wants_freecam = !is_gameplay || g_gameplay_mode_free.load(std::memory_order_acquire);
     if (!cam || !g_freecam_session.load(std::memory_order_acquire) ||
         !g_enabled.load(std::memory_order_relaxed) ||
-        !g_preserve_cutscene_pose.load(std::memory_order_relaxed)) {
+        !g_preserve_cutscene_pose.load(std::memory_order_relaxed) ||
+        !mode_wants_freecam) {
         bool was_our_cam = false;
-        bool had_set_flag = false;
         {
             std::lock_guard<std::mutex> lock(g_fc_roll_mutex);
             if (cam && g_fc.active_cam == cam) {
-                was_our_cam  = true;
-                had_set_flag = g_fc.set_flag_0x04;
+                was_our_cam = true;
             }
         }
         if (was_our_cam) {
-            if (had_set_flag) {
-                const uint64_t cam_addr = reinterpret_cast<uint64_t>(cam);
-                uint16_t upd_flags = 0u;
-                if (safe_read_pod(cam_addr + kOffCamUpdateFlags, upd_flags)) {
-                    upd_flags = static_cast<uint16_t>(upd_flags & ~0x0004u);
-                    (void)safe_write_pod(cam_addr + kOffCamUpdateFlags, upd_flags);
-                }
+            const uint64_t cam_addr = reinterpret_cast<uint64_t>(cam);
+            uint16_t upd_flags = 0u;
+            if (safe_read_pod(cam_addr + kOffCamUpdateFlags, upd_flags)) {
+                const uint16_t clean_flags = static_cast<uint16_t>(upd_flags & ~kCamFlagCutMask);
+                (void)safe_write_pod(cam_addr + kOffCamUpdateFlags, clean_flags);
             }
             reset_freecam_state();
         }
@@ -1255,14 +1380,29 @@ void __fastcall detour_photo_cam_update(void* cam)
         }
     }
 
-    // Suppress player-ped collision pull-in / spherecast / orbit rewind in 0x03222D50
-    // while keeping native Photo Mode UI FOV, DOF/Aperture/Focus, Roll, Filters & Capture intact.
-    uint16_t upd_flags = 0u;
-    bool had_flag_0x04 = true;
-    if (safe_read_pod(cam_addr + kOffCamUpdateFlags, upd_flags)) {
-        had_flag_0x04 = (upd_flags & 0x0004u) != 0u;
-        const uint16_t patched_flags = static_cast<uint16_t>(upd_flags | 0x0004u);
+    // Temporarily set [cam + 0xC4] (camFrame::m_Flags) |= FLAG_HAS_CUT_POSITION (0x04) ONLY
+    // during orig(cam) so PhotoCam_0x12FB39D9::Update (0x03222E06) skips player-ped collision
+    // pull-in / spherecast / orbit rewind while keeping native Photo Mode UI Lens/FOV, DOF,
+    // Roll, Filters & Capture intact.
+    // CRITICAL (v3.1.0 DLSS/RR fix): NEVER leave bit 0x04 set after orig(cam) returns!
+    // CViewport::SetFromCamFrame (0x00874F5D / 0x008753C3) and 0x00347E57 treat bit 0x04 as a
+    // camera cut, clearing prev-view motion vectors & asserting DLSSNR.Reset on every moving frame!
+    uint16_t orig_upd_flags = 0u;
+    const bool have_upd_flags = safe_read_pod(cam_addr + kOffCamUpdateFlags, orig_upd_flags);
+    if (have_upd_flags) {
+        const uint16_t patched_flags = static_cast<uint16_t>(orig_upd_flags | kCamFlagHasCutPos);
         (void)safe_write_pod(cam_addr + kOffCamUpdateFlags, patched_flags);
+    }
+
+    // Check before orig(cam) whether this is an in-session Orbit -> Free Cam live toggle
+    // (director params are already initialized: cap435 & 0x08 != 0) vs fresh Photo Mode entry.
+    bool is_live_reentry_from_orbit = false;
+    if (pre_active_cam != cam && is_gameplay && d != nullptr) {
+        uint8_t cap435 = 0u;
+        if (safe_read_pod(dir_addr + kOffDirectorCapFlags, cap435) &&
+            (cap435 & kDirectorCapParamsReady) != 0u) {
+            is_live_reentry_from_orbit = true;
+        }
     }
 
     orig(cam);
@@ -1277,13 +1417,18 @@ void __fastcall detour_photo_cam_update(void* cam)
     }
     const bool is_entry_frame = (cur_active_cam != cam);
     if (is_entry_frame) {
-        init_freecam_from_snapshot(cam, d);
+        // When toggling Orbit Cam -> Free Cam live inside gameplay Photo Mode, capture the
+        // exact live Orbit camera frame from [cam + 0x20..0x5F] (0.00 m / 0.00 deg jump!).
+        // On fresh Photo Mode entry, snapshot [dir + 0x280..0x2BF] before OnActivate clamps orbit.
+        init_freecam_from_snapshot(cam, d, is_live_reentry_from_orbit);
         std::lock_guard<std::mutex> lock(g_fc_roll_mutex);
-        g_fc.set_flag_0x04 = !had_flag_0x04;
+        g_fc.set_flag_0x04 = false;
     }
 
-    // Ensure exact entry FOV on Frame 0 before any user Lens slider input.
-    if (is_entry_frame && std::isfinite(g_fc.init_fov) && g_fc.init_fov >= 5.0f && g_fc.init_fov <= 125.0f) {
+    // Ensure exact entry FOV on Frame 0 before any user Lens slider input (only on fresh entry,
+    // not when re-entering Free Cam live from Orbit where user may have tuned the Lens slider).
+    if (is_entry_frame && !is_live_reentry_from_orbit &&
+        std::isfinite(g_fc.init_fov) && g_fc.init_fov >= 5.0f && g_fc.init_fov <= 125.0f) {
         (void)safe_write_pod(cam_addr + kOffCamFov, g_fc.init_fov);
     }
 
@@ -1440,7 +1585,8 @@ void __fastcall detour_photo_cam_update(void* cam)
     const bool native_reset_now = d != nullptr && safe_read_pod(dir_addr + kOffDirectorLockFlags, lock436) &&
                                   ((lock436 & 0x08u) != 0u);
     const bool native_reset = g_pending_native_reset.exchange(false, std::memory_order_acq_rel) || native_reset_now;
-    if (kb_reset_edge || native_reset) {
+    const bool did_reset = kb_reset_edge || native_reset;
+    if (did_reset) {
         g_fc.free_pos           = g_fc.anchor_pos;
         g_fc.vel_world          = {};
         g_fc.yaw                = g_fc.init_yaw;
@@ -1505,7 +1651,35 @@ void __fastcall detour_photo_cam_update(void* cam)
         }
     }
 
-    // 3. Publish exact frame (fail-closed if any angle/position became non-finite).
+    // 3. Restore camFrame::m_Flags ([cam + 0xC4]) so DLSS + Ray Reconstruction + Raw Reflections
+    //    receive accurate continuous camera motion vectors while Free Cam moves!
+    //    - Read post_upd_flags after orig(cam) so any non-cut bits orig(cam) updated are preserved.
+    //    - On Reset Camera teleport (did_reset): assert 0x0C for that single frame to flush ghosting.
+    //    - On fresh entry (is_entry_frame && !is_live_reentry_from_orbit): preserve vanilla cut bits.
+    //    - On all normal moving/idle frames (and live Orbit->Free handoff): clear cut bits (0x0C).
+    if (have_upd_flags) {
+        uint16_t post_upd_flags = orig_upd_flags;
+        (void)safe_read_pod(cam_addr + kOffCamUpdateFlags, post_upd_flags);
+        uint16_t final_flags = static_cast<uint16_t>(post_upd_flags & ~kCamFlagCutMask);
+        if (did_reset) {
+            final_flags = static_cast<uint16_t>(post_upd_flags | kCamFlagCutMask);
+        } else if (is_entry_frame && !is_live_reentry_from_orbit) {
+            final_flags = static_cast<uint16_t>((post_upd_flags & ~kCamFlagCutMask) | (orig_upd_flags & kCamFlagCutMask));
+        }
+        (void)safe_write_pod(cam_addr + kOffCamUpdateFlags, final_flags);
+        uint8_t frame_sel = 0u;
+        if (safe_read_pod(cam_addr + kOffCamFrameSelector, frame_sel) && (frame_sel & 0x02u) != 0u) {
+            uint16_t sec_flags = 0u;
+            if (safe_read_pod(cam_addr + kOffCamSecUpdateFlags, sec_flags)) {
+                const uint16_t final_sec = did_reset
+                    ? static_cast<uint16_t>(sec_flags | kCamFlagCutMask)
+                    : static_cast<uint16_t>(sec_flags & ~kCamFlagCutMask);
+                (void)safe_write_pod(cam_addr + kOffCamSecUpdateFlags, final_sec);
+            }
+        }
+    }
+
+    // 4. Publish exact frame (fail-closed if any angle/position became non-finite).
     if (!std::isfinite(g_fc.yaw) || !std::isfinite(g_fc.pitch) || !std::isfinite(total_roll) ||
         !vec_finite(g_fc.free_pos)) {
         return;
@@ -1743,9 +1917,10 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
 
     if (had_hooks) {
         log_line(VISE_LOG_INFO, true,
-                 "shutdown: unregistering all 3 hooks (total_unlocks=%llu freecam_frames=%llu)",
+                 "shutdown: unregistering all 3 hooks (total_unlocks=%llu freecam_frames=%llu mode_toggles=%llu)",
                  static_cast<unsigned long long>(g_unlock_count.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(g_freecam_frames.load(std::memory_order_relaxed)));
+                 static_cast<unsigned long long>(g_freecam_frames.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_mode_toggles.load(std::memory_order_relaxed)));
     } else {
         log_line(VISE_LOG_INFO, true, "shutdown: inert (no active hooks)");
     }

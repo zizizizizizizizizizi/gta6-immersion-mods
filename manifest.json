@@ -1,6 +1,6 @@
 {
   "schema": "gta6-mod-pack.v1",
-  "pack_version": "2026.12.23-r2",
+  "pack_version": "2026.12.24-r1",
   "target_game_build": "1.0.2.1",
   "requires": {
     "runner": "skuza-oss/vodka",
@@ -165,28 +165,29 @@
       "id": "cutscene_photo_cam",
       "name": "Photo Mode Free Camera (All Gameplay & Cutscenes)",
       "type": "asi",
-      "version": "3.0.0",
+      "version": "3.1.0",
       "source": "src/cutscene_photo_cam/CutscenePhotoCam.cpp",
       "hotkeys": [
-        "End"
+        "End",
+        "R3"
       ],
       "save_safe": true,
-      "summary": "Turns Photo Mode into a true zero-jump 60 m free camera everywhere (normal on-foot/in-vehicle gameplay AND story cutscenes, cinematics, and forced cameras) while preserving exact entry pose, upright roll, and FOV (zero jump/zoom/orbit-snap), with calm 1.2 m/s framing movement (L3/Shift fast move, Ctrl precision), 0.75 rad/s look speed, working Reset Camera back to exact entry pose, all native Photo Mode UI features intact, and zero hot-path frame hitches. Set GameplayFreeCam=0 in .ini to restrict to cutscenes only; live End toggle.",
+      "summary": "Turns Photo Mode into a true zero-jump 60 m free camera everywhere (normal on-foot/in-vehicle gameplay AND story cutscenes, cinematics, and forced cameras) while preserving exact entry pose, upright roll, and FOV, with razor-sharp DLSS/Ray Reconstruction motion clarity (clears engine camera-cut reset bits on moving frames), brisk 2.4 m/s framing movement (L3/Shift fast move, Ctrl precision), live Free <-> Orbit toggle on R3/End outside cutscenes, working Reset Camera back to exact entry pose, all native Photo Mode UI features intact, and zero hot-path hitches.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/CutscenePhotoCam.asi",
           "install_rel": "bin/plugins/CutscenePhotoCam.asi",
-          "sha256": "4b7f848143a2902151cd659f5cee22e2b55550580440112864a330043aeb33f9",
-          "size_bytes": 265216,
+          "sha256": "523bec09d22ddb1fb056a6361adfa052f6b1811201d1cdc8c64a4f25bdb374e4",
+          "size_bytes": 267776,
           "preserve_if_exists": false
         },
         {
           "kind": "config",
           "pack_rel": "pack/bin/plugins/CutscenePhotoCam.ini",
           "install_rel": "bin/plugins/CutscenePhotoCam.ini",
-          "sha256": "1a9381a2cea99aa39669b39f5c777a2ceb90cb85da8a878cc4776db34a41a529",
-          "size_bytes": 1603,
+          "sha256": "441f690e78d4cc8e391cdf43fcdfe28a0b9242f7dc63a9b01c7793a246404ff5",
+          "size_bytes": 2052,
           "preserve_if_exists": true
         }
       ],
@@ -196,26 +197,26 @@
       "id": "innocent_bystander",
       "name": "Innocent Bystander Police Blame Fix",
       "type": "asi",
-      "version": "1.3.0",
+      "version": "1.4.0",
       "source": "src/innocent_bystander/InnocentBystander.cpp",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Prevents police from blaming you for nearby ambient NPC violence you did not start, tracks self-defense (including attacks and rams against your vehicle) so defending yourself against an attacker does not trigger unfair wanted stars, logs key blame-suppression/self-defense events cleanly with zero hot-path hitches, and leaves real player-initiated crimes and missions untouched.",
+      "summary": "Prevents police from blaming you for nearby ambient NPC violence you did not start, tracks self-defense (including attacks and rams against your vehicle), and adds Good Samaritan active-shooter defense so helping cops or civilians against a confirmed active shooter does not trigger police aggro\u2014while keeping hitting/aiming at cops or innocent civilians, carjacking, unrelated crimes, and missions 100% vanilla.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/InnocentBystander.asi",
           "install_rel": "bin/plugins/InnocentBystander.asi",
-          "sha256": "2d9074aaae75c19ae35057b066e9104118ee9730fc5a8c2e22822566b70d72fd",
-          "size_bytes": 238592,
+          "sha256": "bd62def7bb0d9711a8cae478d5e5bb050e8b5f0c27d9b5b373216204ddab74d6",
+          "size_bytes": 250880,
           "preserve_if_exists": false
         },
         {
           "kind": "config",
           "pack_rel": "pack/bin/plugins/InnocentBystander.ini",
           "install_rel": "bin/plugins/InnocentBystander.ini",
-          "sha256": "9289a3007b59209cdcb2ab37b6ecb5a8474d66dce95ba55a67b90f28aa80aec1",
-          "size_bytes": 704,
+          "sha256": "fbdfc53daf8b02a31deb490d0f511c33b859963d91a6251052d09fe5392add2a",
+          "size_bytes": 926,
           "preserve_if_exists": true
         }
       ],
@@ -308,17 +309,17 @@
       "id": "gym_showers",
       "name": "Gym Bathroom Showers",
       "type": "luau",
-      "version": "3.3.0",
+      "version": "3.4.0",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Interactive gym, club, and beach showers with true vanilla safehouse parity: dead-center chrome rain-showerhead water alignment and wall-valve prompt anchoring strictly calibrated to verified indoor shower stalls (zero false prompts on gym clothes lockers, zero indoor object scans) plus verified outdoor beach shower poles, native GTA VI SHOWER audio (with looped spatial fallback), real inventory-based Modmee-compatible undress with guaranteed exact re-dress across every exit/interruption/respawn path, natural prop-free upright standing shower pose with walk-away cancel, first-person & camera-fade resilience, blood/dirt/sweat cleaning with wetness ramp, and auto-sync with shower_cam_unlock.",
+      "summary": "Interactive gym, club, and beach showers with true vanilla safehouse parity: dead-center chrome rain-showerhead water alignment and wall-valve prompt anchoring strictly calibrated to verified indoor shower stalls (zero false prompts on lockers) plus verified outdoor beach shower poles, native GTA VI SHOWER audio (with looped spatial fallback), real inventory-based Modmee-compatible undress with guaranteed exact re-dress across every exit/interruption/respawn path, natural prop-free upright standing shower pose, exact vanilla Shower Focus restore & temporary Focus boost, blood/dirt/sweat cleaning with wetness ramp, and auto-sync with shower_cam_unlock.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/gym_showers.luau",
           "install_rel": "bin/scripts/gym_showers.luau",
-          "sha256": "899b5197605fa8fb71a3d358e02c7398794ba78d46a624064d73853b5e8d883b",
-          "size_bytes": 75443,
+          "sha256": "e2948c53c4adbbe60fcbd978b6729f29d4e704a4596801435443a261a4cbd4b4",
+          "size_bytes": 76906,
           "preserve_if_exists": false
         },
         {
@@ -360,17 +361,17 @@
       "id": "world_seating",
       "name": "World Seating",
       "type": "luau",
-      "version": "1.2.0",
+      "version": "1.3.0",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Sit on 242 verified cafe/patio chairs, armchairs, barstools, benches, sofas, and beach loungers with line-of-sight & occupancy checks, automatic Partner Auto-Sit, hardened entity/loading-screen safety, and clean stand-up on movement, aiming, damage, wanted level, or missions.",
+      "summary": "Sit on verified cafe/patio chairs, armchairs, barstools, benches, sofas, beach loungers, and Marbles Diner double-sided diner booths with line-of-sight & occupancy checks, automatic Partner Auto-Sit, hardened entity/loading-screen safety, clean PromptHub cooperation with motel_sleep indoor couch rest, and instant stand-up on movement, aiming, damage, wanted level, or missions.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/world_seating.luau",
           "install_rel": "bin/scripts/world_seating.luau",
-          "sha256": "b99b831b56b4b2ae336646e1dda5ecb43874dce9251e75260ff4201a3ae2a3b6",
-          "size_bytes": 61958,
+          "sha256": "7b1fdd4491b2d0d73a408048265ab9eefd92600e1b56499a1b08b6691a81c57e",
+          "size_bytes": 67974,
           "preserve_if_exists": false
         }
       ],
@@ -384,17 +385,17 @@
       "id": "motel_sleep",
       "name": "Motel, Hotel & Safehouse Sleeping",
       "type": "luau",
-      "version": "1.1.0",
+      "version": "2.0.0",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Adds runtime-only +8h sleeping via PromptHub across 27 motels/hotels ($25 verified cash deduction), 14 safehouses (free), indoor beds, and settled bench/chair naps (cooperating with world_seating), with cross-tick screen-fade revocation safety and zero save-file mutations.",
+      "summary": "Complete runtime-only rest & motel overhaul with zero save writes: 31 audited native Pause Map bed pins across Leonida (with real names & waypoint pinging, zero distant minimap clutter), exact vanilla Sleep recovery (full Health/Focus, clears Tiredness, glowing Stamina capacity boost on real beds), both-protagonist Tiredness sync across ALL sleep sources including vanilla safehouse beds, balanced parked car naps (capped at 2 consecutive without full bed stamina boost; strictly stationary with red-light/menu/phone guards), unlimited stock RV/camper mobile beds (Journey, Moocher, Trotter, Voyager), strictly indoor/garage couch rest (cooperating cleanly with world_seating), and runtime-only mission-gated motel room door unlocking for Starlet Motel, Sweetbay Inn, Big Day Motel, and Easy Inn.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/motel_sleep.luau",
           "install_rel": "bin/scripts/motel_sleep.luau",
-          "sha256": "91387b02253fcf9435bf73e806c2b4403b2576b3dd15940edc1bad8f920a13da",
-          "size_bytes": 36433,
+          "sha256": "4e836d8c89877722359164d5dfbf52e9c0db420608f11f8888465c00bd4e23b7",
+          "size_bytes": 89482,
           "preserve_if_exists": false
         }
       ],
@@ -408,26 +409,26 @@
       "id": "aggressive_drive_cam",
       "name": "Aggressive Vehicle Camera Follow",
       "type": "asi",
-      "version": "1.5.0",
+      "version": "1.6.0",
       "source": "src/aggressive_drive_cam/AggressiveDriveCam.cpp",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Strengthens third-person vehicle follow-camera auto-centering around low-speed and tight corners (tunable in AggressiveDriveCam.ini): removes the broken _IS_VEHICLE_CAM_RENDERING gate, adds a configurable 15% right-stick deadzone (ManualLookDeadzone=0.15) so subtle controller stick drift never suppresses auto-centering, cuts slow 1-2 s vanilla post-look recovery to a snappy 0.25 s ramp (tightening on corners), and yields cleanly to genuine manual look, VODKA F8, reverse gear, drive-by aiming, first-person view, cinematic auto-drive, Photo Mode, SimpleCamera, and cutscenes; zero DX12 hooks.",
+      "summary": "Strengthens third-person vehicle follow-camera auto-centering with natural feel (tunable in AggressiveDriveCam.ini): hysteresis right-stick deadzone (0.08/0.04) immune to stick drift, relaxed 1.40 s post-look hold on straights (waking in 0.60 s on active turns), smooth throttle-proportional coasting (0.32x when gliding off gas) with instant 0-to-move acceleration boost around corners, monotonic ramp recovery, and clean yielding to manual look, VODKA F8, reverse gear, drive-by aiming, first-person view, cinematic auto-drive, Photo Mode, SimpleCamera, and cutscenes; zero DX12 hooks.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/AggressiveDriveCam.asi",
           "install_rel": "bin/plugins/AggressiveDriveCam.asi",
-          "sha256": "ea002cb1a24bd7eb746e4c86edede6b9a64bc3f061f08550f0ce561981d5df60",
-          "size_bytes": 242176,
+          "sha256": "76c48d53a90a6456e81db0d551e53cd34a60451fabec39066f5416b419f3ba01",
+          "size_bytes": 248832,
           "preserve_if_exists": false
         },
         {
           "kind": "config",
           "pack_rel": "pack/bin/plugins/AggressiveDriveCam.ini",
           "install_rel": "bin/plugins/AggressiveDriveCam.ini",
-          "sha256": "bed0ca4f3af56c4e70e6cfbf9663d2240cc7f1689bef37fd45b9f01669e5f918",
-          "size_bytes": 3923,
+          "sha256": "838e387794074c827f804d6e009589f1382c1a7d27d6459e7821da9bb51f9535",
+          "size_bytes": 4824,
           "preserve_if_exists": true
         }
       ],
@@ -437,26 +438,26 @@
       "id": "custom_radio",
       "name": "Custom Radio Songs",
       "type": "asi",
-      "version": "2.2.0",
+      "version": "3.0.0",
       "source": "src/custom_radio/CustomRadio.cpp",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Drop your own .mp3/.flac/.m4a/.wav tracks into vise-mods/custom-radio/stations/<station>/ (survives VODKA bin/ swaps; no copyrighted audio included). Real-time 48 kHz mix-frame-paced car-radio injector (zero speed-up/static/handoff spikes) with rock-steady loudness (corrected downstream WP_HEADROOM + TrackType1/TrackType3 transition & DJ ducking neutralization), vanilla-style per-station live-broadcast persistence with sample-accurate seeking, native 3D spatialization, seamless outside-speaker playback, instant collision-free Artist/Title HUD, zero dead-air EOF transitions, and 100% pass-through when empty.",
+      "summary": "Drop your own .mp3/.flac/.m4a/.wav tracks into vise-mods/custom-radio/stations/<station>/ (survives VODKA bin/ swaps; no copyrighted audio included). Lock-free 48 kHz 4-stream MultiAudioStreamer<4> with universal world sync across player car, NPC cars, boomboxes, world speakers, and earbuds (preserving native 3D spatialization/occlusion/Doppler), zero-flicker Frame-0 Artist/Title HUD via 64-pair exclusive-lease PRD0 label pool with live 24-station collision avoidance, zero split-second vanilla audio bleed via sample-0 pre-ducking and 4.5s warm stream retention across gas-station repairs/retunes/brief exits, rock-steady loudness with DJ talkover neutralization across all world emitters, vanilla-style per-station broadcast persistence, seamless EOF continuation across driving/parked/idle/cinematic states, and 100% pass-through when empty.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/CustomRadio.asi",
           "install_rel": "bin/plugins/CustomRadio.asi",
-          "sha256": "b4801e8d139ec8ecf0caf1fc1f09586df873a329c9ab5240bc8d8bc3d8427c07",
-          "size_bytes": 388096,
+          "sha256": "4c534fffb80e720f9c32e28ffc2f1bb4fa328ec1395d331d54b79f0a33d14ad0",
+          "size_bytes": 426496,
           "preserve_if_exists": false
         },
         {
           "kind": "config",
           "pack_rel": "pack/bin/plugins/CustomRadio.ini",
           "install_rel": "bin/plugins/CustomRadio.ini",
-          "sha256": "c00742bc5018509654b428485d3ab9356ab8ca22ee465c2350f8d06daefab043",
-          "size_bytes": 2989,
+          "sha256": "f2dc724e05135c0bf2d8851d611eb6da7ef1d6fb9f5140a184ec3277bd3c1250",
+          "size_bytes": 3081,
           "preserve_if_exists": true
         },
         {

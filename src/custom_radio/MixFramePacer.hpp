@@ -1,11 +1,13 @@
 #pragma once
 // MixFramePacer.hpp — Real-time-safe per-mix-tick audio pacer, sticky primary wave-player owner,
-// headroom compensation, and neutral RadioTrackMixParams helper for CustomRadio v2.2.0.
+// sample-0 pre-ducking (zero vanilla bleed), headroom compensation, and neutral RadioTrackMixParams
+// helper for CustomRadio v3.0.0.
 //
 // Binary-verified GTA VI 1.0.2.1 architecture:
 //   - A single streaming radio track (`audStreamingSound` 0x04FFF770) allocates STRICTLY ONE
-//     `audWavePlayer*` ([rsi+0x12E]) and attaches ALL child `audEnvironmentSound` car/3D
-//     speakers to that exact same `wavePlayerId`.
+//     `audWavePlayer*` ([rsi+0x12E]) and attaches ALL child `audEnvironmentSound` emitters
+//     (player car, NPC cars, boomboxes, world speakers, player earbuds) tuned to that station
+//     to that exact same `wavePlayerId`.
 //   - However, `[wp+0x34]` (`WP_SOUND_ID`) is the station-level `audSyncId` (e.g. 19 for
 //     Emotion 98.3), which is SHARED simultaneously across:
 //       * Outgoing `TrackType1` + Incoming `TrackType1` during vanilla crossfades
@@ -14,16 +16,16 @@
 //   - Duplicating custom PCM into concurrent secondary `audWavePlayer*` instances sharing the
 //     same `WP_SOUND_ID` causes +6.02 dB crossfade surges and speech-bus EQ/volume jumps!
 //
-// MixFramePacer v2.2.0 guarantees:
-//   1. Sticky `primary_wp_` pointer identity: strictly ONE `audWavePlayer*` plays custom PCM.
-//   2. Any concurrent secondary `audWavePlayer*` sharing `WP_SOUND_ID` while `primary_wp_` is
-//      still alive (`mix_frame - primary_last_frame_ <= 1`) is cleanly SILENCED (zeroed ch0/ch1),
-//      eliminating +6.02 dB crossfade summation, vanilla DJ leakage, and speech-bus timbre shifts.
-//      (Special promotion: if we initially attached to a mono DJ wave player `num_ch < 2` and a
-//      stereo music wave player `num_ch >= 2` arrives, `primary_wp_` cleanly upgrades to stereo!)
-//   3. When `primary_wp_` genuinely dies (`mix_frame - primary_last_frame_ >= 2`, e.g. outgoing
-//      vanilla track ended after crossfade), the surviving `audWavePlayer*` atomically becomes the
-//      new `primary_wp_` with a 3 ms anti-click ramp and its own exact `WP_HEADROOM` compensation.
+// MixFramePacer v3.0.0 guarantees:
+//   1. Sticky `primary_wp_` pointer identity per active station stream: strictly ONE
+//      `audWavePlayer*` plays custom PCM; all concurrent secondary wave players on that
+//      `WP_SOUND_ID` are cleanly silenced to 0.0f.
+//   2. Sample-0 Pre-Ducking (`preduck_from_zero` + `process_preduck_wave` + lock-free
+//      `MultiStationPreDuckTable`): ZERO samples of vanilla audio bleed on station switch,
+//      car entry, gas station repair, or custom-to-custom chaining, while preserving silky
+//      25 ms raised-cosine crossfades on natural vanilla <-> custom transitions.
+//   3. Dead `primary_wp_` promotion & mono DJ -> stereo music promotion with zero vanilla burst
+//      and a 3 ms anti-click ramp.
 //   4. Soft limiting runs at user-gain scale BEFORE post-limiter `WP_HEADROOM` pre-compensation
 //      so +6..+12 dB headroom pre-boost is never crushed before `audEnvironmentSound` applies its
 //      downstream `min(10^(-headroom_dB/20), 1.25893f)` attenuation.
@@ -33,17 +35,14 @@
 #include "RingBuffer.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 
 namespace custom_radio {
 
-// Exact inverse of audEnvironmentSound::InitVoice (RVA 0x04FFFBA0) + AudioUpdate (0x014814F0):
-//   engine_lin = (headroom_db <= 99.0f) ? min(10^(-headroom_db / 20), 1.25893f) : 0.0f
-// Because 1.25893f == +2.0 dB ceiling (when headroom_db < -2.0 dB), clamping native_headroom_db
-// to [-2.0f, 12.0f] and pre-multiplying by db_to_linear(+clamped) AFTER soft_limit() cancels
-// the engine's downstream attenuation to ~0.00 dB without squashing peaks through soft_limit().
 inline float compute_headroom_comp_linear(float native_headroom_db, bool compensate) noexcept
 {
     if (!compensate || !std::isfinite(native_headroom_db)) {
@@ -107,10 +106,146 @@ inline constexpr RadioTrackMixParams make_neutral_radio_track_mix_params() noexc
 }
 
 enum class ActiveWaveOutcome : uint8_t {
-    PassThroughDucked = 0, // Primary wp waiting for prebuffer/EOF (vanilla ducked)
+    PassThroughDucked = 0, // Primary wp waiting for prebuffer/EOF (vanilla ducked to 0.0)
     PrimaryMixed      = 1, // Primary wp mixed custom PCM
     SecondaryMuted    = 2, // Concurrent overlapping wp (crossfade/DJ/stem) silenced to 0.0
     PrimaryPromoted   = 3, // Handed off cleanly from dead/mono primary wp to new wp + mixed
+};
+
+// Lock-free audio-thread Sample-0 Pre-Duck Table (v3.0.0):
+// When Hook 4 (TrackType1::ApplyTransitionMixParams) or script tick observes a streaming
+// `sound_id` belonging to a station whose live BroadcastClock is currently on a custom song,
+// it arms `(sound_id, station_hash)` BEFORE `GenerateFrame` emits sample #0.
+// Auto-expires fail-closed after `max_frames` (~150 mix ticks = ~800 ms) so NO vanilla station
+// can ever remain muted if a stream fails to open or script tick pauses.
+class MultiStationPreDuckTable {
+public:
+    static constexpr size_t   kCapacity        = 8u;
+    static constexpr uint32_t kDefaultMaxTicks = 150u; // ~800 ms at 187.5 Hz (256 samples @ 48 kHz)
+
+    void clear_all() noexcept
+    {
+        for (auto& e : entries_) {
+            e.sound_id.store(0xFFFFu, std::memory_order_release);
+            e.station_hash.store(0u, std::memory_order_relaxed);
+            e.armed_frame.store(0u, std::memory_order_relaxed);
+            e.has_frame.store(0u, std::memory_order_relaxed);
+        }
+        any_armed_.store(false, std::memory_order_release);
+    }
+
+    void arm(uint16_t sound_id, uint32_t station_hash, uint32_t mix_frame, bool has_mix_frame) noexcept
+    {
+        if (sound_id == 0xFFFFu || station_hash == 0u) return;
+
+        // First check if already armed for this sound_id -> refresh station_hash only (keep original
+        // armed_frame so fail-closed timeout stays strictly bounded!).
+        size_t free_idx = kCapacity;
+        for (size_t i = 0; i < kCapacity; ++i) {
+            const uint16_t cur = entries_[i].sound_id.load(std::memory_order_acquire);
+            if (cur == sound_id) {
+                entries_[i].station_hash.store(station_hash, std::memory_order_release);
+                any_armed_.store(true, std::memory_order_release);
+                return;
+            }
+            if (cur == 0xFFFFu && free_idx == kCapacity) {
+                free_idx = i;
+            }
+        }
+        if (free_idx == kCapacity) {
+            // Ring overwrite oldest slot if saturated (8 concurrent brand-new stations is impossible in GTA VI).
+            free_idx = next_evict_.fetch_add(1u, std::memory_order_relaxed) % kCapacity;
+        }
+        entries_[free_idx].station_hash.store(station_hash, std::memory_order_relaxed);
+        entries_[free_idx].armed_frame.store(mix_frame, std::memory_order_relaxed);
+        entries_[free_idx].has_frame.store(has_mix_frame ? 1u : 0u, std::memory_order_relaxed);
+        entries_[free_idx].sound_id.store(sound_id, std::memory_order_release);
+        any_armed_.store(true, std::memory_order_release);
+    }
+
+    void disarm_sound_id(uint16_t sound_id) noexcept
+    {
+        if (sound_id == 0xFFFFu) return;
+        bool still_any = false;
+        for (auto& e : entries_) {
+            const uint16_t cur = e.sound_id.load(std::memory_order_acquire);
+            if (cur == sound_id) {
+                e.sound_id.store(0xFFFFu, std::memory_order_release);
+                e.station_hash.store(0u, std::memory_order_relaxed);
+            } else if (cur != 0xFFFFu) {
+                still_any = true;
+            }
+        }
+        any_armed_.store(still_any, std::memory_order_release);
+    }
+
+    void disarm_station(uint32_t station_hash) noexcept
+    {
+        if (station_hash == 0u) return;
+        bool still_any = false;
+        for (auto& e : entries_) {
+            const uint16_t cur = e.sound_id.load(std::memory_order_acquire);
+            if (cur != 0xFFFFu && e.station_hash.load(std::memory_order_relaxed) == station_hash) {
+                e.sound_id.store(0xFFFFu, std::memory_order_release);
+                e.station_hash.store(0u, std::memory_order_relaxed);
+            } else if (cur != 0xFFFFu) {
+                still_any = true;
+            }
+        }
+        any_armed_.store(still_any, std::memory_order_release);
+    }
+
+    bool has_any() const noexcept
+    {
+        return any_armed_.load(std::memory_order_acquire);
+    }
+
+    // Wait-free real-time audio thread check. Auto-expires entries older than `max_ticks`.
+    bool should_preduck(uint16_t sound_id,
+                        uint32_t mix_frame,
+                        bool has_mix_frame,
+                        uint32_t max_ticks = kDefaultMaxTicks) noexcept
+    {
+        if (sound_id == 0xFFFFu || !any_armed_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        for (auto& e : entries_) {
+            if (e.sound_id.load(std::memory_order_acquire) == sound_id) {
+                if (has_mix_frame && e.has_frame.load(std::memory_order_relaxed) != 0u) {
+                    const uint32_t start = e.armed_frame.load(std::memory_order_relaxed);
+                    if (static_cast<uint32_t>(mix_frame - start) > max_ticks) {
+                        e.sound_id.store(0xFFFFu, std::memory_order_release);
+                        e.station_hash.store(0u, std::memory_order_relaxed);
+                        bool still_any = false;
+                        for (const auto& other : entries_) {
+                            if (other.sound_id.load(std::memory_order_acquire) != 0xFFFFu) {
+                                still_any = true;
+                                break;
+                            }
+                        }
+                        if (!still_any) {
+                            any_armed_.store(false, std::memory_order_release);
+                        }
+                        return false;
+                    }
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+private:
+    struct Entry {
+        std::atomic<uint16_t> sound_id{0xFFFFu};
+        std::atomic<uint32_t> station_hash{0u};
+        std::atomic<uint32_t> armed_frame{0u};
+        std::atomic<uint8_t>  has_frame{0u};
+    };
+
+    std::array<Entry, kCapacity> entries_{};
+    std::atomic<bool>            any_armed_{false};
+    std::atomic<uint32_t>        next_evict_{0u};
 };
 
 class MixFramePacer {
@@ -124,6 +259,7 @@ public:
         last_gen_             = 0u;
         last_sid_             = 0xFFFFu;
         release_sid_          = 0xFFFFu;
+        preducked_sid_        = 0xFFFFu;
         had_audio_            = false;
         recovering_           = false;
 
@@ -145,6 +281,25 @@ public:
         rel_has_seen_frame_   = false;
     }
 
+    // Sample-0 Pre-Duck path (used while a custom stream is opening/seeking or warm-retained):
+    // Zeroes vanilla audio completely from sample #0 and latches `preducked_sid_` so the
+    // subsequent ActiveCustom transition fades custom audio IN from 0.0 with ZERO vanilla burst!
+    void process_preduck_wave(uint16_t sound_id, float* ch0, float* ch1) noexcept
+    {
+        preducked_sid_      = sound_id;
+        release_sid_        = 0xFFFFu;
+        rel_cache_valid_    = false;
+        rel_has_seen_frame_ = false;
+        vanilla_duck_.reset(0.0f);
+        fade_custom_.reset(0.0f);
+        if (ch0) {
+            for (uint32_t i = 0u; i < kMixerFrameSize; ++i) {
+                ch0[i] = 0.0f;
+                if (ch1) ch1[i] = 0.0f;
+            }
+        }
+    }
+
     // Active custom playback path for a single audWavePlayer::GenerateFrame callback.
     // PopFn signature: uint32_t(float* out_l, float* out_r, uint32_t frames, uint64_t gen, bool& out_eof)
     template <typename PopFn>
@@ -159,7 +314,8 @@ public:
                                           float headroom_comp_lin,
                                           float* ch0,
                                           float* ch1,
-                                          PopFn&& pop_fn) noexcept
+                                          PopFn&& pop_fn,
+                                          bool preduck_from_zero = false) noexcept
     {
         release_sid_        = 0xFFFFu;
         rel_cache_valid_    = false;
@@ -181,15 +337,11 @@ public:
                 if (has_mix_frame && primary_has_frame_) {
                     primary_alive = (static_cast<uint32_t>(mix_frame - primary_last_frame_) <= 1u);
                 } else {
-                    // Fallback when mixer frame counter is unavailable: avoid ping-ponging across
-                    // concurrent voices; only treat primary_wp_ as dead after 4 misses in a row.
                     primary_alive = (++fallback_miss_count_ < 4u);
                 }
                 const bool upgrade_mono_to_stereo = primary_alive && (primary_num_ch_ < 2u) && (num_ch >= 2u);
 
                 if (primary_alive && !upgrade_mono_to_stereo) {
-                    // Concurrent secondary voice (crossfade overlap, DJ talkover, or secondary stem):
-                    // zero it completely so zero vanilla leaks and zero +6.02 dB summation occurs!
                     for (uint32_t i = 0u; i < kMixerFrameSize; ++i) {
                         ch0[i] = 0.0f;
                         if (ch1) ch1[i] = 0.0f;
@@ -197,8 +349,6 @@ public:
                     return ActiveWaveOutcome::SecondaryMuted;
                 }
 
-                // Either primary_wp_ genuinely died (>=2 mix frames silent) OR we upgraded from
-                // mono DJ speech to the stereo music wave player: atomically hand off ownership.
                 primary_wp_          = wp_ptr;
                 primary_num_ch_      = num_ch;
                 primary_last_frame_  = mix_frame;
@@ -206,9 +356,7 @@ public:
                 fallback_miss_count_ = 0u;
                 promoted             = true;
 
-                // Keep vanilla completely ducked when custom audio was already playing (ZERO 3ms
-                // vanilla burst on handoff!) and apply a clean 3 ms custom anti-click ramp.
-                if (had_audio_) {
+                if (had_audio_ || preduck_from_zero || preducked_sid_ == sound_id) {
                     vanilla_duck_.reset(0.0f);
                     fade_custom_.reset(0.0f);
                     fade_custom_.ramp_to(1.0f, 144u);
@@ -217,9 +365,6 @@ public:
                     vanilla_duck_.ramp_to(0.0f, 144u);
                 }
 
-                // If mono->stereo upgrade happened inside the SAME mix_frame that the mono primary
-                // already emitted, silence this single overlap tick on the new stereo wp so both
-                // voices never double-emit frame M (+6 dB); stereo wp takes over cleanly at M+1!
                 if (upgrade_mono_to_stereo && cache_valid_ && has_mix_frame &&
                     mix_frame == cache_mix_frame_) {
                     for (uint32_t i = 0u; i < kMixerFrameSize; ++i) {
@@ -229,7 +374,6 @@ public:
                     return ActiveWaveOutcome::PrimaryPromoted;
                 }
             } else {
-                // Same primary_wp_: refresh liveness timestamp & channel count.
                 primary_last_frame_  = mix_frame;
                 primary_has_frame_   = has_mix_frame;
                 primary_num_ch_      = num_ch;
@@ -245,6 +389,7 @@ public:
             cur_gen != cache_gen_;
 
         if (need_new_block) {
+            const bool already_preducked = preduck_from_zero || (preducked_sid_ == sound_id);
             if (cur_gen != last_gen_) {
                 const bool same_sid = (sound_id == last_sid_);
                 last_gen_   = cur_gen;
@@ -252,13 +397,19 @@ public:
                 recovering_ = false;
                 fade_custom_.reset(0.0f);
                 fade_custom_.ramp_to(1.0f, fade_frames);
-                if (!same_sid) {
-                    vanilla_duck_.reset(1.0f);
+                if (already_preducked) {
+                    // Sample-0 zero-bleed start (station tune, car entry, repair, custom->custom chain):
+                    // vanilla stays strictly 0.0f from sample #0 while custom smoothly fades in!
+                    vanilla_duck_.reset(0.0f);
+                } else {
+                    if (!same_sid) {
+                        vanilla_duck_.reset(1.0f);
+                    }
+                    vanilla_duck_.ramp_to(0.0f, fade_frames);
                 }
-                vanilla_duck_.ramp_to(0.0f, fade_frames);
             } else if (sound_id != last_sid_) {
-                if (had_audio_) {
-                    vanilla_duck_.reset(0.0f); // ZERO vanilla burst during mid-song sound_id handoff
+                if (had_audio_ || already_preducked) {
+                    vanilla_duck_.reset(0.0f);
                 } else {
                     constexpr uint32_t kHandoffFrames = 240u; // 5 ms at 48 kHz
                     vanilla_duck_.reset(1.0f);
@@ -267,7 +418,8 @@ public:
                 fade_custom_.reset(0.0f);
                 fade_custom_.ramp_to(1.0f, 144u); // 3 ms
             }
-            last_sid_ = sound_id;
+            last_sid_      = sound_id;
+            preducked_sid_ = 0xFFFFu;
 
             bool hit_eof = false;
             const uint32_t got = pop_fn(cache_l_, cache_r_, kMixerFrameSize, cur_gen, hit_eof);
@@ -280,6 +432,12 @@ public:
             if (got == 0u) {
                 if (!hit_eof && had_audio_) {
                     recovering_ = true;
+                }
+                // Wait for prebuffer WITHOUT prematurely burning `fade_custom_` to 1.0 before
+                // sample #0 of custom PCM arrives!
+                if (!had_audio_) {
+                    fade_custom_.reset(0.0f);
+                    fade_custom_.ramp_to(1.0f, fade_frames);
                 }
                 for (uint32_t i = 0u; i < kMixerFrameSize; ++i) {
                     cache_env_custom_[i]  = 0.0f;
@@ -344,22 +502,23 @@ public:
                                float* ch0,
                                float* ch1) noexcept
     {
-        if (last_sid_ != 0xFFFFu) {
-            release_sid_ = last_sid_;
+        if (last_sid_ != 0xFFFFu || preducked_sid_ != 0xFFFFu) {
+            release_sid_ = (last_sid_ != 0xFFFFu) ? last_sid_ : preducked_sid_;
             release_env_.reset(vanilla_duck_.current());
             release_env_.ramp_to(1.0f, fade_frames);
-            last_gen_           = 0u;
-            last_sid_           = 0xFFFFu;
+            last_gen_            = 0u;
+            last_sid_            = 0xFFFFu;
+            preducked_sid_       = 0xFFFFu;
             primary_wp_          = 0u;
             primary_num_ch_      = 0u;
             primary_has_frame_   = false;
             fallback_miss_count_ = 0u;
-            had_audio_          = false;
-            recovering_         = false;
-            cache_valid_        = false;
-            rel_cache_valid_    = false;
-            rel_has_seen_frame_ = has_mix_frame;
-            rel_last_seen_frame_= mix_frame;
+            had_audio_           = false;
+            recovering_          = false;
+            cache_valid_         = false;
+            rel_cache_valid_     = false;
+            rel_has_seen_frame_  = has_mix_frame;
+            rel_last_seen_frame_ = mix_frame;
         }
 
         if (release_sid_ == 0xFFFFu) {
@@ -414,11 +573,13 @@ public:
 
     uint16_t  pending_release_sound_id() const noexcept
     {
-        return (last_sid_ != 0xFFFFu) ? last_sid_ : release_sid_;
+        if (last_sid_ != 0xFFFFu) return last_sid_;
+        if (preducked_sid_ != 0xFFFFu) return preducked_sid_;
+        return release_sid_;
     }
     bool      needs_inactive_work() const noexcept
     {
-        return last_sid_ != 0xFFFFu || release_sid_ != 0xFFFFu;
+        return last_sid_ != 0xFFFFu || preducked_sid_ != 0xFFFFu || release_sid_ != 0xFFFFu;
     }
     uint16_t  release_sound_id() const noexcept { return release_sid_; }
     uintptr_t primary_wp() const noexcept       { return primary_wp_; }
@@ -433,6 +594,7 @@ private:
     uint64_t  last_gen_            = 0u;
     uint16_t  last_sid_            = 0xFFFFu;
     uint16_t  release_sid_         = 0xFFFFu;
+    uint16_t  preducked_sid_       = 0xFFFFu;
     bool      had_audio_           = false;
     bool      recovering_          = false;
 

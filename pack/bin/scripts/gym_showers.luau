@@ -1,7 +1,7 @@
--- gym_showers.luau -- Working interactive gym & club showers for GTA VI (1.0.2.1) v3.3.0
+-- gym_showers.luau -- Working interactive gym & club showers for GTA VI (1.0.2.1) v3.4.0
 -- Runtime-only VISE Luau mod (no save-file writes, no new hotkeys — uses PromptHub).
 --
--- Features (v3.3.0 — strict calibrated indoor stalls + verified beach shower pole only, zero locker false triggers):
+-- Features (v3.4.0 — exact vanilla safehouse shower Focus restore & temporary Focus buff + strict calibrated stalls):
 -- - Indoor gym/apartment showers are strictly anchored to verified exact stall coordinates & room keys
 --   in KNOWN_SHOWER_SPOTS (zero unverified indoor prop-hash guessing that could match gym clothes lockers,
 --   ceiling lights, benches, or stall dividers), while outdoor prop detection strictly matches only the
@@ -53,6 +53,8 @@ local MAX_SHOWER_DURATION_SEC = 120.0
 local CLEAN_INTERVAL_SEC = 0.45
 local HEARTBEAT_INTERVAL_SEC = 0.75
 local WETNESS_RAMP_SEC = 3.5
+local SHOWER_FOCUS_BUFF_DELAY_SEC = 2.0 -- wash duration before applying vanilla Focus restore & temporary Focus buff
+local SHOWER_FOCUS_BUFF_MIN_EXIT_SEC = 0.5 -- minimum wash time to still grant buff on voluntary "Turn off shower"
 local MAX_WETNESS = 0.92
 local DRY_FADE_TARGET = 0.25
 
@@ -230,6 +232,7 @@ local active_is_beach_pole = false
 local active_started_sec = 0.0
 local next_clean_sec = 0.0
 local next_heartbeat_sec = 0.0
+local focus_buff_applied = false
 
 -- PTFX async streaming state
 local active_ptfx_handle: number? = nil
@@ -1296,6 +1299,19 @@ local function ensure_shower_animation(ped: string)
 	end
 end
 
+local function apply_vanilla_shower_focus_buff(ped: string)
+	if focus_buff_applied or not is_ped_alive(ped) then
+		return
+	end
+	focus_buff_applied = true
+	-- Exact vanilla GTA VI 1.0.2.1 Freshening up & Showering effect (verified from official Help card,
+	-- PE disassembly & live HUD verification): activates temporary Focus capacity buff
+	-- (ENERGY_TYPE_SPECIAL_ABILITY_BUFFED) and restores Focus meter to full.
+	safe_call("PLAYER::_SET_PLAYER_SPECIAL_ABILITY_BOOST_ACTIVE", "h,b,b->", ped, true, true)
+	safe_call("PLAYER::_SET_PLAYER_SPECIAL_ABILITY_METER", "h,i32,f32->", ped, 0, 100.0)
+	log_info("applied vanilla shower focus restore & temporary focus buff")
+end
+
 -- ============================================================================
 -- Shower lifecycle & cleanliness
 -- ============================================================================
@@ -1303,6 +1319,11 @@ local function stop_shower(reason: string?, allow_natives: boolean, hard_abort: 
 	local was_active = active
 	local is_hard = hard_abort == true
 	local drop_restore = force_drop_restore == true
+	if was_active and allow_natives and not is_hard and reason == "prompt_off" and not focus_buff_applied then
+		if (elapsed_sec - active_started_sec) >= SHOWER_FOCUS_BUFF_MIN_EXIT_SEC and tracked_ped ~= nil then
+			apply_vanilla_shower_focus_buff(tracked_ped :: string)
+		end
+	end
 	stop_ptfx(allow_natives)
 	stop_audio(allow_natives)
 	stop_shower_animation(allow_natives, is_hard)
@@ -1311,6 +1332,7 @@ local function stop_shower(reason: string?, allow_natives: boolean, hard_abort: 
 	-- When ped is hidden (e.g. Modmee Character Editor open), defer INVENTORY::_APPLY_INVENTORY_ITEM_TO_PED until visible again.
 	restore_saved_outfit(allow_natives, drop_restore, reason == "ped_hidden")
 	active = false
+	focus_buff_applied = false
 	next_heartbeat_sec = 0.0
 	prev_damaged_by_ped = false
 	if was_active then
@@ -1528,6 +1550,7 @@ local function start_shower(cand: ShowerCandidate, ped: string, player_idx: numb
 	active_started_sec = elapsed_sec
 	next_clean_sec = elapsed_sec
 	next_heartbeat_sec = elapsed_sec + HEARTBEAT_INTERVAL_SEC
+	focus_buff_applied = false
 
 	ptfx_stage = 0
 	ptfx_stage_started_sec = elapsed_sec
@@ -1858,6 +1881,9 @@ local function tick(dt: number)
 					next_clean_sec = elapsed_sec + CLEAN_INTERVAL_SEC
 					local progress = clamp(active_age / WETNESS_RAMP_SEC, 0.20, 1.0)
 					apply_cleanliness(ped :: string, player_idx, clamp(progress * MAX_WETNESS, 0.20, MAX_WETNESS))
+					if not focus_buff_applied and active_age >= SHOWER_FOCUS_BUFF_DELAY_SEC then
+						apply_vanilla_shower_focus_buff(ped :: string)
+					end
 				end
 			end
 		end
@@ -1881,7 +1907,7 @@ local function tick(dt: number)
 	tick_prompt_hub(step_dt)
 end
 
-log_info("loaded v3.3.0 (verified KNOWN_SHOWER_SPOTS across 5 interiors + beach shower pole only, zero locker prop guessing + downward radians PTFX + real S_APPLY_OUTFIT undress/re-dress + upright standing wash + FP/fade-safe)")
+log_info("loaded v3.4.0 (vanilla Focus restore & temporary Focus buff + verified KNOWN_SHOWER_SPOTS across 5 interiors + beach shower pole only, zero locker prop guessing + downward radians PTFX + real S_APPLY_OUTFIT undress/re-dress + upright standing wash + FP/fade-safe)")
 
 vise.on_tick(function(dt: number)
 	local ok, err = pcall(tick, dt)
