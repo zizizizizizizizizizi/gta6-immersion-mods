@@ -25,6 +25,7 @@
 --   PLAYER::GET_PLAYER_INDEX                       ->i32
 --   PLAYER::IS_PLAYER_PLAYING                      i32->b
 --   PLAYER::PLAYER_PED_ID                          ->h
+--   PLAYER::IS_PLAYER_BEING_ARRESTED               h,b->b
 --   PLAYER::_GET_PLAYER_CHARACTER_HASH             i32->u32
 --   PERSCHAR::_GET_ACTIVE_PERSCHAR_OUTFIT_HASH     u32,b->u32
 --   ENTITY::DOES_ENTITY_EXIST                      h->b
@@ -37,6 +38,7 @@
 --   ENTITY::SET_ENTITY_HEADING                     h,f32->
 --   PED::IS_PED_IN_ANY_VEHICLE                     h,b,b,b->b
 --   PED::IS_PED_IN_COMBAT                          h,u64,u64->b
+--   PED::IS_PED_RAGDOLL                            h->b
 --   PED::IS_PED_SWIMMING                           h->b
 --   PED::IS_PED_USING_ANY_SCENARIO                 h,b->b
 --   PED::_GET_PED_WETNESS_AMOUNT                   h->f32
@@ -77,8 +79,6 @@ local SHOWER_OUTFIT_HASH = 0xA714BF1A
 local DEFAULT_SCRIPTED_CAMERA_HASH = 0x019286A9
 
 local MIN_SHOWER_WETNESS = 0.08
-local HIGH_SHOWER_WETNESS = 0.35
-local STATIONARY_DWELL_SEC = 0.50
 local WETNESS_RISE_EPS = 0.005
 local MAX_SHOWER_SPEED = 0.35
 local EXIT_MOVE_SPEED = 0.85
@@ -128,7 +128,6 @@ local next_reassert_sec = 0.0
 
 local tracked_ped: string? = nil
 local last_wetness = 0.0
-local stationary_indoor_sec = 0.0
 local last_outfit_hash = 0
 local ped_hidden_sec = 0.0
 local ped_hidden_latched = false
@@ -271,17 +270,19 @@ local function safe_pad_axis(axis: string): number
 	return clamp(n, -1.0, 1.0)
 end
 
-local function destroy_orbit_cam(ease_out: boolean)
+local function destroy_orbit_cam(ease_out: boolean, keep_script_cams: boolean?)
 	if cam_handle == nil then
 		return
 	end
 	local cam = cam_handle
 	cam_handle = nil
 
-	if ease_out then
-		safe_call("CAMERA::RENDER_SCRIPT_CAMS", "b,b,i32,b,b,i32->", false, true, EASE_OUT_MS, true, false, 0)
-	else
-		safe_call("CAMERA::RENDER_SCRIPT_CAMS", "b,b,i32,b,b,i32->", false, false, 0, true, false, 0)
+	if not keep_script_cams then
+		if ease_out then
+			safe_call("CAMERA::RENDER_SCRIPT_CAMS", "b,b,i32,b,b,i32->", false, true, EASE_OUT_MS, true, false, 0)
+		else
+			safe_call("CAMERA::RENDER_SCRIPT_CAMS", "b,b,i32,b,b,i32->", false, false, 0, true, false, 0)
+		end
 	end
 
 	local ok_ex, exists = safe_call("CAMERA::DOES_CAM_EXIST", "i32->b", cam)
@@ -518,7 +519,9 @@ local function update_orbit_cam_transform(ped: string, force_render: boolean, fi
 	safe_call("CAMERA::SET_CAM_COORD", "i32,v3,b->", cam, cx, cy, cz, false)
 	safe_call("CAMERA::POINT_CAM_AT_COORD", "i32,v3->", cam, tx, ty, tz)
 	safe_call("CAMERA::SET_CAM_FOV", "i32,f32->", cam, cam_fov)
-	safe_call("CAMERA::SET_CAM_ACTIVE", "i32,b->", cam, true)
+	if first_frame or force_render then
+		safe_call("CAMERA::SET_CAM_ACTIVE", "i32,b->", cam, true)
+	end
 
 	if force_render then
 		if first_frame then
@@ -577,7 +580,6 @@ local function reset_state(reason: string?, allow_natives: boolean)
 	end
 	tracked_ped = nil
 	last_wetness = 0.0
-	stationary_indoor_sec = 0.0
 	last_outfit_hash = 0
 	if reason ~= "ped_hidden" then
 		ped_hidden_sec = 0.0
@@ -632,7 +634,7 @@ local function poll_rotate_180_pressed(): boolean
 	return false
 end
 
-local function update_active_orbit(ped: string, step_dt: number)
+local function update_active_orbit(ped: string, step_dt: number, in_shower_outfit: boolean, gameplay_cam: boolean)
 	if cam_handle == nil then
 		auto_active = false
 		manual_active = false
@@ -704,12 +706,29 @@ local function update_active_orbit(ped: string, step_dt: number)
 	local need_render = false
 	if elapsed_sec >= next_reassert_sec then
 		next_reassert_sec = elapsed_sec + REASSERT_INTERVAL_SEC
-		safe_call("CAMERA::_CAM_SET_VIEW_MODE_LOCKED", "b->", false)
-		safe_call("CAMERA::_CAM_SET_SCRIPTED_SCENE_MODE", "b->", false)
-		if cam_handle ~= nil then
+		if in_shower_outfit then
+			-- Vanilla safehouse shower camera fights for control; keep reasserting our orbit cam.
+			safe_call("CAMERA::_CAM_SET_VIEW_MODE_LOCKED", "b->", false)
+			safe_call("CAMERA::_CAM_SET_SCRIPTED_SCENE_MODE", "b->", false)
+			if cam_handle ~= nil then
+				local ok_r, rendering = safe_call("CAMERA::IS_CAM_RENDERING", "i32->b", cam_handle)
+				if not ok_r or rendering ~= true then
+					need_render = true
+				end
+			end
+		elseif cam_handle ~= nil then
+			-- In manual or non-outfit mode, yield cleanly if another script camera (e.g., SimpleCamera.asi) takes over.
 			local ok_r, rendering = safe_call("CAMERA::IS_CAM_RENDERING", "i32->b", cam_handle)
-			if not ok_r or rendering ~= true then
-				need_render = true
+			if ok_r and rendering ~= true then
+				if auto_active then
+					suppressed_for_shower = true
+				end
+				auto_active = false
+				manual_active = false
+				next_reassert_sec = 0.0
+				destroy_orbit_cam(false, not gameplay_cam)
+				vise.log("[shower_cam_unlock] yielded to external script camera")
+				return
 			end
 		end
 	end
@@ -849,6 +868,18 @@ local function tick(dt: number)
 		return
 	end
 
+	local ok_arr, arrested = safe_call("PLAYER::IS_PLAYER_BEING_ARRESTED", "h,b->b", ped, true)
+	if not ok_arr or arrested then
+		reset_state("arrested", true)
+		return
+	end
+
+	local ok_rag, ragdoll = safe_call("PED::IS_PED_RAGDOLL", "h->b", ped)
+	if not ok_rag or ragdoll then
+		reset_state("ragdoll", true)
+		return
+	end
+
 	local ok_water, in_water = safe_call("ENTITY::IS_ENTITY_IN_WATER", "h->b", ped)
 	local ok_swim, swimming = safe_call("PED::IS_PED_SWIMMING", "h->b", ped)
 	if (not ok_water or in_water) or (not ok_swim or swimming) then
@@ -907,7 +938,6 @@ local function tick(dt: number)
 		destroy_orbit_cam(false)
 		tracked_ped = ped
 		last_wetness = wetness
-		stationary_indoor_sec = 0.0
 		last_outfit_hash = outfit_hash
 		auto_active = false
 		auto_exit_at_sec = 0.0
@@ -941,12 +971,6 @@ local function tick(dt: number)
 
 	local wetness_rising = (wetness - last_wetness) >= WETNESS_RISE_EPS
 	last_wetness = wetness
-
-	if speed <= MAX_SHOWER_SPEED then
-		stationary_indoor_sec += step_dt
-	else
-		stationary_indoor_sec = 0.0
-	end
 
 	-- 3. Manual toggle (LB + D-Pad Down on controller, or F2 on keyboard).
 	--    Always allow toggling OFF while already active; only gate NEW activation on not ped_transient_hidden.
@@ -993,15 +1017,17 @@ local function tick(dt: number)
 
 	-- 4. Automatic shower detection:
 	--    Primary: exact 1.0.2.1 shower outfit slot (0xA714BF1A) while stationary/in-shower.
-	--    Secondary fallback: indoor wetness + stationary + constrained cam/scenario/item-interaction.
-	local camera_constrained = (not gameplay_cam) or first_person or in_scenario or in_item_task
+	--    Secondary fallback: indoor rising wetness or shower scenario/item-interaction + constrained cam.
+	--    Never count our own active orbit cam as an external constrained camera, and never sustain on static wetness alone.
+	local external_script_cam = (not gameplay_cam) and (cam_handle == nil)
+	local camera_constrained = external_script_cam or first_person or in_scenario or in_item_task
 	local wetness_shower = (
 		interior_id ~= 0
 		and not conversation_playing
 		and wetness >= MIN_SHOWER_WETNESS
 		and speed <= MAX_SHOWER_SPEED
 		and camera_constrained
-		and (wetness_rising or in_scenario or in_item_task or (wetness >= HIGH_SHOWER_WETNESS and stationary_indoor_sec >= STATIONARY_DWELL_SEC))
+		and (wetness_rising or in_scenario or in_item_task)
 	)
 	local shower_evidence = in_shower_outfit or external_gym_shower_active or wetness_shower
 
@@ -1054,7 +1080,7 @@ local function tick(dt: number)
 
 	-- 5. Drive 360-degree orbit camera while active (auto or manual).
 	if auto_active or manual_active then
-		update_active_orbit(ped, step_dt)
+		update_active_orbit(ped, step_dt, in_shower_outfit, gameplay_cam)
 	end
 end
 
@@ -1069,12 +1095,12 @@ vise.on_tick(function(dt: number)
 	local ok, err = pcall(tick, dt)
 	if not ok then
 		warn_throttled("tick", err)
-		reset_state("error", true)
+		pcall(reset_state, "error", true)
 	end
 end)
 
 vise.on_unload(function(reason: string)
-	reset_state(nil, reason ~= "shutdown")
+	pcall(reset_state, nil, reason ~= "shutdown")
 	logged_first_auto = false
 	vise.log("[shower_cam_unlock] unloaded (reason=" .. tostring(reason) .. ")")
 end)

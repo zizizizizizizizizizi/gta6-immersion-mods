@@ -489,7 +489,6 @@ local function release_cop_assignment(cop: string, assign: CopAssignment, allow_
 	if assign.enabled_siren and assign.cruiser ~= nil and is_valid_handle(assign.cruiser) then
 		if is_entity_alive(assign.cruiser) then
 			safe_call("VEHICLE::SET_VEHICLE_SIREN", "h,b->", assign.cruiser, false)
-			safe_call("VEHICLE::_SET_VEHICLE_AI_CAN_USE_SIREN", "h,b->", assign.cruiser, false)
 		end
 	end
 end
@@ -1296,7 +1295,7 @@ local function issue_cop_tier1_task(cop: CopInfo, assign: CopAssignment, suspect
 		suspect.ped,
 		suspect.ped,
 		2.0,
-		3.5,
+		2.0,
 		0,
 		0,
 		0
@@ -1448,12 +1447,15 @@ local function update_active_incidents(
 			local lead_cop: CopInfo? = nil
 			local min_cop_dist = 9999.0
 			local min_foot_cop_dist = 9999.0
-			local stale_cops: { string } = {}
+			local stale_cops: { { cop: string, busy_with_player: boolean } } = {}
 
 			for cop_h, assign in inc.cops do
 				local cinfo = cops_by_ped[cop_h]
 				if cinfo == nil or cinfo.busy_with_player or not is_ped_alive(cop_h) then
-					table.insert(stale_cops, cop_h)
+					table.insert(stale_cops, {
+						cop = cop_h,
+						busy_with_player = cinfo ~= nil and cinfo.busy_with_player == true,
+					})
 				else
 					active_cop_count += 1
 					local d = dist_3d(cinfo.x, cinfo.y, cinfo.z, npc.x, npc.y, npc.z)
@@ -1467,11 +1469,12 @@ local function update_active_incidents(
 				end
 			end
 
-			for _, cop_h in stale_cops do
-				local assign = inc.cops[cop_h]
+			for _, entry in stale_cops do
+				local assign = inc.cops[entry.cop]
 				if assign ~= nil then
-					release_cop_assignment(cop_h, assign, true)
-					inc.cops[cop_h] = nil
+					-- Never clear tasks or kill sirens on a cop actively pulled onto a wanted player.
+					release_cop_assignment(entry.cop, assign, not entry.busy_with_player)
+					inc.cops[entry.cop] = nil
 				end
 			end
 
@@ -1630,6 +1633,7 @@ local function update_active_incidents(
 										safe_call("TASK::TASK_EVERYONE_LEAVE_VEHICLE", "h,b->", cinfo.veh, false)
 									end
 									assign.dismounted = true
+									assign.last_task_sec = elapsed_sec
 								else
 									local d = dist_3d(cinfo.x, cinfo.y, cinfo.z, npc.x, npc.y, npc.z)
 									if next_tier == 2 then

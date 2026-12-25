@@ -1,4 +1,4 @@
-// AutoJacket.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (Wishlist #20, v1.0.0)
+// AutoJacket.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (Wishlist #20, v1.2.0)
 //
 // Automatically re-equips the player's exact jacket (mesh + color/palette + open/closed state)
 // ONCE after body armor breaks/depletes or is unequipped — strictly fail-closed, one-shot,
@@ -6,10 +6,11 @@
 //
 //   - ZERO inline/detour hooks, ZERO DX12 swapchain hooks, ZERO overlay UI, ZERO save writes.
 //   - Inspects live equipped garments directly from CPedWearer (wearer + 0xC8 -> 20B items:
-//     {item_hash, aux, state_hash, slot_hash, flags}) via verified 1.0.2.1 helpers
+//     {item_hash, state_hash, aux, slot_hash, composite_hash} verified against
+//     CopyPedOutfitToCollection 0x01AD8E10) via verified 1.0.2.1 helpers
 //     PedOfHandle (0x0526E340) + WearerOfEntityId (0x00FE83B0), plus the engine's runtime
 //     slot-conflict table GetSlotConflictMeta (0x03E49510 / 0x0AB567F8 / 0x0AB56800) for
-//     Body Armor slot 0xF8BB65BE.
+//     Body Armor slot 0xF8BB65BE, and engine HudScreenVisible (0x000E87B0) for HUD checks.
 //   - Keying on Body Armor slot 0xF8BB65BE appearance/removal (not just total armor == 0):
 //       1) Naturally waits for GTA VI's 3-second armor depletion strip timer (0x00FE0879)
 //          so PerscharRefresh never wipes a premature jacket restore.
@@ -64,7 +65,7 @@
 namespace {
 
 constexpr const char* kPluginName    = "AutoJacket";
-constexpr const char* kPluginVersion = "1.1.1";
+constexpr const char* kPluginVersion = "1.2.0";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 // Verified GTA VI 1.0.2.1 (game_scarlett_master.exe) PE identity.
@@ -76,6 +77,7 @@ constexpr uint64_t kRvaPedOfHandle          = 0x0526E340ull; // void* PedOfHandl
 constexpr uint64_t kRvaWearerOfEntityId     = 0x00FE83B0ull; // void* WearerOfEntityId(uint32_t entity_id)
 constexpr uint64_t kRvaLoadOutfitCollection = 0x027993D0ull; // void LoadOutfitCollection(u32 coll, i32 owner, const void* cb1, const void* cb2)
 constexpr uint64_t kRvaGetSlotConflictMeta  = 0x03E49510ull; // verified signature anchor for 0x0AB567F8/0x0AB56800
+constexpr uint64_t kRvaHudScreenVisible     = 0x000E87B0ull; // uint8_t HudScreenVisible(const void* entries, uint16_t count, uint32_t screen_hash)
 constexpr uint64_t kRvaSlotConflictEntries  = 0x0AB567F8ull; // const uint8_t* sorted array of 0x28B records
 constexpr uint64_t kRvaSlotConflictCount    = 0x0AB56800ull; // uint16_t count
 constexpr uint64_t kRvaHudMgrPtr            = 0x0999ABD8ull; // void* g_HudMgr (+0x20 entries, +0x28 u16 count)
@@ -87,7 +89,6 @@ constexpr size_t kOffWearerListCount        = 0x0098u; // uint32_t count (relati
 constexpr size_t kOffWearerListChunks       = 0x00A0u; // void* chunk_ptrs[] (3 x 0x28B entries per chunk)
 constexpr size_t kOffHudMgrEntries          = 0x0020u;
 constexpr size_t kOffHudMgrCount            = 0x0028u;
-constexpr size_t kOffHudScreenState         = 0x0022u; // uint8_t state >= 2 active
 
 // Verified garment slot, outfit, and HUD screen hashes (1.0.2.1).
 constexpr uint32_t kSlotBodyArmor           = 0xF8BB65BEu; // Body Armor (0x02B84920 / 0x02965469)
@@ -138,6 +139,10 @@ constexpr std::array<uint8_t, 16> kSigLoadOutfitCollection = {
 constexpr std::array<uint8_t, 16> kSigGetSlotConflictMeta = {
     0x56, 0x0F, 0xB7, 0x05, 0xE8, 0xD2, 0xD0, 0x06,
     0x48, 0x85, 0xC0, 0x74, 0x50, 0x4C, 0x8B, 0x05
+};
+constexpr std::array<uint8_t, 16> kSigHudScreenVisible = {
+    0x56, 0x66, 0x85, 0xD2, 0x74, 0x57, 0x0F, 0xB7,
+    0xD2, 0x48, 0x89, 0xC8, 0x49, 0x89, 0xD1, 0x4D
 };
 
 // Verified 1.0.2.1 native hashes (all verified in profiles/natives.1.0.2.1.json + stub disassembly).
@@ -228,6 +233,7 @@ using PedOfHandleFn          = void*(__fastcall*)(const vise::NativeHandle* hand
 using WearerOfEntityIdFn     = void*(__fastcall*)(uint32_t entity_id);
 using LoadOutfitCollectionFn = void(__fastcall*)(uint32_t coll, int32_t owner_type, const void* cb1, const void* cb2);
 using GetSlotConflictMetaFn  = const uint8_t*(__fastcall*)(uint32_t slot_hash);
+using HudScreenVisibleFn     = uint8_t(__fastcall*)(const void* entries, uint16_t count, uint32_t screen_hash);
 
 vise::Host    g_host{};
 vise_handle_t g_tick_handle{};
@@ -244,6 +250,7 @@ PedOfHandleFn          g_ped_of_handle          = nullptr;
 WearerOfEntityIdFn     g_wearer_of_entity_id    = nullptr;
 LoadOutfitCollectionFn g_load_outfit_coll       = nullptr;
 GetSlotConflictMetaFn  g_get_slot_conflict_meta = nullptr;
+HudScreenVisibleFn     g_hud_screen_visible     = nullptr;
 
 uint64_t g_image_base = 0;
 uint64_t g_image_size = 0;
@@ -647,35 +654,26 @@ void invoke_release_outfit_coll(uint32_t coll)
 
 bool is_hud_screen_active(uint32_t screen_hash)
 {
-    if (g_image_base == 0)
-        return false;
+    // Fail-closed: if engine HudScreenVisible is unbound or HudMgr is unreadable, treat the
+    // blocking HUD screen (shop_menu / pause_menu) as active so we never arm or restore blind.
+    if (g_shutting_down.load(std::memory_order_acquire) || !g_hud_screen_visible || g_image_base == 0u)
+        return true;
     const uint8_t* hud_mgr = nullptr;
     if (!safe_read_pod(g_image_base + kRvaHudMgrPtr, hud_mgr) || !hud_mgr)
-        return false;
+        return true;
     const uint64_t hm_addr = reinterpret_cast<uint64_t>(hud_mgr);
-    const HudScreenEntry* entries = nullptr;
+    const void* entries = nullptr;
     uint16_t count = 0u;
     if (!safe_read_pod(hm_addr + kOffHudMgrEntries, entries) ||
         !safe_read_pod(hm_addr + kOffHudMgrCount, count) ||
         !entries || count == 0u || count > 2048u) {
-        return false;
+        return true;
     }
-
-    const uint64_t entries_addr = reinterpret_cast<uint64_t>(entries);
-    for (uint16_t i = 0; i < count; ++i) {
-        HudScreenEntry ent{};
-        if (!safe_read_pod(entries_addr + static_cast<size_t>(i) * sizeof(HudScreenEntry), ent))
-            return false;
-        if (ent.hash == screen_hash) {
-            if (!ent.screen)
-                return false;
-            uint8_t state = 0u;
-            if (!safe_read_pod(reinterpret_cast<uint64_t>(ent.screen) + kOffHudScreenState, state))
-                return false;
-            return state >= 2u;
-        }
+    if (!is_canonical_user_addr(reinterpret_cast<uint64_t>(entries),
+                                static_cast<size_t>(count) * sizeof(HudScreenEntry))) {
+        return true;
     }
-    return false;
+    return g_hud_screen_visible(entries, count, screen_hash) != 0u;
 }
 
 bool is_wardrobe_or_mod_menu_open(uint64_t now)
@@ -789,7 +787,7 @@ PedClothingSnapshot read_ped_clothing(vise::NativeHandle ped_handle)
 
     const uint64_t list_addr = reinterpret_cast<uint64_t>(wearer) + kOffWearerList;
     uint32_t count = 0u;
-    if (!safe_read_pod(list_addr + kOffWearerListCount, count) || count == 0u || count > 256u)
+    if (!safe_read_pod(list_addr + kOffWearerListCount, count) || count == 0u || count > 128u)
         return snap;
 
     std::vector<std::pair<uint32_t, uint32_t>> core_pairs;
@@ -807,8 +805,10 @@ PedClothingSnapshot read_ped_clothing(vise::NativeHandle ped_handle)
 
         const uint64_t item_addr = reinterpret_cast<uint64_t>(item);
         uint32_t item_hash = 0u, state_hash = 0u, slot_hash = 0u;
+        // Layout verified against CopyPedOutfitToCollection (0x01AD8E10):
+        // +0x00 item_hash, +0x04 state_hash, +0x0C slot_hash, +0x10 composite_hash.
         if (!safe_read_pod(item_addr + 0x00u, item_hash) ||
-            !safe_read_pod(item_addr + 0x08u, state_hash) ||
+            !safe_read_pod(item_addr + 0x04u, state_hash) ||
             !safe_read_pod(item_addr + 0x0Cu, slot_hash)) {
             continue;
         }
@@ -1379,6 +1379,7 @@ void rollback_registrations()
         g_wearer_of_entity_id    = nullptr;
         g_load_outfit_coll       = nullptr;
         g_get_slot_conflict_meta = nullptr;
+        g_hud_screen_visible     = nullptr;
         g_image_base             = 0;
         g_image_size             = 0;
     }
@@ -1438,7 +1439,8 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         verify_signature("PedOfHandle", kRvaPedOfHandle, kSigPedOfHandle) &&
         verify_signature("WearerOfEntityId", kRvaWearerOfEntityId, kSigWearerOfEntityId) &&
         verify_signature("LoadOutfitCollection", kRvaLoadOutfitCollection, kSigLoadOutfitCollection) &&
-        verify_signature("GetSlotConflictMeta", kRvaGetSlotConflictMeta, kSigGetSlotConflictMeta);
+        verify_signature("GetSlotConflictMeta", kRvaGetSlotConflictMeta, kSigGetSlotConflictMeta) &&
+        verify_signature("HudScreenVisible", kRvaHudScreenVisible, kSigHudScreenVisible);
     if (!sigs_ok) {
         rollback_registrations();
         return VISE_OK;
@@ -1456,6 +1458,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     g_wearer_of_entity_id    = reinterpret_cast<WearerOfEntityIdFn>(g_image_base + kRvaWearerOfEntityId);
     g_load_outfit_coll       = reinterpret_cast<LoadOutfitCollectionFn>(g_image_base + kRvaLoadOutfitCollection);
     g_get_slot_conflict_meta = reinterpret_cast<GetSlotConflictMetaFn>(g_image_base + kRvaGetSlotConflictMeta);
+    g_hud_screen_visible     = reinterpret_cast<HudScreenVisibleFn>(g_image_base + kRvaHudScreenVisible);
 
     if (const auto st = api.register_tick(&on_script_tick, nullptr, &g_tick_handle); st != VISE_OK) {
         log_line(VISE_LOG_WARN, true, "register_tick failed (%s) — staying inert", vise_status_name(st));

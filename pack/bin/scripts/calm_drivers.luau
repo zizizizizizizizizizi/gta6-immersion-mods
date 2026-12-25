@@ -70,6 +70,7 @@ local POP_TYPE_MAX_AMBIENT = 5                -- <=5 random/ambient; >=6 permane
 local REL_DISLIKE = 4
 local REL_HATE = 5
 local NULL_U64 = "0x0000000000000000"
+local ZERO_HANDLE = string.rep("\0", 16)
 
 -- ============================================================================
 -- Runtime state (ephemeral; never written to save files)
@@ -106,7 +107,7 @@ local function is_valid_handle(handle: any): boolean
 		local ok, valid = pcall(vise.native.handle_valid, handle)
 		return ok and valid == true
 	end
-	return true
+	return #handle == 16 and handle ~= ZERO_HANDLE
 end
 
 local function warn_throttled(context: string, err: any)
@@ -124,6 +125,20 @@ local function safe_call(native_name: string, sig: string, ...: any): (boolean, 
 		return false, nil, nil, nil
 	end
 	return true, r1, r2, r3
+end
+
+local function is_mission_active(): boolean
+	if vise and vise.story and type(vise.story.is_mission_active) == "function" then
+		local ok_st, st_active = pcall(vise.story.is_mission_active)
+		if ok_st and st_active == true then
+			return true
+		end
+	end
+	local ok_mis, in_mission_inv = safe_call("INVENTORY::_HAS_PLAYER_GOT_MISSION_INVENTORY", "->b")
+	if not ok_mis or in_mission_inv == true then
+		return true
+	end
+	return false
 end
 
 local function clear_transient_state()
@@ -231,11 +246,11 @@ end
 
 local function is_ambient_entity(entity: string): boolean
 	local ok_mis, is_mission = safe_call("ENTITY::IS_ENTITY_A_MISSION_ENTITY", "h->b", entity)
-	if ok_mis and is_mission then
+	if not ok_mis or is_mission then
 		return false
 	end
 	local ok_pop, pop_type = safe_call("ENTITY::GET_ENTITY_POPULATION_TYPE", "h->i32", entity)
-	if ok_pop and is_finite_number(pop_type) and (pop_type :: number) > POP_TYPE_MAX_AMBIENT then
+	if not ok_pop or not is_finite_number(pop_type) or (pop_type :: number) > POP_TYPE_MAX_AMBIENT then
 		return false
 	end
 	return true
@@ -373,13 +388,12 @@ local function scan_nearby_drivers(player_ped: string, player_veh: string?)
 end
 
 local function tick(dt: number)
-	if is_finite_number(dt) and dt > 0.0 then
-		elapsed_sec += dt
-	end
+	local step_dt = if is_finite_number(dt) and dt > 0.0 then math.min(dt, 0.25) else (1.0 / 60.0)
+	elapsed_sec += step_dt
 
-	-- 1. Skip loading screens, player switches, cutscenes, and inactive gameplay states.
+	-- 1. Skip loading screens, player switches, cutscenes, and inactive gameplay states (fail-closed).
 	local ok_load, loading = safe_call("DLC::GET_IS_LOADING_SCREEN_ACTIVE", "->b")
-	if ok_load and loading then
+	if not ok_load or loading then
 		clear_transient_state()
 		return
 	end
@@ -391,7 +405,8 @@ local function tick(dt: number)
 	end
 
 	local ok_cut, in_cutscene = safe_call("ANIMSCENE::_IS_CUTSCENE_PLAYING", "->b")
-	if ok_cut and in_cutscene then
+	if not ok_cut or in_cutscene then
+		cleanup_resources()
 		return
 	end
 
@@ -407,7 +422,7 @@ local function tick(dt: number)
 		return
 	end
 
-	-- 2. Resolve player ped and confirm existence.
+	-- 2. Resolve player ped and confirm living entity validity.
 	local ok_ped, ped = safe_call("PLAYER::PLAYER_PED_ID", "->h")
 	if not ok_ped or not is_valid_handle(ped) then
 		cleanup_resources()
@@ -420,6 +435,12 @@ local function tick(dt: number)
 		return
 	end
 
+	local ok_dead, ped_dead = safe_call("ENTITY::IS_ENTITY_DEAD", "h->b", ped)
+	if not ok_dead or ped_dead then
+		cleanup_resources()
+		return
+	end
+
 	-- Reset cached driver set cleanly on protagonist switch / respawn.
 	if tracked_ped ~= ped then
 		calmed_drivers = {}
@@ -428,12 +449,10 @@ local function tick(dt: number)
 		tracked_ped = ped
 	end
 
-	-- 3. Mission-safe guard: step aside cleanly during mission inventory.
-	if SKIP_DURING_MISSION_INVENTORY then
-		local ok_mis, in_mission_inv = safe_call("INVENTORY::_HAS_PLAYER_GOT_MISSION_INVENTORY", "->b")
-		if ok_mis and in_mission_inv then
-			return
-		end
+	-- 3. Mission-safe guard: step aside cleanly during story missions & mission inventory.
+	if SKIP_DURING_MISSION_INVENTORY and is_mission_active() then
+		cleanup_resources()
+		return
 	end
 
 	-- 4. Check whether player is driving in clean freeroam (for agitation damping & excluding player's vehicle).

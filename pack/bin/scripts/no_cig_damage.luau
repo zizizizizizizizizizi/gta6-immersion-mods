@@ -26,6 +26,8 @@
 --   TASK::IS_PED_ACTIVE_IN_SCENARIO                h,b->b
 --   TASK::PED_HAS_USE_SCENARIO_TASK                h->b
 --   ENTITY::GET_LAST_ENTITY_TO_DAMAGE_ENTITY       h->h            (distinguishes self/prop damage from external attackers)
+--   ENTITY::_GET_ENTITY_MOST_RECENT_DAMAGER        h->h            (reads separate ECS field [comp+0x80]; survives CLEAR_ENTITY_LAST_DAMAGE_ENTITY)
+--   ENTITY::_HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY_RECENTLY h,h,i32,f32->b (recent external damager time-window check)
 --   ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ANY_PED     h->b
 --   ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ANY_VEHICLE h->b
 --   ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ANY_OBJECT  h->b
@@ -94,6 +96,7 @@ type DamageCheck = {
 	self_dmg: boolean,
 	prop_dmg: boolean,
 	has_last: boolean,
+	recent_ext: boolean,
 }
 
 local function is_finite_number(value: any): boolean
@@ -196,6 +199,58 @@ local function inspect_damager(ped: string): DamageCheck
 			self_dmg = false,
 			prop_dmg = false,
 			has_last = false,
+			recent_ext = false,
+		}
+	end
+
+	-- Cross-mod guard (InnocentBystander.asi clears GET_LAST_ENTITY_TO_DAMAGE_ENTITY and all 4
+	-- HAS_ENTITY_BEEN_DAMAGED_BY_ANY_* flags at 60 Hz, but _GET_ENTITY_MOST_RECENT_DAMAGER reads
+	-- separate ECS field [comp+0x80] that survives CLEAR_ENTITY_LAST_DAMAGE_ENTITY).
+	local held_prop: string? = nil
+	local queried_prop = false
+	local function get_held_prop(): string?
+		if not queried_prop then
+			queried_prop = true
+			local ok_prop, prop_ent = safe_call("TASK::_GET_ITEM_INTERACTION_PROP_ENTITY", "h,i32->h", ped, 0)
+			if ok_prop and is_valid_handle(prop_ent) then
+				held_prop = prop_ent :: string
+			end
+		end
+		return held_prop
+	end
+
+	local recent_ext = false
+	local ok_rec, recent_damager = safe_call("ENTITY::_GET_ENTITY_MOST_RECENT_DAMAGER", "h->h", ped)
+	if not ok_rec then
+		recent_ext = true
+	elseif is_valid_handle(recent_damager) and recent_damager ~= ped then
+		local prop_ent = get_held_prop()
+		if prop_ent == nil or recent_damager ~= prop_ent then
+			local ok_hit, hit_recently = safe_call(
+				"ENTITY::_HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY_RECENTLY",
+				"h,h,i32,f32->b",
+				ped,
+				recent_damager,
+				0,
+				2.0
+			)
+			if not ok_hit or hit_recently == true then
+				recent_ext = true
+			end
+		end
+	end
+
+	if recent_ext then
+		return {
+			blocked = true,
+			by_ped = by_ped,
+			by_veh = false,
+			by_obj = by_obj,
+			by_any = by_any,
+			self_dmg = false,
+			prop_dmg = false,
+			has_last = false,
+			recent_ext = true,
 		}
 	end
 
@@ -210,6 +265,7 @@ local function inspect_damager(ped: string): DamageCheck
 			self_dmg = false,
 			prop_dmg = false,
 			has_last = false,
+			recent_ext = false,
 		}
 	end
 
@@ -221,8 +277,8 @@ local function inspect_damager(ped: string): DamageCheck
 
 	local prop_dmg = false
 	if has_last and not self_dmg then
-		local ok_prop, prop_ent = safe_call("TASK::_GET_ITEM_INTERACTION_PROP_ENTITY", "h,i32->h", ped, 0)
-		if ok_prop and is_valid_handle(prop_ent) and last_dmg == prop_ent then
+		local prop_ent = get_held_prop()
+		if prop_ent ~= nil and last_dmg == prop_ent then
 			prop_dmg = true
 		end
 	end
@@ -237,6 +293,7 @@ local function inspect_damager(ped: string): DamageCheck
 		self_dmg = self_dmg,
 		prop_dmg = prop_dmg,
 		has_last = has_last,
+		recent_ext = false,
 	}
 end
 
@@ -365,7 +422,7 @@ local function log_diagnostic_once(reason: string, drop: number, prev_hp: number
 	next_diag_log_sec = elapsed_sec + DIAGNOSTIC_COOLDOWN_SEC
 	vise.log(
 		string.format(
-			"[no_cig_damage] diag(%s): drop=%d (%d->%d) itask=%s iuse=%s iid=0x%X istate=%d ient=%s scen=%s/%s/%s dmg(ped=%s,veh=%s,obj=%s,any=%s,self=%s,prop=%s,has_last=%s)",
+			"[no_cig_damage] diag(%s): drop=%d (%d->%d) itask=%s iuse=%s iid=0x%X istate=%d ient=%s scen=%s/%s/%s dmg(ped=%s,veh=%s,obj=%s,any=%s,self=%s,prop=%s,has_last=%s,recent_ext=%s)",
 			reason,
 			drop,
 			prev_hp,
@@ -384,19 +441,19 @@ local function log_diagnostic_once(reason: string, drop: number, prev_hp: number
 			tostring(dmg.by_any),
 			tostring(dmg.self_dmg),
 			tostring(dmg.prop_dmg),
-			tostring(dmg.has_last)
+			tostring(dmg.has_last),
+			tostring(dmg.recent_ext)
 		)
 	)
 end
 
 local function tick(dt: number)
-	if is_finite_number(dt) and dt > 0.0 then
-		elapsed_sec += dt
-	end
+	local step_dt = if is_finite_number(dt) and dt > 0.0 then math.min(dt, 0.25) else (1.0 / 60.0)
+	elapsed_sec += step_dt
 
-	-- 1. Gate on active gameplay (skip loading screens, player switches, cutscenes, menus).
+	-- 1. Gate on active gameplay (fail-closed on loading screens, player switches, cutscenes, menus).
 	local ok_load, loading = safe_call("DLC::GET_IS_LOADING_SCREEN_ACTIVE", "->b")
-	if ok_load and loading then
+	if not ok_load or loading then
 		reset_tracking()
 		return
 	end
@@ -408,7 +465,7 @@ local function tick(dt: number)
 	end
 
 	local ok_cut, in_cutscene = safe_call("ANIMSCENE::_IS_CUTSCENE_PLAYING", "->b")
-	if ok_cut and in_cutscene then
+	if not ok_cut or in_cutscene then
 		reset_tracking()
 		return
 	end

@@ -157,18 +157,13 @@ local function clear_transient_state()
 end
 
 local function is_mission_or_blocked_state(): boolean
-	local ok_load, loading = safe_call("DLC::GET_IS_LOADING_SCREEN_ACTIVE", "->b")
-	if ok_load and loading then
-		return true
-	end
-
 	local ok_sw, switching = safe_call("STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS", "->b")
 	if ok_sw and switching then
 		return true
 	end
 
 	local ok_cs, cutscene = safe_call("ANIMSCENE::_IS_CUTSCENE_PLAYING", "->b")
-	if ok_cs and cutscene then
+	if not ok_cs or cutscene then
 		return true
 	end
 
@@ -180,7 +175,7 @@ local function is_mission_or_blocked_state(): boolean
 	end
 
 	local ok_mi1, has_mission_inv = safe_call("INVENTORY::_HAS_PLAYER_GOT_MISSION_INVENTORY", "->b")
-	if ok_mi1 and has_mission_inv then
+	if not ok_mi1 or has_mission_inv then
 		return true
 	end
 
@@ -328,11 +323,17 @@ local function get_companion_eligibility(ped: string, veh_x: number, veh_y: numb
 end
 
 local function tick(dt: number)
-	if is_finite_number(dt) and dt > 0.0 then
-		elapsed_sec += dt
+	local step_dt = if is_finite_number(dt) and dt > 0.0 then math.min(dt, 0.25) else (1.0 / 60.0)
+	elapsed_sec += step_dt
+
+	-- 1a. Loading screen gate FIRST (fail-closed; zero entity/ped natives while world unloads).
+	local ok_load, loading = safe_call("DLC::GET_IS_LOADING_SCREEN_ACTIVE", "->b")
+	if not ok_load or loading then
+		clear_transient_state()
+		return
 	end
 
-	-- 1. Strict mission, cutscene, loading, and player-switch gate.
+	-- 1b. Strict mission, cutscene, and player-switch gate.
 	if is_mission_or_blocked_state() then
 		reset_hurry_session(true)
 		last_hurry_approach_sec = -999.0
@@ -565,7 +566,7 @@ vise.on_tick(function(dt: number)
 	local ok, err = pcall(tick, dt)
 	if not ok then
 		warn_throttled("tick", err)
-		reset_hurry_session(false)
+		pcall(reset_hurry_session, false)
 	end
 end)
 

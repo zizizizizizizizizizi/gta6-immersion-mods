@@ -48,21 +48,21 @@ Optional flags:
   - `world_seating` (`v1.3.0`): `bin\scripts\world_seating.luau` *(requires `vise-luau.asi` + `bin\scripts\lib\prompt_hub.luau`; includes Marbles Diner double-sided booths; optional synergy with `motel_sleep`)*.
   - `motel_sleep` (`v2.0.0`): `bin\scripts\motel_sleep.luau` *(requires `vise-luau.asi` + `bin\scripts\lib\prompt_hub.luau`; 31 Pause Map bed pins, both-protagonist tiredness sync incl. vanilla beds, max-2 car naps, unlimited RV/camper beds, indoor couch rest, runtime-only motel door unlock; optional synergy with `world_seating`)*.
   - `gym_showers` (`v3.4.0`): `bin\scripts\gym_showers.luau`, `bin\scripts\gym_showers\shower_loop.wav` *(requires `vise-luau.asi` + `bin\scripts\lib\prompt_hub.luau`; exact vanilla Shower Focus restore + boost; optional synergy with `shower_cam_unlock`)*.
-  - `unlock_bathrooms` (`v1.2.0`): `bin\scripts\unlock_bathrooms.luau` *(requires `vise-luau.asi`)*.
-  - `partner_hurry` (`v1.4.0`): `bin\scripts\partner_hurry.luau` *(requires `vise-luau.asi`)*.
-  - `auto_jacket` (`v1.1.1`): `bin\plugins\AutoJacket.asi`, `bin\plugins\AutoJacket.ini` *(starts ON, no hotkey by default)*.
-  - `calm_drivers` (`v1.0.0`): `bin\scripts\calm_drivers.luau` *(requires `vise-luau.asi`)*.
-  - `no_cig_damage` (`v2.1.0`): `bin\scripts\no_cig_damage.luau` *(requires `vise-luau.asi`)*.
+  - `unlock_bathrooms` (`v1.2.1`): `bin\scripts\unlock_bathrooms.luau` *(requires `vise-luau.asi`)*.
+  - `partner_hurry` (`v1.4.1`): `bin\scripts\partner_hurry.luau` *(requires `vise-luau.asi`)*.
+  - `auto_jacket` (`v1.2.0`): `bin\plugins\AutoJacket.asi`, `bin\plugins\AutoJacket.ini` *(starts ON, no hotkey by default; fixed live HUD screen detection)*.
+  - `calm_drivers` (`v1.1.0`): `bin\scripts\calm_drivers.luau` *(requires `vise-luau.asi`)*.
+  - `no_cig_damage` (`v2.2.0`): `bin\scripts\no_cig_damage.luau` *(requires `vise-luau.asi`)*.
 - **Police & Realism:**
-  - `fair_cops` (`v1.1.0`): `bin\scripts\fair_cops.luau` *(requires `vise-luau.asi`; pairs well with `innocent_bystander`)*.
+  - `fair_cops` (`v1.2.0`): `bin\scripts\fair_cops.luau` *(requires `vise-luau.asi`; pairs well with `innocent_bystander`)*.
   - `innocent_bystander` (`v1.4.0`): `bin\plugins\InnocentBystander.asi`, `bin\plugins\InnocentBystander.ini` *(starts ON; includes self-defense & Good Samaritan active-shooter defense)*.
 - **Camera & Photo Mode:**
   - `cutscene_photo_cam` (`v3.1.0`): `bin\plugins\CutscenePhotoCam.asi`, `bin\plugins\CutscenePhotoCam.ini` *(all-gameplay + cutscene zero-jump free cam, crisp DLSS/RR moving frames, `2.4 m/s` default; live Free ↔ Orbit toggle `R3`/`End`, starts ON)*.
   - `aggressive_drive_cam` (`v1.6.0`): `bin\plugins\AggressiveDriveCam.asi`, `bin\plugins\AggressiveDriveCam.ini` *(hysteresis stick-drift deadzone, `1.40 s`/`0.60 s` post-look hold, gentle off-gas coasting + instant 0-to-move acceleration boost)*.
-  - `shower_cam_unlock` (`v4.4.0`): `bin\scripts\shower_cam_unlock.luau` *(requires `vise-luau.asi`; auto-syncs with `gym_showers`)*.
+  - `shower_cam_unlock` (`v4.5.0`): `bin\scripts\shower_cam_unlock.luau` *(requires `vise-luau.asi`; auto-syncs with `gym_showers`)*.
 - **UI & Quality of Life:**
-  - `snappy_menus` (`v2.5.0`): `bin\plugins\SnappyMenus.asi`, `bin\plugins\SnappyMenus.ini` *(strict pause/visibility gating + minigame exclusion; live toggle `PageDown`, starts ON)*.
-  - `better_atm` (`v3.1.0`): `bin\plugins\BetterAtm.asi`, `bin\plugins\BetterAtm.ini` *(flat `$500` step, constant hold speed)*.
+  - `snappy_menus` (`v2.6.0`): `bin\plugins\SnappyMenus.asi`, `bin\plugins\SnappyMenus.ini` *(strict pause/visibility gating, save-reload & shop bucket fixes, minigame exclusion; live toggle `PageDown`, starts ON)*.
+  - `better_atm` (`v3.2.0`): `bin\plugins\BetterAtm.asi`, `bin\plugins\BetterAtm.ini` *(flat `$500` step, constant hold speed, isolated Withdraw ↔ Deposit caps)*.
 - **Character & Appearance *(Custom-Patched Upstream)*:**
   - `modmee` (`v0.42.0+bugfix8`, upstream by [Modmee](https://github.com/Modmee/modmee-character-editor), GPL-3.0): `bin\plugins\modmee.asi`, `bin\plugins\modmee_core\modmee_core.dll`, static lookup files (`modmee_controls_default*.txt`, `modmee_people.txt`, `modmee_src_shape.txt`), and default `bin\plugins\modmee.ini` (`F3` / `RB+RIGHT`). All 4 custom patches (`0001..0004`) live under `patches\modmee\`. Always re-dress before creating a manual save if using the runtime Naked toggle.
 

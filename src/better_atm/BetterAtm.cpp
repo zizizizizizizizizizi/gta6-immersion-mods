@@ -1,4 +1,4 @@
-// BetterAtm.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (v3.0.0)
+// BetterAtm.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (v3.2.0)
 //
 // Pure native ATM stepper fix (ZERO overlay window, ZERO DX12 swapchain hooks, ZERO GDI/UI):
 //   1. Authoritative ATM Screen Detection:
@@ -65,7 +65,7 @@
 namespace {
 
 constexpr const char* kPluginName    = "BetterAtm";
-constexpr const char* kPluginVersion = "3.1.0";
+constexpr const char* kPluginVersion = "3.2.0";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 // Verified GTA VI 1.0.2.1 (game_scarlett_master.exe) PE identity.
@@ -232,15 +232,15 @@ std::atomic<uint64_t> g_image_size{0u};
 struct Config {
     std::atomic<bool>     enabled{true};
     std::atomic<bool>     debug_log{false};
-    // Discrete step & calm 3-tier linear hold ramp (never $1!)
-    std::atomic<int32_t>  min_step_dollars{100};
+    // Discrete step & hold ramp (aligned with config/BetterAtm.ini: constant $500, never $1!)
+    std::atomic<int32_t>  min_step_dollars{500};
     std::atomic<int32_t>  ramp_tier2_step{500};
-    std::atomic<int32_t>  ramp_tier3_step{1000};
+    std::atomic<int32_t>  ramp_tier3_step{500};
     std::atomic<uint32_t> ramp_tier2_hold_ms{700u};
     std::atomic<uint32_t> ramp_tier3_hold_ms{1600u};
-    // Calm ATM repeat cadence exported to SnappyMenus.asi
-    std::atomic<uint32_t> atm_repeat_delay_ms{260u};
-    std::atomic<uint32_t> atm_repeat_interval_ms{140u};
+    // Brisk, predictable ATM repeat cadence exported to SnappyMenus.asi
+    std::atomic<uint32_t> atm_repeat_delay_ms{150u};
+    std::atomic<uint32_t> atm_repeat_interval_ms{80u};
 };
 
 Config g_cfg{};
@@ -407,14 +407,14 @@ void load_config(const std::wstring& ini_path)
     const bool     enabled      = GetPrivateProfileIntW(L"General", L"Enabled", 1, ini_path.c_str()) != 0;
     const bool     debug_log    = GetPrivateProfileIntW(L"General", L"DebugLog", 0, ini_path.c_str()) != 0;
 
-    // Enforce minimum step >= $50 (never $1!). Default $100 (or user can set $500).
-    const int32_t  min_step     = read_ini_i32(ini_path, L"Stepper", L"MinStepDollars", 100, 50, 5000);
+    // Enforce minimum step >= $50 (never $1!). Missing-INI defaults match config/BetterAtm.ini ($500/$500/$500, 150/80ms).
+    const int32_t  min_step     = read_ini_i32(ini_path, L"Stepper", L"MinStepDollars", 500, 50, 5000);
     const int32_t  tier2_step   = read_ini_i32(ini_path, L"Stepper", L"RampTier2StepDollars", 500, min_step, 10000);
-    const int32_t  tier3_step   = read_ini_i32(ini_path, L"Stepper", L"RampTier3StepDollars", 1000, tier2_step, 50000);
+    const int32_t  tier3_step   = read_ini_i32(ini_path, L"Stepper", L"RampTier3StepDollars", 500, tier2_step, 50000);
     const uint32_t tier2_ms     = static_cast<uint32_t>(read_ini_i32(ini_path, L"Stepper", L"RampTier2HoldMs", 700, 200, 5000));
     const uint32_t tier3_ms     = static_cast<uint32_t>(read_ini_i32(ini_path, L"Stepper", L"RampTier3HoldMs", 1600, static_cast<int32_t>(tier2_ms), 10000));
-    const uint32_t rep_delay_ms = static_cast<uint32_t>(read_ini_i32(ini_path, L"Stepper", L"AtmRepeatDelayMs", 260, 120, 1000));
-    const uint32_t rep_int_ms   = static_cast<uint32_t>(read_ini_i32(ini_path, L"Stepper", L"AtmRepeatIntervalMs", 140, 60, 600));
+    const uint32_t rep_delay_ms = static_cast<uint32_t>(read_ini_i32(ini_path, L"Stepper", L"AtmRepeatDelayMs", 150, 120, 1000));
+    const uint32_t rep_int_ms   = static_cast<uint32_t>(read_ini_i32(ini_path, L"Stepper", L"AtmRepeatIntervalMs", 80, 60, 600));
 
     g_cfg.enabled.store(enabled, std::memory_order_relaxed);
     g_cfg.debug_log.store(debug_log, std::memory_order_relaxed);
@@ -1021,6 +1021,7 @@ void reset_stepper_transaction_locked()
     g_session.desired_amount     = 0;
     g_session.last_raw           = 0;
     g_session.last_out           = 0;
+    g_session.vm_native_max      = 0;
     g_session.backing_mode       = BackingMode::Unknown;
     g_session.last_dir           = 0;
     g_session.hold_start_ms      = 0u;
@@ -1199,9 +1200,9 @@ void __fastcall detour_ui_notify_field(void* field_ptr)
         }
 
         const int64_t vm_cap = detect_vm_native_max(obj_start, rf.field_offset, int_siblings, caps);
-        if (vm_cap > 0) {
-            g_session.vm_native_max = vm_cap;
-        }
+        // Unconditionally update vm_native_max from the active ViewModel so switching
+        // Withdraw -> Deposit never leaks a smaller prior tab's cap.
+        g_session.vm_native_max = vm_cap;
         const int64_t effective_cap = compute_effective_stepper_cap(caps, g_session.vm_native_max);
 
         // CRITICAL: Never invoke orig_fn(field_ptr) while holding g_stepper_mutex (prevents nested self-deadlock).
@@ -1290,14 +1291,16 @@ void __fastcall detour_ui_notify_field(void* field_ptr)
 
                 if (cur_val == g_session.last_out) {
                     // Duplicate notification with our exact quantized value; pass through cleanly.
-                } else if (cur_val == 0 && g_session.last_raw > 1 && g_session.desired_amount > min_step && dt_ms > 150u) {
-                    // Explicit script reset to 0 (e.g. Deposit <-> Withdraw tab switch or Cancel).
+                } else if (cur_val == 0 && (g_session.last_raw > 1 || dt_ms > 250u)) {
+                    // Explicit script reset to 0 (e.g. Deposit <-> Withdraw tab switch or Cancel,
+                    // including 1-step resets where desired_amount == min_step).
                     reset_stepper_transaction_locked();
                 } else {
-                    // Auto-detect InPlaceSticky vs SeparateBacking on the very first step after divergence.
+                    // Auto-detect InPlaceSticky vs SeparateBacking on the very first non-zero step
+                    // after divergence (never classify from a cur_val == 0 reset transition).
                     const int64_t d_out = cur_val - g_session.last_out;
                     const int64_t d_raw = cur_val - g_session.last_raw;
-                    if (g_session.backing_mode == BackingMode::Unknown && g_session.last_out != g_session.last_raw) {
+                    if (cur_val != 0 && g_session.backing_mode == BackingMode::Unknown && g_session.last_out != g_session.last_raw) {
                         if (d_out != 0 && std::llabs(d_out) < std::llabs(d_raw)) {
                             g_session.backing_mode = BackingMode::InPlaceSticky;
                         } else if (d_raw != 0) {
@@ -1673,20 +1676,52 @@ bool rollback_registrations()
 {
     g_shutting_down.store(true, std::memory_order_release);
 
+    bool tick_detached = true;
     if (vise_handle_valid(g_tick_handle)) {
-        g_host.unregister_tick(g_tick_handle);
-        g_tick_handle = {};
-    }
-    auto unhook = [](vise_handle_t& h) {
-        if (vise_handle_valid(h)) {
-            g_host.unregister_hook(h);
-            h = {};
+        vise_status_t st = VISE_OK;
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            st = g_host.unregister_tick(g_tick_handle);
+            if (st == VISE_OK || st == VISE_ERR_NOT_FOUND) {
+                g_tick_handle = {};
+                break;
+            }
+            if (st != VISE_ERR_UNAVAILABLE)
+                break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
+        if (vise_handle_valid(g_tick_handle)) {
+            tick_detached = false;
+            log_line(VISE_LOG_WARN, false,
+                     "rollback_registrations: unregister_tick(#%u) failed (%s)",
+                     static_cast<unsigned>(g_tick_handle.id), vise_status_name(st));
+        }
+    }
+
+    auto unhook = [](vise_handle_t& h) -> bool {
+        if (!vise_handle_valid(h))
+            return true;
+        vise_status_t st = VISE_OK;
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            st = g_host.unregister_hook(h);
+            if (st == VISE_OK || st == VISE_ERR_NOT_FOUND) {
+                h = {};
+                return true;
+            }
+            if (st != VISE_ERR_UNAVAILABLE)
+                break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        log_line(VISE_LOG_WARN, false,
+                 "rollback_registrations: unregister_hook(#%u) failed (%s) — preserving trampoline",
+                 static_cast<unsigned>(h.id), vise_status_name(st));
+        return false;
     };
-    unhook(g_hook_ui_notify_field_hash);
-    unhook(g_hook_ui_notify_obj);
-    unhook(g_hook_move_item);
-    unhook(g_hook_ui_notify_field);
+
+    const bool u_field_hash = unhook(g_hook_ui_notify_field_hash);
+    const bool u_notify_obj = unhook(g_hook_ui_notify_obj);
+    const bool u_move_item  = unhook(g_hook_move_item);
+    const bool u_field      = unhook(g_hook_ui_notify_field);
+    const bool all_unhooked = u_field_hash && u_notify_obj && u_move_item && u_field;
 
     // Brief grace period to close prologue-preemption window, then bounded 100ms quiesce.
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -1714,29 +1749,36 @@ bool rollback_registrations()
     }
 
     if (drained) {
-        g_last_inv_ptr         = nullptr;
-        g_was_loading_prev     = false;
-        g_xinput_resolve_tried = false;
-        std::atomic_ref<UiNotifyFieldFn>(g_orig_ui_notify_field).store(nullptr, std::memory_order_release);
-        std::atomic_ref<InventoryMoveItemFn>(g_orig_move_item).store(nullptr, std::memory_order_release);
-        std::atomic_ref<UiNotifyObjFn>(g_orig_ui_notify_obj).store(nullptr, std::memory_order_release);
-        std::atomic_ref<UiNotifyFieldHashFn>(g_orig_ui_notify_field_hash).store(nullptr, std::memory_order_release);
-        std::atomic_ref<GcFindObjFn>(g_gc_find_obj).store(nullptr, std::memory_order_release);
-        std::atomic_ref<GetPlayerInvFn>(g_get_player_inv).store(nullptr, std::memory_order_release);
-        std::atomic_ref<GetCurrencyQtyFn>(g_get_currency_qty).store(nullptr, std::memory_order_release);
-        std::atomic_ref<GetSlotDefFn>(g_get_slot_def).store(nullptr, std::memory_order_release);
-        std::atomic_ref<GetItemMaxCountFn>(g_get_item_max_count).store(nullptr, std::memory_order_release);
-        std::atomic_ref<HudScreenVisibleFn>(g_hud_screen_visible).store(nullptr, std::memory_order_release);
-        std::atomic_ref<XInputGetStateFn>(g_xinput_get_state).store(nullptr, std::memory_order_release);
-        g_image_base.store(0u, std::memory_order_release);
-        g_image_size.store(0u, std::memory_order_release);
+        if (u_field)
+            std::atomic_ref<UiNotifyFieldFn>(g_orig_ui_notify_field).store(nullptr, std::memory_order_release);
+        if (u_move_item)
+            std::atomic_ref<InventoryMoveItemFn>(g_orig_move_item).store(nullptr, std::memory_order_release);
+        if (u_notify_obj)
+            std::atomic_ref<UiNotifyObjFn>(g_orig_ui_notify_obj).store(nullptr, std::memory_order_release);
+        if (u_field_hash)
+            std::atomic_ref<UiNotifyFieldHashFn>(g_orig_ui_notify_field_hash).store(nullptr, std::memory_order_release);
+
+        if (all_unhooked && tick_detached) {
+            g_last_inv_ptr         = nullptr;
+            g_was_loading_prev     = false;
+            g_xinput_resolve_tried = false;
+            std::atomic_ref<GcFindObjFn>(g_gc_find_obj).store(nullptr, std::memory_order_release);
+            std::atomic_ref<GetPlayerInvFn>(g_get_player_inv).store(nullptr, std::memory_order_release);
+            std::atomic_ref<GetCurrencyQtyFn>(g_get_currency_qty).store(nullptr, std::memory_order_release);
+            std::atomic_ref<GetSlotDefFn>(g_get_slot_def).store(nullptr, std::memory_order_release);
+            std::atomic_ref<GetItemMaxCountFn>(g_get_item_max_count).store(nullptr, std::memory_order_release);
+            std::atomic_ref<HudScreenVisibleFn>(g_hud_screen_visible).store(nullptr, std::memory_order_release);
+            std::atomic_ref<XInputGetStateFn>(g_xinput_get_state).store(nullptr, std::memory_order_release);
+            g_image_base.store(0u, std::memory_order_release);
+            g_image_size.store(0u, std::memory_order_release);
+        }
     } else {
         log_line(VISE_LOG_WARN, false,
                  "rollback_registrations: in-flight drain timed out (hooks=%u tick=%u) — preserving pointers",
                  g_hook_in_flight.load(std::memory_order_acquire),
                  g_tick_in_flight.load(std::memory_order_acquire));
     }
-    return drained;
+    return drained && all_unhooked && tick_detached;
 }
 
 } // namespace
@@ -1755,10 +1797,12 @@ extern "C" __declspec(dllexport) bool __cdecl BetterAtm_IsAtmUiActive()
 extern "C" __declspec(dllexport) void __cdecl BetterAtm_GetAtmRepeatMs(uint32_t* out_delay_ms,
                                                                        uint32_t* out_interval_ms)
 {
+    const bool inactive = g_shutting_down.load(std::memory_order_acquire) ||
+                          !g_cfg.enabled.load(std::memory_order_relaxed);
     if (out_delay_ms)
-        *out_delay_ms = g_cfg.atm_repeat_delay_ms.load(std::memory_order_relaxed);
+        *out_delay_ms = inactive ? 0u : g_cfg.atm_repeat_delay_ms.load(std::memory_order_relaxed);
     if (out_interval_ms)
-        *out_interval_ms = g_cfg.atm_repeat_interval_ms.load(std::memory_order_relaxed);
+        *out_interval_ms = inactive ? 0u : g_cfg.atm_repeat_interval_ms.load(std::memory_order_relaxed);
 }
 
 // ---- VISE Plugin Entry / Shutdown -------------------------------------------------------------
@@ -1895,6 +1939,8 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
 
     const bool had_hooks = vise_handle_valid(g_hook_ui_notify_field) ||
                            vise_handle_valid(g_hook_move_item) ||
+                           vise_handle_valid(g_hook_ui_notify_obj) ||
+                           vise_handle_valid(g_hook_ui_notify_field_hash) ||
                            vise_handle_valid(g_tick_handle);
 
     if (had_hooks) {

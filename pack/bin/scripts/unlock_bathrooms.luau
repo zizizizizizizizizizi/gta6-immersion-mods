@@ -407,8 +407,15 @@ local function tick(dt: number)
 	end
 
 	local ok_vis, visible = safe_call("ENTITY::IS_ENTITY_VISIBLE", "h->b", ped)
-	if not ok_vis or visible ~= true then
+	if not ok_vis then
 		return
+	end
+	if visible ~= true then
+		-- GTA VI 1.0.2.1 clears IS_ENTITY_VISIBLE(ped) in First-Person mode; exempt FP while keeping Modmee hidden-ped exclusion intact.
+		local ok_fp, fp_active = safe_call("CAMERA::IS_FIRST_PERSON_CAMERA_ACTIVE", "b,b,b->b", true, true, true)
+		if not ok_fp or fp_active ~= true then
+			return
+		end
 	end
 
 	local ok_veh, in_veh = safe_call("PED::IS_PED_IN_ANY_VEHICLE", "h,b,b,b->b", ped, false, false, false)

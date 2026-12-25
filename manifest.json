@@ -1,6 +1,6 @@
 {
   "schema": "gta6-mod-pack.v1",
-  "pack_version": "2026.12.24-r1",
+  "pack_version": "2026.12.25-r1",
   "target_game_build": "1.0.2.1",
   "requires": {
     "runner": "skuza-oss/vodka",
@@ -117,17 +117,17 @@
       "id": "no_cig_damage",
       "name": "No Cigarette Damage",
       "type": "luau",
-      "version": "2.1.0",
+      "version": "2.2.0",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Refunds small self-damage HP drain ticks from smoking without touching combat, vehicle, fall, fire, or external-attacker damage.",
+      "summary": "Refunds small self-damage HP drain ticks from smoking without touching combat, vehicle, fall, fire, or external-attacker damage; uses direct most-recent-damager tracking so it cooperates seamlessly with InnocentBystander.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/no_cig_damage.luau",
           "install_rel": "bin/scripts/no_cig_damage.luau",
-          "sha256": "a3504c515c81b518c11f8e7f315da126104c558c7a797c6a8975cf31cba70ba9",
-          "size_bytes": 20424,
+          "sha256": "eb64af5a4c9a4c021a713e145661e27c14bf81c54a3e179a859171f6989e2e27",
+          "size_bytes": 22258,
           "preserve_if_exists": false
         }
       ],
@@ -137,7 +137,7 @@
       "id": "shower_cam_unlock",
       "name": "Shower 360 Orbit Camera (Wall Collision)",
       "type": "luau",
-      "version": "4.4.0",
+      "version": "4.5.0",
       "hotkeys": [
         "F2",
         "Home",
@@ -145,14 +145,14 @@
         "LB + D-Pad Left"
       ],
       "save_safe": true,
-      "summary": "360-degree controller orbit camera in safehouse and gym showers with 5-ray wall/floor collision stopping (relaxed 14cm clearance and wide -78..+80 deg pitch / -0.95..+0.90m height range so the actual walls and floor are the only limits), first-person/close-orbit/transient-fade resilience (zero premature ped_hidden exits), fixed radian 180-deg turn, and heartbeat sync with gym_showers.",
+      "summary": "360-degree controller orbit camera in safehouse and gym showers with 5-ray wall/floor collision stopping (relaxed 14cm clearance and wide -78..+80 deg pitch / -0.95..+0.90m height range), first-person/close-orbit/transient-fade resilience, fixed self-sustaining cam lock, clean SimpleCamera yield, arrested/ragdoll exit gates, fixed radian 180-deg turn, and heartbeat sync with gym_showers.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/shower_cam_unlock.luau",
           "install_rel": "bin/scripts/shower_cam_unlock.luau",
-          "sha256": "e35a7e239629a72940f752fbec1f745d71e5fdce909a3c08188690e9d6151a75",
-          "size_bytes": 35943,
+          "sha256": "b133fedf53003aeb6c3eaba97604c206453e7eff344b1b2f38e741c043fedf43",
+          "size_bytes": 37106,
           "preserve_if_exists": false
         }
       ],
@@ -229,20 +229,20 @@
       "id": "snappy_menus",
       "name": "Snappy / Fast Menus",
       "type": "asi",
-      "version": "2.5.0",
+      "version": "2.6.0",
       "source": "src/snappy_menus/SnappyMenus.cpp",
       "hotkeys": [
         "PageDown"
       ],
       "save_safe": true,
-      "summary": "Strictly pause/menu-gated (zero freeroam HUD or minigame interference): makes Pause open (all 9 sub-screens), clean flash-free Pause<->Map transitions, shop transitions, 1ms blur-in, and 8-frame Scaleform fast-forward snap instant with strict screen-visibility + engine pause checks and explicit minigame exclusion (bank safe keypads, loading screens, cutscenes, Photo Mode, ATMs, and long holds stay 100% vanilla). Live PageDown toggle.",
+      "summary": "Strictly pause/menu-gated (zero freeroam HUD or minigame interference): instant Pause open (all 9 sub-screens), clean flash-free Pause<->Map transitions, shop transitions, 1ms blur-in, and 8-frame Scaleform fast-forward snap with strict screen-visibility + engine pause checks, save-reload repeat-table & saveload hold guards, shop HUD bucket isolation, map-transition fade guard, and explicit minigame exclusion. Live PageDown toggle.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/SnappyMenus.asi",
           "install_rel": "bin/plugins/SnappyMenus.asi",
-          "sha256": "8b0c6a040bc4bb35e63c041ac10e2ad6ee65a410cd7440dd5cf5641441eb2b02",
-          "size_bytes": 247808,
+          "sha256": "b7d3dafb54ce4840319d2cd04bcf64245afae766638372a64be7540795b2f1c6",
+          "size_bytes": 250368,
           "preserve_if_exists": false
         },
         {
@@ -260,18 +260,18 @@
       "id": "better_atm",
       "name": "Better ATM (Native Stepper & Dynamic Caps)",
       "type": "asi",
-      "version": "3.1.0",
+      "version": "3.2.0",
       "source": "src/better_atm/BetterAtm.cpp",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Pure native GTA VI ATM stepper fix with zero overlay UI, zero hotkeys, and zero hot-path hitches: flat $500 minimum discrete step with a brisk, consistent, predictable hold speed (zero runaway ramping, configurable in BetterAtm.ini) that persists across releasing and honors live story-progression withdrawal limits.",
+      "summary": "Pure native GTA VI ATM stepper fix with zero overlay UI, zero hotkeys, and zero hot-path hitches: flat $500 minimum discrete step with a brisk, consistent, predictable hold speed (configurable in BetterAtm.ini) that persists across releasing, honors live story-progression withdrawal limits without leaking caps across Withdraw<->Deposit tabs, and handles single-step backing cleanly.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/BetterAtm.asi",
           "install_rel": "bin/plugins/BetterAtm.asi",
-          "sha256": "980ad7675b6ba0d9d589dfcdc2c8e61fd1154f37469c38ba218f6af10a83f7e8",
-          "size_bytes": 217088,
+          "sha256": "2cea915bcf6fd684a1a2a067cd279a1c2b1c6af5cb791563023944a5aed309e3",
+          "size_bytes": 217600,
           "preserve_if_exists": false
         },
         {
@@ -289,17 +289,17 @@
       "id": "partner_hurry",
       "name": "Partner Hurry Into Car",
       "type": "luau",
-      "version": "1.4.0",
+      "version": "1.4.1",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "In freeroam, when you jog or sprint up to a car (~3.0s window), your partner (Jason/Lucia) and companions full-sprint to the vehicle and climb in 1.4x faster using pure movement/rate boosts without ever issuing TASK_ENTER_VEHICLE over GTA VI native companion boarding/ride AI (eliminating premature partner car exits); casual walking stays 100% vanilla. Strictly gated OFF during missions, cutscenes, loading, and player switches.",
+      "summary": "In freeroam, when you jog or sprint up to a car (~3.0s window), your partner (Jason/Lucia) and companions full-sprint to the vehicle and climb in 1.4x faster using pure movement/rate boosts without ever issuing TASK_ENTER_VEHICLE over GTA VI native companion boarding/ride AI (eliminating premature partner car exits); hardened against loading-screen entity calls and strictly gated OFF during missions, cutscenes, loading, and player switches.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/partner_hurry.luau",
           "install_rel": "bin/scripts/partner_hurry.luau",
-          "sha256": "030ab4bfe8290625e0e070f43cb985acbda6d1a631f5385f0a3333c1d358d23b",
-          "size_bytes": 20166,
+          "sha256": "4f14d23abceca3a12bf0734143bade09e1d63546fcb2aa402f58415ce8445d19",
+          "size_bytes": 20341,
           "preserve_if_exists": false
         }
       ],
@@ -341,17 +341,17 @@
       "id": "unlock_bathrooms",
       "name": "Unlock Gender-Gated Bathrooms",
       "type": "luau",
-      "version": "1.2.0",
+      "version": "1.2.1",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Opens gender-gated public gym and venue restrooms for both Jason and Lucia while strictly excluding unregistered dynamic props, dead entities, mission, cutscene, and private/safehouse doors, restoring original door states cleanly on mission entry or unload.",
+      "summary": "Opens gender-gated public gym and venue restrooms for both Jason and Lucia while strictly excluding unregistered dynamic props, dead entities, mission, cutscene, and private/safehouse doors, preserving First-Person (F7) compatibility and restoring original door states cleanly on mission entry or unload.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/unlock_bathrooms.luau",
           "install_rel": "bin/scripts/unlock_bathrooms.luau",
-          "sha256": "c82283496324f96b2c5a2acdb008cf2f8f7fa594930070db6ed732f646eb0d17",
-          "size_bytes": 17065,
+          "sha256": "dbed0d1a89cbc4ff1840054e4ca016de791ccccd20d3b5aa24a7c5432a567763",
+          "size_bytes": 17373,
           "preserve_if_exists": false
         }
       ],
@@ -476,20 +476,20 @@
       "category": "Police & Realism",
       "name": "Fair Cops / Equal Policing",
       "type": "luau",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "hotkeys": [],
       "optional_synergies": [
         "innocent_bystander"
       ],
       "save_safe": true,
-      "summary": "Makes patrolling cops police everyone, not just you: equal head-tracking/scrutiny toward armed or rowdy NPCs, hands-up + handcuff detention for brawlers/brandishers/carjackers, active engagement against gang shooters & road-ragers, and siren pursuits for hit-and-runs/ped strikes. Hardened against dead/crashed peds & vehicles (zero faulting cuff natives), strictly sight/hearing-gated, capped per incident, and 100% off during missions/cutscenes.",
+      "summary": "Makes patrolling cops police everyone, not just you: equal head-tracking/scrutiny toward armed or rowdy NPCs, tightened hands-up + handcuff detention (2.0 m stop distance) for brawlers/brandishers/carjackers, active engagement against gang shooters & road-ragers, and siren pursuits for hit-and-runs/ped strikes. Hardened against dead/crashed peds & vehicles, preserves active player-pursuit tasks/sirens, strictly sight/hearing-gated, and 100% off during missions/cutscenes.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/fair_cops.luau",
           "install_rel": "bin/scripts/fair_cops.luau",
-          "sha256": "a96cdb2f55d392c58ba1483eddd851b56498868bdd1e9e2da36b6f4faa18dcc4",
-          "size_bytes": 69929,
+          "sha256": "b1a1326b47bc29696054fffec233f2c49d92e8366e37d3752b0b20c63fee84ec",
+          "size_bytes": 70140,
           "preserve_if_exists": false
         }
       ]
@@ -499,17 +499,17 @@
       "category": "World Immersion",
       "name": "Auto Re-Equip Jacket After Body Armor",
       "type": "asi",
-      "version": "1.1.1",
+      "version": "1.2.0",
       "source": "src/auto_jacket/AutoJacket.cpp",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Automatically re-equips your exact jacket, vest, or gilet (mesh, color/palette, and open/closed state) once body armor breaks or is unequipped, without mutating saved outfits or conflicting with Modmee/ExtendedShops. Zero inline hooks, zero DX12 hooks, and zero hot-path frame hitches.",
+      "summary": "Automatically re-equips your exact jacket, vest, or gilet (mesh, color/palette, and open/closed state) once body armor breaks or is unequipped, without mutating saved outfits or conflicting with Modmee/ExtendedShops. Fixed binary-verified HUD screen visibility & state offset check so wardrobe/menu screens are accurately detected live; zero inline hooks, zero DX12 hooks, and zero hot-path frame hitches.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/AutoJacket.asi",
           "install_rel": "bin/plugins/AutoJacket.asi",
-          "sha256": "cc7e86194ed112f2d8b88023e103937f586fd59f267446c25d7379d2c3d453d7",
+          "sha256": "1e7b19947fa56ec543fc291ba46c392dccbbd279410a400fe4484a02fbd1fd2e",
           "size_bytes": 221696,
           "preserve_if_exists": false
         },
@@ -528,17 +528,17 @@
       "category": "World Immersion",
       "name": "Calm Ambient Drivers",
       "type": "luau",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Reduces ambient civilian driver road rage, reckless swerving, and bump/horn escalation so traffic behaves more realistically without touching cops, law vehicles, missions, hostile/gang peds, or active combat.",
+      "summary": "Reduces ambient civilian driver road rage, reckless swerving, and bump/horn escalation so traffic behaves more realistically without touching cops, law vehicles, missions (explicit story-mission gating), hostile/gang peds, dead/arrested states, or active combat, with clean ped/resource cleanup.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/calm_drivers.luau",
           "install_rel": "bin/scripts/calm_drivers.luau",
-          "sha256": "f8cb96f4721a6a937320edc65323215b2749289320d38c61b39eff255de8f7d5",
-          "size_bytes": 17552,
+          "sha256": "7bbee39fda14b23e6c43b44241406efb7dc279054e8765ac02216902cf138fc8",
+          "size_bytes": 18246,
           "preserve_if_exists": false
         }
       ]
