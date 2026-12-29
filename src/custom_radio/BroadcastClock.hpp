@@ -61,6 +61,25 @@ public:
         }
     }
 
+    // Re-synchronizes slot_started_ms when actual playback landed at `actual_pos_ms`
+    // (e.g. VBR/FLAC seek-to-0 fallback) so the broadcast clock never diverges from audio.
+    void sync_active_position(uint64_t now_ms, size_t track_idx, uint64_t actual_pos_ms) noexcept
+    {
+        if (state_.initialized && state_.active_is_custom &&
+            state_.active_track_idx == track_idx) {
+            state_.slot_started_ms = (now_ms >= actual_pos_ms) ? (now_ms - actual_pos_ms) : now_ms;
+        }
+    }
+
+    // Shifts slot_started_ms forward by `delta_ms` when resuming paused audio in-place
+    // without skipping frames (e.g. unknown-duration track) to prevent permanent clock lag.
+    void shift_slot_start_ms(uint64_t delta_ms) noexcept
+    {
+        if (state_.initialized && state_.active_is_custom && delta_ms > 0u) {
+            state_.slot_started_ms += delta_ms;
+        }
+    }
+
     // Resolves what should be on air at `now_ms` when tuning into this station (or returning to it).
     // `roll_custom_fn` is called ONLY when advancing into a brand-new broadcast slot (never while
     // the current slot is still on air!) and returns true if the new slot is a custom track.

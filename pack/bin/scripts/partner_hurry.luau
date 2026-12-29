@@ -324,7 +324,6 @@ end
 
 local function tick(dt: number)
 	local step_dt = if is_finite_number(dt) and dt > 0.0 then math.min(dt, 0.25) else (1.0 / 60.0)
-	elapsed_sec += step_dt
 
 	-- 1a. Loading screen gate FIRST (fail-closed; zero entity/ped natives while world unloads).
 	local ok_load, loading = safe_call("DLC::GET_IS_LOADING_SCREEN_ACTIVE", "->b")
@@ -332,6 +331,14 @@ local function tick(dt: number)
 		clear_transient_state()
 		return
 	end
+
+	-- Pause Menu / Photo Mode gate: freeze elapsed_sec and skip partner scans while paused.
+	local ok_pf, pause_flags = safe_call("MISC::_GET_PAUSE_STATE_FLAGS", "->u32")
+	if ok_pf and is_finite_number(pause_flags) and math.floor(pause_flags :: number) ~= 0 then
+		return
+	end
+
+	elapsed_sec += step_dt
 
 	-- 1b. Strict mission, cutscene, and player-switch gate.
 	if is_mission_or_blocked_state() then

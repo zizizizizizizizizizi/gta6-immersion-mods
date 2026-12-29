@@ -707,14 +707,30 @@ local function update_active_orbit(ped: string, step_dt: number, in_shower_outfi
 	if elapsed_sec >= next_reassert_sec then
 		next_reassert_sec = elapsed_sec + REASSERT_INTERVAL_SEC
 		if in_shower_outfit then
-			-- Vanilla safehouse shower camera fights for control; keep reasserting our orbit cam.
-			safe_call("CAMERA::_CAM_SET_VIEW_MODE_LOCKED", "b->", false)
-			safe_call("CAMERA::_CAM_SET_SCRIPTED_SCENE_MODE", "b->", false)
 			if cam_handle ~= nil then
 				local ok_r, rendering = safe_call("CAMERA::IS_CAM_RENDERING", "i32->b", cam_handle)
+				-- If an external script camera (e.g., SimpleCamera.asi) took over rendering (neither our cam
+				-- nor the gameplay camera is rendering), yield cleanly instead of fighting every 100 ms.
+				if ok_r and rendering ~= true and not gameplay_cam then
+					if auto_active then
+						suppressed_for_shower = true
+					end
+					auto_active = false
+					manual_active = false
+					next_reassert_sec = 0.0
+					destroy_orbit_cam(false, true)
+					vise.log("[shower_cam_unlock] yielded to external script camera")
+					return
+				end
+				-- Vanilla safehouse shower camera fights for control; keep reasserting our orbit cam.
+				safe_call("CAMERA::_CAM_SET_VIEW_MODE_LOCKED", "b->", false)
+				safe_call("CAMERA::_CAM_SET_SCRIPTED_SCENE_MODE", "b->", false)
 				if not ok_r or rendering ~= true then
 					need_render = true
 				end
+			else
+				safe_call("CAMERA::_CAM_SET_VIEW_MODE_LOCKED", "b->", false)
+				safe_call("CAMERA::_CAM_SET_SCRIPTED_SCENE_MODE", "b->", false)
 			end
 		elseif cam_handle ~= nil then
 			-- In manual or non-outfit mode, yield cleanly if another script camera (e.g., SimpleCamera.asi) takes over.
@@ -754,7 +770,6 @@ local function tick(dt: number)
 	if step_dt > 0.25 then
 		step_dt = 0.25
 	end
-	elapsed_sec += step_dt
 
 	-- 1. Hard safety gates: never touch cameras during loading screens, cutscenes, missions,
 	--    vehicles, combat, water/swimming, death, or Modmee editor (which hides the played ped).
@@ -764,6 +779,16 @@ local function tick(dt: number)
 		reset_state("loading", false)
 		return
 	end
+
+	-- Pause Menu (0x01..0x07) & Photo Mode (0x80) gate: freeze elapsed_sec and never accept
+	-- manual toggle, rotate-180, or orbit/zoom stick inputs while paused or inside Photo Studio!
+	local ok_pf, pause_raw = safe_call("MISC::_GET_PAUSE_STATE_FLAGS", "->u32")
+	local pause_flags = if ok_pf and is_finite_number(pause_raw) then math.floor(pause_raw :: number) else 0
+	if pause_flags ~= 0 then
+		return
+	end
+
+	elapsed_sec += step_dt
 
 	local ok_sw, switching = safe_call("STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS", "->b")
 	if ok_sw and switching then
@@ -874,6 +899,12 @@ local function tick(dt: number)
 		return
 	end
 
+	local ok_wl, wanted_raw = safe_call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", ped)
+	if ok_wl and is_finite_number(wanted_raw) and math.floor(wanted_raw :: number) > 0 then
+		reset_state("wanted", true)
+		return
+	end
+
 	local ok_rag, ragdoll = safe_call("PED::IS_PED_RAGDOLL", "h->b", ped)
 	if not ok_rag or ragdoll then
 		reset_state("ragdoll", true)
@@ -924,7 +955,7 @@ local function tick(dt: number)
 	local ok_gcam, gcam_raw = safe_call("CAMERA::IS_GAMEPLAY_CAM_RENDERING", "->b")
 	local gameplay_cam = (not ok_gcam) or (gcam_raw == true)
 
-	local ok_fp, fp_raw = safe_call("CAMERA::IS_FIRST_PERSON_CAMERA_ACTIVE", "b,b,b->b", false, false, false)
+	local ok_fp, fp_raw = safe_call("CAMERA::IS_FIRST_PERSON_CAMERA_ACTIVE", "b,b,b->b", true, true, true)
 	local first_person = ok_fp and (fp_raw == true)
 
 	local ok_s1, s1 = safe_call("PED::IS_PED_USING_ANY_SCENARIO", "h,b->b", ped, true)

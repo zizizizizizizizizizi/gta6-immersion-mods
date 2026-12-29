@@ -1236,8 +1236,7 @@ local function start_seating(seat: SeatSlot, ped: string)
 	seated = true
 	active_seat = seat
 	sit_started_sec = elapsed_sec
-	-- Clear sticky prior-session damage flag & latch baseline so Frame 1 never falsely aborts.
-	safe_call("ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY", "h->", ped)
+	-- Latch baseline damage/health without wiping engine DamageHistory.
 	local ok_hp, hp = safe_call("ENTITY::GET_ENTITY_HEALTH", "h->i32", ped)
 	prev_health = if ok_hp and is_finite_number(hp) then math.floor(hp :: number) else nil
 	local ok_dmg, dmg_now = safe_call("ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ANY_PED", "h->b", ped)
@@ -1314,7 +1313,6 @@ end
 
 local function tick(dt: number)
 	local step_dt = if is_finite_number(dt) and dt > 0.0 then math.min(dt, 0.25) else (1.0 / 60.0)
-	elapsed_sec += step_dt
 
 	-- Hard safety gates (never sit during loading [allow_natives=false], switch, cutscene, mission, combat, vehicle, wanted).
 	local ok_load, loading = safe_call("DLC::GET_IS_LOADING_SCREEN_ACTIVE", "->b")
@@ -1323,6 +1321,13 @@ local function tick(dt: number)
 		tick_prompt_hub(step_dt)
 		return
 	end
+
+	-- Pause Menu / Photo Mode gate: freeze elapsed_sec and skip seat scan & PromptHub tick while paused.
+	if is_game_paused() then
+		return
+	end
+
+	elapsed_sec += step_dt
 
 	local ok_sw, switching = safe_call("STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS", "->b")
 	if ok_sw and switching == true then
@@ -1379,15 +1384,30 @@ local function tick(dt: number)
 		tracked_ped = ped
 	end
 
+	local ok_arr, arrested = safe_call("PLAYER::IS_PLAYER_BEING_ARRESTED", "h,b->b", ped, true)
+	if ok_arr and arrested == true then
+		reset_state("arrested", true)
+		tick_prompt_hub(step_dt)
+		return
+	end
+
 	if not ped_is_valid_living(ped) or ped_has_blocker_state(ped) then
 		reset_state("ped_blocked", true)
 		tick_prompt_hub(step_dt)
 		return
 	end
 
-	-- Gate off when ped is hidden (Modmee editor) or while player is aiming.
+	-- Gate off when ped is hidden (Modmee editor) or while player is aiming;
+	-- exempt First-Person mode (GTA VI 1.0.2.1 clears IS_ENTITY_VISIBLE in FP).
 	local ok_vis, visible = safe_call("ENTITY::IS_ENTITY_VISIBLE", "h->b", ped)
-	if not ok_vis or visible ~= true then
+	local vis_ok = ok_vis and visible == true
+	if ok_vis and visible ~= true then
+		local ok_fp, fp_active = safe_call("CAMERA::IS_FIRST_PERSON_CAMERA_ACTIVE", "b,b,b->b", true, true, true)
+		if ok_fp and fp_active == true then
+			vis_ok = true
+		end
+	end
+	if not vis_ok then
 		reset_state("ped_hidden", true)
 		tick_prompt_hub(step_dt)
 		return

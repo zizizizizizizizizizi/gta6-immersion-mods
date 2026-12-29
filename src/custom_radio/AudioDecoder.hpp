@@ -508,6 +508,150 @@ private:
     bool                      ready_          = false;
 };
 
+// Sample-accurate pre-roll trimmer for Media Foundation seeks.
+// Distinguishes normal keyframe/seektable snaps (within kMaxPrerollTrimHns, <= 15s) from
+// VBR MP3 / FLAC seek-to-0 fallbacks where MF snaps far before target_hns:
+// on the VERY FIRST sample after a seek, if (target_hns - sample_ts_hns) > kMaxPrerollTrimHns,
+// immediately disarms trimming with 0 frames discarded so playback starts cleanly from 0:00
+// (or the actual landed keyframe) instead of discarding 15s and starting awkwardly at 0:15!
+struct SeekPrerollTrimmer {
+    static constexpr uint64_t kMaxPrerollTrimSec    = 15ull;
+    static constexpr uint64_t kMaxPrerollTrimHns    = kMaxPrerollTrimSec * 10000000ull;
+    static constexpr uint64_t kMaxPrerollTrimFrames = static_cast<uint64_t>(kDecodeSampleRate) * kMaxPrerollTrimSec;
+
+    struct StepResult {
+        size_t skip_frames     = 0u;
+        bool   trimmed_all     = false;
+        bool   fell_back_early = false;
+    };
+
+    void reset() noexcept
+    {
+        target_hns_       = 0;
+        trimmed_frames_   = 0u;
+        last_ts_hns_      = -1;
+        stuck_ts_count_   = 0u;
+        first_sample_     = false;
+        fell_back_        = false;
+        actual_start_ms_  = 0u;
+        has_actual_start_ = false;
+    }
+
+    void arm(LONGLONG target_hns) noexcept
+    {
+        reset();
+        if (target_hns > 0) {
+            target_hns_   = target_hns;
+            first_sample_ = true;
+        }
+    }
+
+    void mark_seek_failed() noexcept
+    {
+        reset();
+        fell_back_        = true;
+        actual_start_ms_  = 0u;
+        has_actual_start_ = true;
+    }
+
+    bool     is_armed() const noexcept         { return target_hns_ > 0; }
+    bool     fell_back() const noexcept        { return fell_back_; }
+    bool     has_actual_start() const noexcept { return has_actual_start_; }
+    uint64_t actual_start_ms() const noexcept  { return actual_start_ms_; }
+
+    StepResult process_sample(LONGLONG sample_ts_hns, size_t frames) noexcept
+    {
+        StepResult res{};
+        if (target_hns_ <= 0 || frames == 0u) return res;
+
+        if (sample_ts_hns < 0) {
+            target_hns_         = 0;
+            first_sample_       = false;
+            fell_back_          = true;
+            actual_start_ms_    = 0u;
+            has_actual_start_   = true;
+            res.fell_back_early = true;
+            return res;
+        }
+
+        const uint64_t ts_u  = static_cast<uint64_t>(sample_ts_hns);
+        const uint64_t tgt_u = static_cast<uint64_t>(target_hns_);
+
+        // First-sample seek-to-0 / distant-keyframe guard: abort BEFORE trimming a single frame
+        // when the gap exceeds our trim budget (prevents burning 15s and playing from 0:15!).
+        if (first_sample_) {
+            first_sample_ = false;
+            if (ts_u < tgt_u && (tgt_u - ts_u) > kMaxPrerollTrimHns) {
+                target_hns_         = 0;
+                fell_back_          = true;
+                actual_start_ms_    = ts_u / 10000ull;
+                has_actual_start_   = true;
+                res.fell_back_early = true;
+                return res;
+            }
+        }
+
+        if (last_ts_hns_ >= 0 && sample_ts_hns <= last_ts_hns_) {
+            if (++stuck_ts_count_ >= 4u) {
+                target_hns_         = 0;
+                fell_back_          = true;
+                actual_start_ms_    = ts_u / 10000ull;
+                has_actual_start_   = true;
+                res.fell_back_early = true;
+                return res;
+            }
+        } else {
+            stuck_ts_count_ = 0u;
+        }
+
+        if (trimmed_frames_ >= kMaxPrerollTrimFrames) {
+            target_hns_         = 0;
+            fell_back_          = true;
+            actual_start_ms_    = ts_u / 10000ull;
+            has_actual_start_   = true;
+            res.fell_back_early = true;
+            return res;
+        }
+
+        if (ts_u < tgt_u) {
+            const uint64_t frames_u = static_cast<uint64_t>(frames);
+            const uint64_t dur_hns_u = (frames_u <= ((std::numeric_limits<uint64_t>::max)() / 10000000ull))
+                ? ((frames_u * 10000000ull) / kDecodeSampleRate)
+                : (std::numeric_limits<uint64_t>::max)();
+            const uint64_t diff_hns = tgt_u - ts_u;
+            if (dur_hns_u <= diff_hns) {
+                res.skip_frames  = frames;
+                res.trimmed_all  = true;
+                trimmed_frames_ += frames_u;
+                last_ts_hns_     = sample_ts_hns;
+            } else {
+                const uint64_t sec_f  = (diff_hns / 10000000ull) * kDecodeSampleRate;
+                const uint64_t rem_f  = ((diff_hns % 10000000ull) * kDecodeSampleRate) / 10000000ull;
+                const uint64_t skip_u = sec_f + rem_f;
+                res.skip_frames       = (skip_u > frames_u) ? frames : static_cast<size_t>(skip_u);
+                target_hns_           = 0;
+                actual_start_ms_      = tgt_u / 10000ull;
+                has_actual_start_     = true;
+            }
+        } else {
+            target_hns_       = 0;
+            actual_start_ms_  = ts_u / 10000ull;
+            has_actual_start_ = true;
+        }
+        return res;
+    }
+
+private:
+    LONGLONG target_hns_       = 0;
+    uint64_t trimmed_frames_   = 0u;
+    LONGLONG last_ts_hns_      = -1;
+    uint32_t stuck_ts_count_   = 0u;
+    bool     first_sample_     = false;
+    bool     fell_back_        = false;
+    uint64_t actual_start_ms_  = 0u;
+    bool     has_actual_start_ = false;
+};
+
 class MfDecoder {
 public:
     MfDecoder() = default;
@@ -589,11 +733,8 @@ public:
         duration_ms_ = query_reader_duration_ms(reader_);
 
         leftover_.clear();
-        leftover_pos_                = 0;
-        seek_target_hns_             = 0;
-        seek_preroll_trimmed_frames_ = 0u;
-        last_preroll_ts_hns_         = -1;
-        stuck_ts_count_              = 0u;
+        leftover_pos_ = 0;
+        preroll_.reset();
         eof_ = false;
         return true;
     }
@@ -605,17 +746,16 @@ public:
             reader_ = nullptr;
         }
         leftover_.clear();
-        leftover_pos_                = 0;
-        duration_ms_                 = 0u;
-        seek_target_hns_             = 0;
-        seek_preroll_trimmed_frames_ = 0u;
-        last_preroll_ts_hns_         = -1;
-        stuck_ts_count_              = 0u;
+        leftover_pos_ = 0;
+        duration_ms_  = 0u;
+        preroll_.reset();
         eof_ = true;
     }
 
-    bool is_open() const noexcept { return reader_ != nullptr; }
-    uint64_t duration_ms() const noexcept { return duration_ms_; }
+    bool     is_open() const noexcept           { return reader_ != nullptr; }
+    uint64_t duration_ms() const noexcept       { return duration_ms_; }
+    bool     seek_fell_back() const noexcept    { return preroll_.fell_back(); }
+    uint64_t actual_seek_start_ms() const noexcept { return preroll_.actual_start_ms(); }
 
     static uint64_t query_reader_duration_ms(IMFSourceReader* reader)
     {
@@ -650,26 +790,21 @@ public:
     }
 
     // Seeks directly to `target_ms` via IMFSourceReader::SetCurrentPosition (100-ns units),
-    // PLUS arms `seek_target_hns_` so any pre-roll samples before `target_ms` (e.g. VBR MP3 or
-    // FLAC without fine seektables where MF snaps to an earlier keyframe/0ms) are trimmed with
-    // sample accuracy inside read_frames_48k().
+    // PLUS arms `preroll_` so bounded pre-roll before `target_ms` is trimmed sample-accurately,
+    // while seek-to-0 fallbacks exceeding 15s immediately play from 0:00 (never 0:15!).
     bool seek_ms(uint64_t target_ms)
     {
         if (!reader_) return false;
         leftover_.clear();
-        leftover_pos_                = 0;
-        eof_                         = false;
-        seek_target_hns_             = 0;
-        seek_preroll_trimmed_frames_ = 0u;
-        last_preroll_ts_hns_         = -1;
-        stuck_ts_count_              = 0u;
+        leftover_pos_ = 0;
+        eof_          = false;
+        preroll_.reset();
 
         uint64_t clamped_ms = target_ms;
         if (duration_ms_ > 0u) {
             if (duration_ms_ <= 500u) {
-                return true; // Very short clip: start cleanly at 0ms without seeking into EOF tail.
-            }
-            if (clamped_ms >= duration_ms_ - 250u) {
+                clamped_ms = 0u; // Very short clip: seek cleanly to 0ms without hitting EOF tail.
+            } else if (clamped_ms >= duration_ms_ - 250u) {
                 clamped_ms = duration_ms_ - 250u;
             }
         }
@@ -686,10 +821,12 @@ public:
         PropVariantClear(&pos);
         if (FAILED(hr)) {
             // Do NOT arm a potentially huge pre-roll trim when SetCurrentPosition failed; start from 0ms.
-            seek_target_hns_ = 0;
+            preroll_.mark_seek_failed();
             return false;
         }
-        seek_target_hns_ = target_hns;
+        if (target_hns > 0) {
+            preroll_.arm(target_hns);
+        }
         return true;
     }
 
@@ -705,7 +842,6 @@ public:
         uint32_t written = 0u;
         uint32_t empty_reads = 0u;
         constexpr uint32_t kMaxConsecutiveEmptyReads = 64u;
-        constexpr uint64_t kMaxPrerollTrimFrames     = static_cast<uint64_t>(kDecodeSampleRate) * 15ull;
 
         while (written < max_frames) {
             if (should_abort()) break;
@@ -785,47 +921,10 @@ public:
                     const size_t frames = len / (sizeof(float) * 2u);
                     if (frames > 0u) {
                         size_t skip_frames = 0u;
-                        if (seek_target_hns_ > 0) {
-                            // Disarm pre-roll trimming on invalid/non-monotonic/stuck timestamps or bounded budget exhaustion.
-                            if (sample_ts_hns < 0) {
-                                seek_target_hns_ = 0;
-                            } else if (last_preroll_ts_hns_ >= 0 && sample_ts_hns <= last_preroll_ts_hns_) {
-                                if (++stuck_ts_count_ >= 4u) {
-                                    seek_target_hns_ = 0;
-                                }
-                            } else {
-                                stuck_ts_count_ = 0u;
-                            }
-
-                            if (seek_target_hns_ > 0 && seek_preroll_trimmed_frames_ >= kMaxPrerollTrimFrames) {
-                                seek_target_hns_ = 0;
-                            }
-
-                            if (seek_target_hns_ > 0) {
-                                const uint64_t ts_u  = static_cast<uint64_t>(sample_ts_hns);
-                                const uint64_t tgt_u = static_cast<uint64_t>(seek_target_hns_);
-                                const uint64_t frames_u = static_cast<uint64_t>(frames);
-                                const uint64_t dur_hns_u = (frames_u <= ((std::numeric_limits<uint64_t>::max)() / 10000000ull))
-                                    ? ((frames_u * 10000000ull) / kDecodeSampleRate)
-                                    : (std::numeric_limits<uint64_t>::max)();
-                                if (ts_u < tgt_u) {
-                                    const uint64_t diff_hns = tgt_u - ts_u;
-                                    if (dur_hns_u <= diff_hns) {
-                                        skip_frames = frames;
-                                        trimmed_preroll = true;
-                                        seek_preroll_trimmed_frames_ += frames_u;
-                                        last_preroll_ts_hns_ = sample_ts_hns;
-                                    } else {
-                                        const uint64_t sec_f = (diff_hns / 10000000ull) * kDecodeSampleRate;
-                                        const uint64_t rem_f = ((diff_hns % 10000000ull) * kDecodeSampleRate) / 10000000ull;
-                                        const uint64_t skip_u = sec_f + rem_f;
-                                        skip_frames = (skip_u > frames_u) ? frames : static_cast<size_t>(skip_u);
-                                        seek_target_hns_ = 0;
-                                    }
-                                } else {
-                                    seek_target_hns_ = 0;
-                                }
-                            }
+                        if (preroll_.is_armed()) {
+                            const auto pr = preroll_.process_sample(sample_ts_hns, frames);
+                            skip_frames     = pr.skip_frames;
+                            trimmed_preroll = pr.trimmed_all;
                         }
                         const size_t keep_frames = frames - skip_frames;
                         if (keep_frames > 0u) {
@@ -855,15 +954,12 @@ public:
     }
 
 private:
-    IMFSourceReader*   reader_                      = nullptr;
+    IMFSourceReader*   reader_       = nullptr;
     std::vector<float> leftover_;
-    size_t             leftover_pos_                = 0;
-    uint64_t           duration_ms_                 = 0u;
-    LONGLONG           seek_target_hns_             = 0;
-    uint64_t           seek_preroll_trimmed_frames_ = 0u;
-    LONGLONG           last_preroll_ts_hns_         = -1;
-    uint32_t           stuck_ts_count_              = 0u;
-    bool               eof_                         = true;
+    size_t             leftover_pos_ = 0;
+    uint64_t           duration_ms_  = 0u;
+    SeekPrerollTrimmer preroll_{};
+    bool               eof_          = true;
 };
 
 // Unified decoder: built-in WAV for .wav (zero COM/MF latency), Media Foundation for everything else
@@ -938,10 +1034,21 @@ public:
 
     bool seek_ms(uint64_t target_ms)
     {
-        if (target_ms == 0u) return true;
         if (mode_ == Mode::Wav) return wav_.seek_ms(target_ms);
         if (mode_ == Mode::Mf)  return mf_.seek_ms(target_ms);
         return false;
+    }
+
+    bool seek_fell_back() const noexcept
+    {
+        if (mode_ == Mode::Mf) return mf_.seek_fell_back();
+        return false;
+    }
+
+    uint64_t actual_seek_start_ms() const noexcept
+    {
+        if (mode_ == Mode::Mf) return mf_.actual_seek_start_ms();
+        return 0u;
     }
 
     static uint64_t probe_duration_ms(MediaFoundationRuntime& mf, const std::wstring& path)

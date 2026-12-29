@@ -1,43 +1,38 @@
--- motel_sleep.luau -- Complete Rest & Motel Overhaul (v2.0.0)
--- Runtime-only VISE Luau mod (100% runtime-only, zero save writes, zero new hotkeys, uses PromptHub).
+-- motel_sleep.luau -- Complete Rest & Motel Overhaul (v3.1.0, Native Pause Menu Car Nap / Camper Bed + Proven Smooth Fade + Upstream Vitals Bridge)
+-- Runtime-only VISE Luau mod (100% runtime-only, zero save writes, zero in-car hotkeys, zero automatic car hints).
 --
--- Features (v2.0.0):
--- 1. Both-Protagonist Tiredness Sync (ALL sleep sources including vanilla safehouse beds):
---    - Reads & clears GTA VI 1.0.2.1 Tiredness (PED::_GET_STAMINA_RECHARGE_MULTIPLIER /
---      PED::_SET_STAMINA_RECHARGE_MULTIPLIER 0.50 -> 1.00) alongside Focus & Stamina.
---    - Whenever EITHER protagonist (Jason 0x072B3FF4 or Lucia 0xD058819F) sleeps via any modded
---      source OR a vanilla safehouse bed (detected via clock jump >= 3h, tired->rested recovery
---      edge, or stamina-boost transition), immediately clears tiredness for BOTH protagonists if
---      spawned AND arms a pending partner-rest sync so switching to the other protagonist clears
---      their tiredness immediately (with a short post-switch settle re-check).
--- 2. Balanced Parked Car Nap (max 2 consecutive):
---    - Only when seated in a land car/SUV/van/truck (never bikes/boats/helis/planes/trains)
---      completely stationary (< 0.30 m/s) for >= 3.0s with zero throttle/brake/steer input,
---      not stopped at traffic lights, upright (>= 0.85), on all wheels, not in water/air,
---      wanted == 0, not in combat/mission/cutscene.
---    - Capped at 2 consecutive car naps: on attempt #3 shows a clean native toast explaining
---      you need a real bed, couch, camper, or motel.
---    - Effect: smooth fade + 5h advance, restores Health & Focus + clears Tiredness for both
---      protagonists, WITHOUT the full real-bed Stamina capacity boost.
--- 3. Unlimited Stock RV / Camper Mobile Beds:
---    - Verified GTA VI 1.0.2.1 stock camper/RV models: Journey, Moocher, Trotter, Voyager.
---    - When parked safely (< 0.30 m/s, >= 2.0s stationary, zero input, upright, not in water/air,
---      not wanted/combat/mission/cutscene): unlimited Sleep in Camper (+8h, resets car-nap streak
---      to 0, full real-bed vanilla Sleep effects incl. Stamina capacity boost, syncs both).
--- 4. Indoor / Garage Couch & Sofa Rest:
---    - Detects all 45 verified GTA VI 1.0.2.1 indoor sofa/couch props strictly when BOTH player
---      and couch are indoors (interior_id ~= 0; outdoor benches & gym lockers NEVER false-trigger).
---    - Rest on Couch (+6h, free): resets car-nap streak to 0, restores Health & Focus + clears
---      Tiredness for both protagonists (without full bed stamina capacity boost).
--- 5. Runtime-Only Mission-Gated Motel Room Door Unlocking:
---    - Unlocks accessible room doors at Starlet Motel, Sweetbay Inn, Big Day Motel, and Easy Inn
---      strictly at runtime (OBJECT::_REQUEST_SET_DOOR_FLAGS 0x00280001/0x00080000 +
---      _SET_DOOR_LOCK_STATE + _SET_DOOR_ACCESS_TYPE/GROUP), automatically restoring original lock
---      & access states on leaving the motel zone, mission active, cutscene, player switch, or unload.
---    - Keeps all 31 native Pause Map bed pins across Leonida intact and preserves lobby/exterior
---      fallback when any motel lacks a loaded bed interior.
+-- Features (v3.1.0):
+-- 1. True Upstream Vitals / Tiredness Reset + Both-Protagonist Sync (via SleepRestBridge.asi):
+--    - Emits `sleep_rest_bridge:apply_rest` after advancing the clock during the pitch-black rest hold so
+--      SleepRestBridge.asi invokes GTA VI's real upstream Story Vitals `OnSlept()` for the active
+--      protagonist (Jason 0x072B3FF4 or Lucia 0xD058819F) and syncs the other protagonist's upstream
+--      Vitals record — resetting Fitness App Tiredness, stamina regen debuff, gym/workout modifiers,
+--      tiredness vignette, and rest timer naturally across ticks just like a vanilla safehouse bed.
+--    - Emits `sleep_rest_bridge:apply_buff` on wake-up for real beds/motels/campers to grant the
+--      genuine vanilla Well-Rested buff (0x42DDA765), and falls back cleanly to stamina natives if
+--      SleepRestBridge.asi is not installed.
+--    - Binary-verified smooth screen fade-to-black (layer 21 / 0x15, matching Motels.asi & rvcamp.asi):
+--      800ms fade-out (strictly verified IS_SCREEN_FADED_OUT == true BEFORE clock advances; fail-closed
+--      abort on timeout, NEVER instant daylight pop) -> 1.20s pitch-black rest hold (clock advance +
+--      upstream vitals reset) -> 800ms smooth fade-in, with guaranteed anti-deadlock revoke watchdog.
+-- 2. Native Pause Menu Car Nap & Camper Bed (ZERO in-car hotkeys, ZERO automatic car hints):
+--    - Registers a native Pause Menu entry ("Nap in Car" or "Sleep in Camper") via SleepRestBridge.asi
+--      ONLY while validly parked in an eligible land car or RV/camper (removed immediately when driving,
+--      on foot, at traffic lights, wanted, or in a mission/cutscene).
+--    - Selecting it exits Pause Menu cleanly and opens a native GTA VI Pause sub-page duration &
+--      wake-up time picker (ui_kit.menu, zero DX12 hooks) showing current in-game time, selectable
+--      durations (1h, 2h, 4h, 6h, 8h) with exact wake-up time for each option (clean midnight wrap),
+--      and explicit Confirm / Cancel. Cancel does nothing; Confirm runs the full smooth fade-to-black.
+--    - Car Nap stays capped at 2 consecutive naps (resets on any motel, bed, couch, camper, or vanilla sleep).
+--    - Camper Bed (Journey, Moocher, Trotter, Voyager) offers unlimited full bed rest + Well-Rested buff.
+-- 3. Indoor / Garage Couch & Sofa Rest + Safehouse/Motel Lodging + 26 Deduplicated Pause Map Blips.
 
 local PromptHub = require("prompt_hub")
+local ok_ui_kit, UI_KIT = pcall(require, "ui_kit")
+local UI: any = if ok_ui_kit and type(UI_KIT) == "table" then UI_KIT else nil
+if UI ~= nil and type(UI.set_density) == "function" then
+	pcall(UI.set_density, "auto")
+end
 
 local LOG_PREFIX = "[motel_sleep] "
 
@@ -58,12 +53,26 @@ local DOOR_REQ_UNLOCK_MASK = 0x00280001
 local DOOR_REQ_UNLOCK_VAL = 0x00080000
 
 local FADE_TOKEN = 0x4D534C50 -- "MSLP" request token for _INITIATE/_REVOKE_SCREEN_FADE_OUT
+local FADE_LAYER = 21 -- 0x15: binary-verified GTA VI 1.0.2.1 full-screen fade layer (Motels.asi & rvcamp.asi)
+local PAUSE_MENU_BLUR_HASH = 0xF4089660 -- joaat("HUD_PauseMenu") used by ui_kit_game pause blur
 local BLIP_STYLE_SAFEHOUSE = 0xFA79D23F -- Verified GTA VI 1.0.2.1 Pause Map visible + zero distant minimap clutter
 local BLIP_AMBIENT_BED = 0xB70DBA22 -- Verified GTA VI 1.0.2.1 native bed blip sprite (fallback)
 local COLOR_WHITE = 0x41DD2EAF -- Verified GTA VI 1.0.2.1 HUD white color hash (fallback)
-local LABEL_HASH_BASE = 0x7A4D5300 -- Non-colliding private label hash block for VISE::_SET_TEXT_LABEL
 local NULL_U64 = "0x0000000000000000"
 local ZERO_HANDLE = string.rep("\0", 16)
+
+-- Binary-verified GTA VI 1.0.2.1 vehicle throttle/brake/steer & pause control hashes
+-- (game_scarlett_master.exe) disabled while the Car Nap / Camper Bed picker is open or draining.
+local PICKER_EXTRA_BLOCK_CONTROLS: { number } = {
+	0x5B9FD4E2, -- INPUT_VEH_ACCELERATE (RT / W)
+	0x6E1F639B, -- INPUT_VEH_BRAKE (LT / S)
+	0xF1E2852C, -- INPUT_VEH_MOVE_LR (LS X / A,D)
+	0x8A81C00C, -- INPUT_VEH_MOVE_UD (LS Y)
+	0xFEFAB9B4, -- INPUT_VEH_EXIT (Y / F)
+	0x65D24C98, -- INPUT_VEH_HANDBRAKE (RB / Space)
+	0xD82E0BD2, -- INPUT_FRONTEND_PAUSE (Start / Esc)
+	0x4A903C11, -- INPUT_FRONTEND_PAUSE_ALTERNATE
+}
 
 -- Excluded non-car vehicle classes (Motorcycles=8, Cycles=13, Boats=14, Helis=15, Planes=16, Trains=21)
 local EXCLUDED_VEH_CLASSES: { [number]: boolean } = {
@@ -81,7 +90,9 @@ local EXCLUDED_VEH_CLASSES: { [number]: boolean } = {
 local MOTEL_FEE_DOLLARS = 25
 local SLEEP_HOURS = 8
 local COUCH_REST_HOURS = 6
-local CAR_NAP_HOURS = 5
+local CAR_NAP_DEFAULT_HOURS = 4
+local CAMPER_DEFAULT_HOURS = 8
+local VEHICLE_REST_DURATIONS: { number } = { 1, 2, 4, 6, 8 }
 local SEATED_NAP_HOURS = 5
 local CAR_NAP_MAX_STREAK = 2
 
@@ -90,8 +101,24 @@ local ALLOW_INDOOR_COUCH_REST = true
 local ALLOW_SEATED_NAP = true
 local ALLOW_CAR_NAP = true
 local ALLOW_CAMPER_BED = true
-local ENABLE_MOTEL_DOOR_UNLOCK = true
+-- Seamless hybrid with sjackp/leonida-motels (Motels.asi) and Vice Living (motels.txt):
+-- Leonida Motels owns Starlet Motel, Sweetbay Inn, Big Day Motel, and Easy Inn (13 rentable rooms);
+-- Vice Living owns Sunlite Motel and Velvet Palm Motel (2 walkable rentable rooms).
+-- Set false only if Motels.asi is removed.
+local LEONIDA_MOTELS_HYBRID = true
+local ENABLE_MOTEL_DOOR_UNLOCK = not LEONIDA_MOTELS_HYBRID
 local ENABLE_LODGING_MAP_BLIPS = true
+
+local LEONIDA_MOTELS_OWNED_IDS: { [string]: boolean } = {
+	port_gellhorn_motel = true,
+	starlet_motel_a = true,
+	starlet_motel_b = true,
+	big_day_motel = true,
+	easy_inn = true,
+	sweetbay_inn = true,
+	sunlite_motel = true,     -- owned by ViceLiving (motels.txt)
+	velvet_palm_motel = true, -- owned by ViceLiving (motels.txt)
+}
 
 local MAP_BLIP_DEDUP_RADIUS_M = 30.0
 local BLIP_REMOVE_MAX_RETRIES = 60
@@ -122,11 +149,17 @@ local TIRED_RECHARGE_THRESHOLD = 0.75
 local RESTED_RECHARGE_THRESHOLD = 0.95
 local PARTNER_SYNC_SETTLE_SEC = 2.5
 
-local FADE_OUT_MIN_SEC = 0.25
-local FADE_OUT_TIMEOUT_SEC = 0.85
-local FADE_IN_TIMEOUT_SEC = 0.65
+local FADE_OUT_MS = 800
+local FADE_IN_MS = 800
+local FADE_OUT_MIN_SEC = 0.85
+local FADE_OUT_TIMEOUT_SEC = 2.50
+local REST_HOLD_SEC = 1.20
+local FADE_IN_TIMEOUT_SEC = 2.20
+local OWN_FADE_GRACE_SEC = 1.00
 local FADE_REVOKE_WATCHDOG_SEC = 10.0
 local HINT_DURATION_SEC = 3.8
+local PAUSE_RELEASE_GRACE_SEC = 0.35
+local UI_DRAIN_MAX_FRAMES = 120
 local ERROR_LOG_COOLDOWN_SEC = 10.0
 local MAX_SCAN_ITEMS = 96
 local MAX_DOOR_SCAN_ITEMS = 256
@@ -301,6 +334,7 @@ type SleepOption = {
 	grant_stamina_buff: boolean,
 	resets_car_nap_streak: boolean,
 	is_car_nap: boolean,
+	in_vehicle: boolean?,
 	x: number,
 	y: number,
 	z: number,
@@ -331,17 +365,40 @@ local tracked_ped: string? = nil
 local tracked_char_hash: number = 0
 local current_option: SleepOption? = nil
 
-local sleep_stage = "idle" -- "idle" | "fade_out" | "fade_in"
+local sleep_stage = "idle" -- "idle" | "fade_out" | "rest_hold" | "fade_in"
 local stage_started_sec = 0.0
 local pending_sleep: SleepOption? = nil
+local pending_wake_buff = false
+local pending_wake_source = ""
 local fade_initiated = false
 local fade_pending_revoke = false
 local fade_revoke_deadline_sec = 0.0
+local own_fade_grace_until_sec = 0.0
 
--- Balanced car-nap streak state (reset to 0 by any motel/bed/safehouse/camper/indoor couch/vanilla sleep)
+-- Balanced car-nap streak & native Pause Menu vehicle-rest picker state
+-- (zero in-car hotkeys, zero automatic hints when entering/stopping in a car)
 local car_nap_streak = 0
 local tracked_veh: string? = nil
 local veh_stationary_sec = 0.0
+local pause_entry_active = false
+local pause_entry_label = ""
+local pause_entry_mode = ""
+
+local picker_open = false
+local picker_menu: any = nil
+local picker_base_opt: SleepOption? = nil
+local picker_selected_hours = CAR_NAP_DEFAULT_HOURS
+local picker_cur_h = 0
+local picker_cur_m = 0
+local picker_rows_by_hrs: { [number]: any } = {}
+local picker_confirm_row: any = nil
+local picker_esc_was_down = false
+local picker_handbrake_veh: string? = nil
+local pending_picker_open_mode: string? = nil
+local ui_needs_drain = false
+local ui_drain_frames = 0
+local was_game_paused = false
+local pause_release_grace_until_sec = 0.0
 
 -- Both-protagonist tiredness sync & vanilla safehouse sleep observer state
 local pending_partner_sync_for: number? = nil
@@ -375,7 +432,7 @@ local blips_active = false
 local next_blip_retry_sec = 0.0
 local active_blip_handles: { number } = {}
 local pending_remove_blips: { { handle: number, retries: number } } = {}
-local registered_label_hashes: { number } = {}
+local registered_text_keys: { number } = {}
 local custom_pin_sprite: number? = nil
 local custom_pin_style: number? = nil
 local custom_pin_attempted = false
@@ -440,12 +497,21 @@ local function show_hint(title: string, body: string)
 	pcall(vise.native.call, "VISE::_SHOW_HINT", "buf,buf,f32,u32,u32,u32,u32->i32", b_title, b_body, HINT_DURATION_SEC, 0, 0, 0, 0)
 end
 
-local function input_is_down(key: string): boolean
-	if not vise or not vise.input or not vise.input.is_down then
+local function input_is_down(key: any): boolean
+	if not vise or not vise.input then
 		return false
 	end
-	local ok, v = pcall(vise.input.is_down, key)
-	return ok and v == true
+	if type(key) == "number" and vise.input.is_key_down then
+		local ok, v = pcall(vise.input.is_key_down, key)
+		if ok and v == true then
+			return true
+		end
+	end
+	if vise.input.is_down then
+		local ok, v = pcall(vise.input.is_down, key)
+		return ok and v == true
+	end
+	return false
 end
 
 local function pad_axis_value(axis: string): number
@@ -464,6 +530,22 @@ local function pad_is_down(button: string): boolean
 		return false
 	end
 	local ok, v = pcall(vise.input.pad_is_down, button)
+	return ok and v == true
+end
+
+local function input_just_pressed(key: any): boolean
+	if not vise or not vise.input or not vise.input.just_pressed then
+		return false
+	end
+	local ok, v = pcall(vise.input.just_pressed, key)
+	return ok and v == true
+end
+
+local function pad_just_pressed(button: string): boolean
+	if not vise or not vise.input or not vise.input.pad_just_pressed then
+		return false
+	end
+	local ok, v = pcall(vise.input.pad_just_pressed, button)
 	return ok and v == true
 end
 
@@ -714,6 +796,9 @@ local function is_blip_eligible_spot(spot: LodgingSpot): boolean
 	if spot.map_blip == false then
 		return false
 	end
+	if LEONIDA_MOTELS_HYBRID and LEONIDA_MOTELS_OWNED_IDS[spot.id] then
+		return false
+	end
 	return spot.kind == "motel" or spot.kind == "hotel" or spot.kind == "inn"
 end
 
@@ -767,13 +852,28 @@ local function drain_pending_blip_removals()
 	pending_remove_blips = remaining
 end
 
+local function acquire_blip_text_key(text: string): number?
+	local g = (vise :: any).gameui
+	if type(g) ~= "table" or type(g.text_key) ~= "function" then
+		return nil
+	end
+	local ok, hash = pcall(g.text_key, text)
+	if ok and is_finite_number(hash) and math.floor(hash :: number) ~= 0 then
+		return math.floor(hash :: number)
+	end
+	return nil
+end
+
 local function clear_registered_labels(allow_natives: boolean)
 	if allow_natives then
-		for _, hash in ipairs(registered_label_hashes) do
-			safe_call("VISE::_CLEAR_TEXT_LABEL", "u32->", hash)
+		local g = (vise :: any).gameui
+		if type(g) == "table" and type(g.text_key_release) == "function" then
+			for _, hash in ipairs(registered_text_keys) do
+				pcall(g.text_key_release, hash)
+			end
 		end
 	end
-	registered_label_hashes = {}
+	registered_text_keys = {}
 end
 
 local function teardown_lodging_blips(reason: string?, allow_natives: boolean, release_style: boolean?)
@@ -810,13 +910,13 @@ local function ensure_lodging_blips()
 	local style_hash = if pin_style ~= nil then (pin_style :: number) else BLIP_STYLE_SAFEHOUSE
 	local spots = collect_map_blip_spots()
 	local created = 0
+	local labeled = 0
 
-	for idx, spot in ipairs(spots) do
-		local label_hash = LABEL_HASH_BASE + idx
-		local name_buf = buffer.create(#spot.name + 1)
-		buffer.writestring(name_buf, 0, spot.name)
-		safe_call("VISE::_SET_TEXT_LABEL", "u32,buf->b", label_hash, name_buf)
-		table.insert(registered_label_hashes, label_hash)
+	for _, spot in ipairs(spots) do
+		-- Lease a real native CText key via VISE's gameui.text_key bridge (the exact API used by
+		-- Real Garages VI / game_ui.luau). Never pass synthetic hashes absent from CText via
+		-- VISE::_SET_TEXT_LABEL, which causes blank dark-square Pause Map hover cards.
+		local label_hash = acquire_blip_text_key(spot.name)
 
 		local ok_add, h_raw = safe_call("MAP::BLIP_ADD_FOR_COORDS", "u32,v3->i32", style_hash, spot.x, spot.y, spot.z)
 		if ok_add and is_finite_number(h_raw) and math.floor(h_raw :: number) ~= 0 then
@@ -825,16 +925,25 @@ local function ensure_lodging_blips()
 				safe_call("MAP::SET_BLIP_SPRITE", "i32,u32,b->", h, BLIP_AMBIENT_BED, false)
 				safe_call("MAP::_BLIP_OVERRIDE_COLOUR", "i32,b,u32->b", h, true, COLOR_WHITE)
 			end
-			safe_call("MAP::_BLIP_SET_TEXT_BY_HASH", "i32,u32->", h, label_hash)
+			if label_hash ~= nil then
+				safe_call("MAP::_BLIP_SET_TEXT_BY_HASH", "i32,u32->", h, label_hash :: number)
+				table.insert(registered_text_keys, label_hash :: number)
+				labeled += 1
+			end
 			table.insert(active_blip_handles, h)
 			created += 1
+		elseif label_hash ~= nil then
+			local g = (vise :: any).gameui
+			if type(g) == "table" and type(g.text_key_release) == "function" then
+				pcall(g.text_key_release, label_hash :: number)
+			end
 		end
 	end
 
 	if created > 0 then
 		blips_active = true
 		next_blip_retry_sec = 0.0
-		log_info(string.format("created %d lodging map blips (native_pin=%s)", created, tostring(use_native_pin)))
+		log_info(string.format("created %d lodging map blips (native_pin=%s, text_keys=%d)", created, tostring(use_native_pin), labeled))
 	else
 		clear_registered_labels(true)
 		next_blip_retry_sec = elapsed_sec + 1.0
@@ -1019,17 +1128,84 @@ local function get_cash_balance(ped: string): (boolean, number)
 	return true, math.max(0, math.floor(qty_raw :: number))
 end
 
+local function emit_bridge_rest(source: string, sync_partner: boolean, partner_only: boolean)
+	if vise and vise.events and vise.events.emit then
+		pcall(vise.events.emit, "sleep_rest_bridge:apply_rest", {
+			source = source,
+			sync_partner = sync_partner,
+			partner_only = partner_only,
+		})
+	end
+end
+
+local function emit_bridge_buff(source: string)
+	if vise and vise.events and vise.events.emit then
+		pcall(vise.events.emit, "sleep_rest_bridge:apply_buff", {
+			source = source,
+		})
+	end
+end
+
+local function sync_pause_menu_entry(opt: SleepOption?)
+	local want_active = opt ~= nil and opt.in_vehicle == true and sleep_stage == "idle" and not fade_pending_revoke
+	local want_label = ""
+	local want_mode = ""
+	if want_active and opt ~= nil then
+		if opt.id == "camper_bed" then
+			want_label = "Sleep in Camper"
+			want_mode = "camper"
+		else
+			want_label = "Nap in Car"
+			want_mode = "car"
+		end
+	end
+	if want_active == pause_entry_active and want_label == pause_entry_label and want_mode == pause_entry_mode then
+		return
+	end
+	pause_entry_active = want_active
+	pause_entry_label = want_label
+	pause_entry_mode = want_mode
+	if vise and vise.events and vise.events.emit then
+		pcall(vise.events.emit, "sleep_rest_bridge:pause_entry", {
+			active = want_active,
+			label = want_label,
+			mode = want_mode,
+		})
+	end
+end
+
+local function format_clock_hm(h: number, m: number): string
+	return string.format("%02d:%02d", math.floor(h) % 24, math.floor(m) % 60)
+end
+
+local function format_wake_time(cur_h: number, cur_m: number, add_h: number): string
+	local total_h = (math.floor(cur_h) % 24) + math.floor(add_h)
+	local wake_h = total_h % 24
+	local m = math.floor(cur_m) % 60
+	if total_h >= 24 then
+		return string.format("%02d:%02d (Next Day)", wake_h, m)
+	end
+	return string.format("%02d:%02d", wake_h, m)
+end
+
+local function read_clock_hm(): (number, number)
+	local ok_h, h_raw = safe_call("CLOCK::GET_CLOCK_HOURS", "->i32")
+	local ok_m, m_raw = safe_call("CLOCK::GET_CLOCK_MINUTES", "->i32")
+	local h = if ok_h and is_finite_number(h_raw) then math.floor(h_raw :: number) % 24 else 0
+	local m = if ok_m and is_finite_number(m_raw) then math.floor(m_raw :: number) % 60 else 0
+	return h, m
+end
+
 local function revoke_fade_safe(allow_natives: boolean)
 	if fade_initiated then
 		fade_initiated = false
 		if allow_natives then
-			safe_call("CAMERA::_REVOKE_SCREEN_FADE_OUT", "u32,i32,i32->", FADE_TOKEN, 0, 0)
-			fade_pending_revoke = true
-			fade_revoke_deadline_sec = elapsed_sec + FADE_REVOKE_WATCHDOG_SEC
-		else
-			fade_pending_revoke = false
-			fade_revoke_deadline_sec = 0.0
+			safe_call("CAMERA::_REVOKE_SCREEN_FADE_OUT", "u32,i32,i32->", FADE_TOKEN, 0, FADE_LAYER)
 		end
+		-- Keep the revoke watchdog armed even if a transient native error skipped the immediate call
+		-- (on_unload("shutdown") explicitly clears fade_pending_revoke afterward).
+		fade_pending_revoke = true
+		fade_revoke_deadline_sec = elapsed_sec + FADE_REVOKE_WATCHDOG_SEC
 	end
 end
 
@@ -1037,7 +1213,8 @@ local function is_screen_still_faded(): boolean
 	local ok_fi, faded_in = safe_call("CAMERA::IS_SCREEN_FADED_IN", "->b")
 	local ok_fo, faded_out = safe_call("CAMERA::IS_SCREEN_FADED_OUT", "->b")
 	local ok_fgo, fading_out = safe_call("CAMERA::IS_SCREEN_FADING_OUT", "->b")
-	if ok_fgo and fading_out == true then
+	local ok_fgi, fading_in = safe_call("CAMERA::IS_SCREEN_FADING_IN", "->b")
+	if (ok_fgo and fading_out == true) or (ok_fgi and fading_in == true) then
 		return true
 	end
 	if ok_fi and faded_in == false then
@@ -1050,11 +1227,13 @@ local function is_screen_still_faded(): boolean
 end
 
 local function step_fade_revoke_watchdog()
-	if not fade_pending_revoke then
+	-- Never fight an active smooth fade_in; the watchdog only fires after an emergency abort
+	-- or if fade_in timed out with the screen still stuck faded out.
+	if not fade_pending_revoke or sleep_stage ~= "idle" then
 		return
 	end
 	if is_screen_still_faded() then
-		safe_call("CAMERA::_REVOKE_SCREEN_FADE_OUT", "u32,i32,i32->", FADE_TOKEN, 0, 0)
+		safe_call("CAMERA::_REVOKE_SCREEN_FADE_OUT", "u32,i32,i32->", FADE_TOKEN, 0, FADE_LAYER)
 		if elapsed_sec >= fade_revoke_deadline_sec then
 			log_warn("fade revoke watchdog expired after " .. tostring(FADE_REVOKE_WATCHDOG_SEC) .. "s")
 			fade_pending_revoke = false
@@ -1071,8 +1250,14 @@ local function abort_sleep(reason: string?, allow_natives: boolean)
 	revoke_fade_safe(allow_natives)
 	sleep_stage = "idle"
 	pending_sleep = nil
+	pending_wake_buff = false
+	pending_wake_source = ""
 	if was_sleeping and reason ~= nil then
-		log_info("sleep aborted (" .. reason .. "); screen fade revoked cleanly")
+		if allow_natives then
+			log_info("sleep aborted (" .. reason .. "); screen fade revoked cleanly")
+		else
+			log_info("sleep aborted (" .. reason .. "); skipped native fade revoke")
+		end
 	end
 end
 
@@ -1137,11 +1322,7 @@ local function apply_pending_partner_sync_if_due(ped: string, who: number)
 	end
 end
 
-local function is_ped_indoors_or_near_lodging(ped: string): boolean
-	local ok_int, int_raw = safe_call("INTERIOR::GET_INTERIOR_FROM_ENTITY", "h->i32", ped)
-	if ok_int and is_finite_number(int_raw) and math.floor(int_raw :: number) ~= 0 then
-		return true
-	end
+local function is_ped_near_verified_sleep_location(ped: string): boolean
 	local ok_c, px_r, py_r, pz_r = safe_call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", ped, true)
 	if not ok_c or not is_finite_number(px_r) or not is_finite_number(py_r) or not is_finite_number(pz_r) then
 		return false
@@ -1154,6 +1335,9 @@ local function is_ped_indoors_or_near_lodging(ped: string): boolean
 		if (dx * dx + dy * dy) <= r2 and math.abs(pz - spot.z) <= 8.0 then
 			return true
 		end
+	end
+	if find_motel_unlock_zone(px, py, pz) ~= nil then
+		return true
 	end
 	return false
 end
@@ -1177,7 +1361,7 @@ local function observe_vanilla_sleep(ped: string, who: number, in_veh: boolean)
 	local cur_max_stam: number? = if ok_ms and is_finite_number(ms_raw) then (ms_raw :: number) else nil
 
 	-- Do not false-trigger on our own modded sleep clock advances, while in a vehicle, or on bare
-	-- outdoor cutscene/mission time skips without any sleep recovery signal.
+	-- outdoor cutscene/mission time skips or indoor gym workouts without any real sleep signal.
 	if sleep_stage == "idle" and elapsed_sec >= ignore_clock_jump_until_sec and not in_veh and not prev_clock_in_veh then
 		local clock_jump_delta: number? = nil
 		if cur_min ~= nil and prev_clock_min ~= nil and (elapsed_sec - prev_clock_sec) <= VANILLA_SLEEP_MAX_REAL_DT_SEC then
@@ -1196,23 +1380,23 @@ local function observe_vanilla_sleep(ped: string, who: number, in_veh: boolean)
 			and (cur_max_stam :: number) > (prev_max_stamina :: number) + 5.0
 
 		local detected_reason: string? = nil
-		if clock_jump_delta ~= nil or tired_cleared or stamina_boosted then
-			local near_sleep_loc = is_ped_indoors_or_near_lodging(ped)
+		if clock_jump_delta ~= nil or tired_cleared then
+			local near_sleep_loc = is_ped_near_verified_sleep_location(ped)
 
-			-- Signal A: >=3h clock jump while indoors/near safehouse, OR paired with tiredness/stamina recovery.
+			-- Signal A: >=3h clock jump near a verified sleep location, OR paired with tiredness/stamina recovery.
 			if clock_jump_delta ~= nil and (near_sleep_loc or tired_cleared or stamina_boosted) then
 				detected_reason = string.format("clock_jump=+%dmin", clock_jump_delta :: number)
 			elseif tired_cleared then
 				-- Signal B: vanilla sleep tiredness recovery edge (0.50 -> 1.00) on foot.
 				detected_reason = string.format("tired_cleared=%.2f->%.2f", prev_stamina_recharge :: number, cur_rech :: number)
-			elseif stamina_boosted and near_sleep_loc then
-				-- Signal C: vanilla bed temporary stamina capacity boost strictly indoors / near safehouse.
-				detected_reason = string.format("stamina_boost=%.1f->%.1f", prev_max_stamina :: number, cur_max_stam :: number)
 			end
 		end
+		-- Note: Signal C (standalone stamina_boosted in arbitrary interiors such as gym locker rooms)
+		-- is intentionally rejected unless backed by a real clock jump or tiredness clear above.
 
 		if detected_reason ~= nil then
 			car_nap_streak = 0
+			emit_bridge_rest("vanilla_sleep", true, true)
 			sync_partner_tiredness(ped, who, "vanilla_sleep:" .. (detected_reason :: string))
 		end
 	end
@@ -1333,13 +1517,15 @@ local function find_nearest_lodging_poi(px: number, py: number, pz: number): (Lo
 	local best: LodgingSpot? = nil
 	local best_dist = math.huge
 	for _, spot in ipairs(LODGING_SPOTS) do
-		local dx = px - spot.x
-		local dy = py - spot.y
-		local dz = math.abs(pz - spot.z)
-		local d2 = math.sqrt(dx * dx + dy * dy)
-		if d2 <= spot.radius and dz <= 5.5 and d2 < best_dist then
-			best = spot
-			best_dist = d2
+		if not (LEONIDA_MOTELS_HYBRID and LEONIDA_MOTELS_OWNED_IDS[spot.id]) then
+			local dx = px - spot.x
+			local dy = py - spot.y
+			local dz = math.abs(pz - spot.z)
+			local d2 = math.sqrt(dx * dx + dy * dy)
+			if d2 <= spot.radius and dz <= 5.5 and d2 < best_dist then
+				best = spot
+				best_dist = d2
+			end
 		end
 	end
 	return best, best_dist
@@ -1402,6 +1588,13 @@ local function refresh_onfoot_sleep_option(ped: string)
 	-- 2. Lodging POI, unlocked motel room, indoor bed & indoor/garage couch detection
 	local poi, _ = find_nearest_lodging_poi(px, py, pz)
 	local motel_zone = find_motel_unlock_zone(px, py, pz)
+	-- In Leonida Motels hybrid mode, yield 100% of Starlet/Sweetbay/Big Day/Easy Inn room & bed
+	-- prompts to Motels.asi so there are zero competing prompts (observe_vanilla_sleep still runs
+	-- so sleeping in Leonida Motels beds syncs both protagonists' tiredness automatically!).
+	if LEONIDA_MOTELS_HYBRID and motel_zone ~= nil then
+		current_option = nil
+		return
+	end
 	local bx: number?, by: number?, bz: number?, bed_name: string? = nil, nil, nil, nil
 	local cx: number?, cy: number?, cz: number?, couch_name: string? = nil, nil, nil, nil
 	if poi ~= nil or motel_zone ~= nil or interior_id ~= 0 then
@@ -1564,14 +1757,10 @@ local function is_eligible_land_car(ped: string, veh: string, model_hash: string
 end
 
 local function is_vehicle_ui_or_cam_blocked(ped: string, player_idx: number): boolean
-	local ok_p, pflags = safe_call("MISC::_GET_PAUSE_STATE_FLAGS", "->u32")
-	if ok_p and is_finite_number(pflags) and math.floor(pflags :: number) ~= 0 then
-		return true
-	end
-	local ok_ctl, ctl_on = safe_call("PLAYER::IS_PLAYER_CONTROL_ON", "i32->b", player_idx)
-	if ok_ctl and ctl_on == false then
-		return true
-	end
+	-- NOTE: Pause Menu is intentionally NOT treated as a blocker here — update_vehicle_rest_option
+	-- preserves an already-eligible parked vehicle while paused so the Pause Menu row stays active.
+	-- NOTE: Do NOT call PLAYER::IS_PLAYER_CONTROL_ON(player_idx) — in 1.0.2.1 it is misnamed and
+	-- checks whether a standalone interaction ID is valid (passing player_idx=0 always returns false!).
 	local ok_ph1, ph_act = safe_call("MOBILE::_IS_PED_MOBILE_PHONE_ACTIVE", "h->b", ped)
 	if ok_ph1 and ph_act == true then
 		return true
@@ -1615,6 +1804,19 @@ local function update_vehicle_rest_option(ped: string, player_idx: number, step_
 		return
 	end
 
+	-- While the native Pause Menu is open, preserve an already-valid parked option so the
+	-- Pause Menu entry remains active and selectable (never newly qualify while paused).
+	local ok_p, pflags = safe_call("MISC::_GET_PAUSE_STATE_FLAGS", "->u32")
+	if ok_p and is_finite_number(pflags) and math.floor(pflags :: number) ~= 0 then
+		was_game_paused = true
+		return
+	elseif was_game_paused then
+		was_game_paused = false
+		if current_option ~= nil and (current_option :: SleepOption).in_vehicle == true then
+			pause_release_grace_until_sec = elapsed_sec + PAUSE_RELEASE_GRACE_SEC
+		end
+	end
+
 	if is_vehicle_ui_or_cam_blocked(ped, player_idx) then
 		veh_stationary_sec = 0.0
 		current_option = nil
@@ -1638,6 +1840,8 @@ local function update_vehicle_rest_option(ped: string, player_idx: number, step_
 
 	local ok_ex, v_ex = safe_call("ENTITY::DOES_ENTITY_EXIST", "h->b", veh)
 	local ok_dead, v_dead = safe_call("ENTITY::IS_ENTITY_DEAD", "h->b", veh)
+	local ok_drv, v_drv = safe_call("VEHICLE::GET_DRIVER_OF_VEHICLE", "h->h", veh)
+	local driver_ok = (not ok_drv) or (not is_valid_handle(v_drv)) or (v_drv == ped)
 	local ok_wtr, v_wtr = safe_call("ENTITY::IS_ENTITY_IN_WATER", "h->b", veh)
 	local ok_air, v_air = safe_call("ENTITY::IS_ENTITY_IN_AIR", "h->b", veh)
 	local ok_up, v_up = safe_call("ENTITY::GET_ENTITY_UPRIGHT_VALUE", "h->f32", veh)
@@ -1649,9 +1853,16 @@ local function update_vehicle_rest_option(ped: string, player_idx: number, step_
 	local wheels_ok = (not ok_whl) or (on_wheels == true)
 	local speed_ok = ok_spd and is_finite_number(v_spd) and (v_spd :: number) < VEH_MAX_PARKED_SPEED_MPS
 	local light_ok = (not ok_tl) or (at_light ~= true)
-	local no_input = not has_vehicle_drive_input()
+	-- While our duration picker is open, pending open from Pause Menu, draining button release,
+	-- or within the post-Pause key-release grace window, Pause Menu navigation keys must NEVER
+	-- wipe current_option before the picker opens!
+	local no_input = picker_open
+		or pending_picker_open_mode ~= nil
+		or ui_needs_drain
+		or (elapsed_sec < pause_release_grace_until_sec)
+		or (not has_vehicle_drive_input())
 
-	if not ok_ex or v_ex ~= true or (ok_dead and v_dead == true)
+	if not ok_ex or v_ex ~= true or (ok_dead and v_dead == true) or not driver_ok
 		or (ok_wtr and v_wtr == true) or (ok_air and v_air == true)
 		or not upright_ok or not wheels_ok or not speed_ok or not light_ok or not no_input then
 		veh_stationary_sec = 0.0
@@ -1694,13 +1905,14 @@ local function update_vehicle_rest_option(ped: string, player_idx: number, step_
 		current_option = {
 			id = "camper_bed",
 			label = tostring(camper_name) .. " Camper",
-			prompt_text = string.format("Sleep in Camper (%dh)", SLEEP_HOURS),
+			prompt_text = "Sleep in Camper",
 			priority = 155,
 			fee = 0,
-			hours = SLEEP_HOURS,
+			hours = CAMPER_DEFAULT_HOURS,
 			grant_stamina_buff = true,
 			resets_car_nap_streak = true,
 			is_car_nap = false,
+			in_vehicle = true,
 			x = px_r :: number,
 			y = py_r :: number,
 			z = (pz_r :: number) + 0.45,
@@ -1710,13 +1922,14 @@ local function update_vehicle_rest_option(ped: string, player_idx: number, step_
 		current_option = {
 			id = "car_nap",
 			label = "Parked Car Nap",
-			prompt_text = string.format("Nap in Car (%dh)", CAR_NAP_HOURS),
+			prompt_text = "Nap in Car",
 			priority = 140,
 			fee = 0,
-			hours = CAR_NAP_HOURS,
+			hours = CAR_NAP_DEFAULT_HOURS,
 			grant_stamina_buff = false,
 			resets_car_nap_streak = false,
 			is_car_nap = true,
+			in_vehicle = true,
 			x = px_r :: number,
 			y = py_r :: number,
 			z = (pz_r :: number) + 0.45,
@@ -1769,28 +1982,29 @@ local function restore_ped_wellness(p: string, perschar_hash: number?, grant_sta
 	end
 end
 
-local function apply_sleep_effects(ped: string, player_idx: number, opt: SleepOption)
+local function apply_sleep_effects(ped: string, player_idx: number, opt: SleepOption): boolean
 	-- Deduct motel/hotel fee strictly on completion (fail-closed cash check & return-value verification).
 	if opt.fee > 0 then
 		local ok_bal, balance = get_cash_balance(ped)
 		if not ok_bal or balance < opt.fee then
 			log_warn(string.format("skipped %s fee deduction ($%d available < $%d)", opt.label, balance, opt.fee))
-			return
+			return false
 		end
 		local ok_add, after_raw = safe_call("VISE::_ADD_CASH", "u32,i64->i64", PATHSET_PLAYER_CURRENCY, -opt.fee)
 		if not ok_add or not is_finite_number(after_raw) then
 			log_warn(string.format("cash deduction failed at %s; skipping sleep", opt.label))
-			return
+			return false
 		end
 		local after = math.floor(after_raw :: number)
 		if (balance - after) < opt.fee then
 			log_warn(string.format("cash balance did not decrease by $%d at %s (before=$%d after=$%d); skipping sleep", opt.fee, opt.label, balance, after))
-			return
+			return false
 		end
 	end
 
-	-- Advance in-game clock by opt.hours while suppressing vanilla-sleep self-detection.
-	ignore_clock_jump_until_sec = elapsed_sec + 2.0
+	-- Advance in-game clock by opt.hours while suppressing vanilla-sleep self-detection across
+	-- rest_hold + fade_in + Well-Rested wake-up buff settle window (kBuffMaxAgeMs = 4.0s).
+	ignore_clock_jump_until_sec = elapsed_sec + REST_HOLD_SEC + FADE_IN_TIMEOUT_SEC + 6.5
 	local ok_h0, h0_raw = safe_call("CLOCK::GET_CLOCK_HOURS", "->i32")
 	local ok_m0, m0_raw = safe_call("CLOCK::GET_CLOCK_MINUTES", "->i32")
 	local ok_s0, s0_raw = safe_call("CLOCK::GET_CLOCK_SECONDS", "->i32")
@@ -1806,6 +2020,10 @@ local function apply_sleep_effects(ped: string, player_idx: number, opt: SleepOp
 			safe_call("CLOCK::SET_CLOCK_TIME", "i32,i32,i32,b->", next_h, m0, s0, true)
 		end
 	end
+
+	-- Reset GTA VI's true upstream Story Vitals sleep state for BOTH Jason and Lucia
+	-- AFTER the clock has advanced to wake-up time so last_slept matches the new game time.
+	emit_bridge_rest(opt.id, true, false)
 
 	-- Update car-nap streak cleanly.
 	if opt.is_car_nap then
@@ -1842,6 +2060,10 @@ local function apply_sleep_effects(ped: string, player_idx: number, opt: SleepOp
 
 	-- Refresh observer baseline so our own sleep never double-triggers vanilla detection.
 	prev_stamina_recharge = 1.0
+	local ok_ms_a, ms_a = safe_call("PED::_GET_PED_MAX_STAMINA", "h->f32", ped)
+	if ok_ms_a and is_finite_number(ms_a) then
+		prev_max_stamina = ms_a :: number
+	end
 	local ok_ha, ha = safe_call("CLOCK::GET_CLOCK_HOURS", "->i32")
 	local ok_ma, ma = safe_call("CLOCK::GET_CLOCK_MINUTES", "->i32")
 	if ok_ha and ok_ma and is_finite_number(ha) and is_finite_number(ma) then
@@ -1851,6 +2073,7 @@ local function apply_sleep_effects(ped: string, player_idx: number, opt: SleepOp
 
 	log_info(string.format("slept +%dh at %s (fee=$%d, stamina_buff=%s, car_nap_streak=%d)",
 		opt.hours, opt.label, opt.fee, tostring(opt.grant_stamina_buff), car_nap_streak))
+	return true
 end
 
 local function begin_sleep(opt: SleepOption, ped: string)
@@ -1872,12 +2095,16 @@ local function begin_sleep(opt: SleepOption, ped: string)
 	end
 
 	pending_sleep = opt
+	pending_wake_buff = false
+	pending_wake_source = ""
 	sleep_stage = "fade_out"
 	stage_started_sec = elapsed_sec
 	fade_initiated = true
 	fade_pending_revoke = false
 	fade_revoke_deadline_sec = 0.0
-	safe_call("CAMERA::_INITIATE_SCREEN_FADE_OUT", "u32,i32,i32,i32,i32,b,i32,i32->", FADE_TOKEN, 0, 0, 0, 0, true, 0, 0)
+	own_fade_grace_until_sec = elapsed_sec + FADE_OUT_TIMEOUT_SEC + REST_HOLD_SEC + FADE_IN_TIMEOUT_SEC + OWN_FADE_GRACE_SEC
+	-- Binary-verified 1.0.2.1 full-screen fade-to-black (arg5=false, arg7=FADE_LAYER=21, matching Motels.asi & rvcamp.asi).
+	safe_call("CAMERA::_INITIATE_SCREEN_FADE_OUT", "u32,i32,i32,i32,i32,b,i32,i32->", FADE_TOKEN, FADE_OUT_MS, 0, 0, 0, false, 0, FADE_LAYER)
 end
 
 local function step_sleep_machine(ped: string, player_idx: number)
@@ -1885,20 +2112,54 @@ local function step_sleep_machine(ped: string, player_idx: number)
 
 	if sleep_stage == "fade_out" then
 		local ok_fo, faded_out = safe_call("CAMERA::IS_SCREEN_FADED_OUT", "->b")
+		local ok_fgo, fading_out = safe_call("CAMERA::IS_SCREEN_FADING_OUT", "->b")
 		local min_done = stage_elapsed >= FADE_OUT_MIN_SEC
-		local ready = (min_done and ok_fo and faded_out == true) or (stage_elapsed >= FADE_OUT_TIMEOUT_SEC)
-		if ready then
+		local fully_black = ok_fo and faded_out == true and not (ok_fgo and fading_out == true)
+		if min_done and fully_black then
 			local opt = pending_sleep
+			local applied = false
 			if opt ~= nil then
-				local ok_apply, err = pcall(apply_sleep_effects, ped, player_idx, opt :: SleepOption)
-				if not ok_apply then
-					log_warn("sleep apply failed: " .. tostring(err))
+				log_info(string.format("fade_out reached full black (elapsed=%.2fs, faded_out=true) before clock advance", stage_elapsed))
+				local ok_apply, res_or_err = pcall(apply_sleep_effects, ped, player_idx, opt :: SleepOption)
+				if ok_apply and res_or_err == true then
+					applied = true
+					pending_wake_buff = (opt :: SleepOption).grant_stamina_buff
+					pending_wake_source = (opt :: SleepOption).id
+				elseif not ok_apply then
+					log_warn("sleep apply failed: " .. tostring(res_or_err))
 				end
 			end
 			pending_sleep = nil
+			if applied then
+				sleep_stage = "rest_hold"
+				stage_started_sec = elapsed_sec
+				own_fade_grace_until_sec = elapsed_sec + REST_HOLD_SEC + FADE_IN_TIMEOUT_SEC + OWN_FADE_GRACE_SEC
+			else
+				sleep_stage = "fade_in"
+				stage_started_sec = elapsed_sec
+				own_fade_grace_until_sec = elapsed_sec + FADE_IN_TIMEOUT_SEC + OWN_FADE_GRACE_SEC
+				if fade_initiated then
+					fade_initiated = false
+					safe_call("CAMERA::_REVOKE_SCREEN_FADE_OUT", "u32,i32,i32->", FADE_TOKEN, FADE_IN_MS, FADE_LAYER)
+				end
+			end
+		elseif stage_elapsed >= FADE_OUT_TIMEOUT_SEC then
+			-- Fail-closed: NEVER advance the clock if native fade-out did not reach full black!
+			log_warn(string.format("fade_out timed out after %.2fs without full black (faded_out=%s); aborting sleep to prevent instant daylight pop", stage_elapsed, tostring(faded_out)))
+			abort_sleep("fade_out_timeout", true)
+		end
+		return
+	end
+
+	if sleep_stage == "rest_hold" then
+		if stage_elapsed >= REST_HOLD_SEC then
 			sleep_stage = "fade_in"
 			stage_started_sec = elapsed_sec
-			revoke_fade_safe(true)
+			own_fade_grace_until_sec = elapsed_sec + FADE_IN_TIMEOUT_SEC + OWN_FADE_GRACE_SEC
+			if fade_initiated then
+				fade_initiated = false
+				safe_call("CAMERA::_REVOKE_SCREEN_FADE_OUT", "u32,i32,i32->", FADE_TOKEN, FADE_IN_MS, FADE_LAYER)
+			end
 		end
 		return
 	end
@@ -1907,11 +2168,298 @@ local function step_sleep_machine(ped: string, player_idx: number)
 		if not is_screen_still_faded() then
 			fade_pending_revoke = false
 			fade_revoke_deadline_sec = 0.0
+			own_fade_grace_until_sec = elapsed_sec + OWN_FADE_GRACE_SEC
+			ignore_clock_jump_until_sec = elapsed_sec + 6.5
 			sleep_stage = "idle"
+			if pending_wake_buff then
+				emit_bridge_buff(pending_wake_source)
+			end
+			pending_wake_buff = false
+			pending_wake_source = ""
 		elseif stage_elapsed >= FADE_IN_TIMEOUT_SEC then
+			-- Screen failed to finish fading in on schedule: hand off to the anti-deadlock watchdog!
+			fade_pending_revoke = true
+			fade_revoke_deadline_sec = elapsed_sec + FADE_REVOKE_WATCHDOG_SEC
+			own_fade_grace_until_sec = elapsed_sec + OWN_FADE_GRACE_SEC
+			ignore_clock_jump_until_sec = elapsed_sec + 6.5
 			sleep_stage = "idle"
+			if pending_wake_buff then
+				emit_bridge_buff(pending_wake_source)
+			end
+			pending_wake_buff = false
+			pending_wake_source = ""
+			safe_call("CAMERA::_REVOKE_SCREEN_FADE_OUT", "u32,i32,i32->", FADE_TOKEN, 0, FADE_LAYER)
 		end
 	end
+end
+
+-- ============================================================================
+-- Native Pause-Styled Duration & Wake-Up Time Picker (Car Nap / Camper Bed)
+-- ============================================================================
+local function is_game_paused_now(): boolean
+	local ok_p, pflags = safe_call("MISC::_GET_PAUSE_STATE_FLAGS", "->u32")
+	return ok_p and is_finite_number(pflags) and math.floor(pflags :: number) ~= 0
+end
+
+local function stop_pause_blur_direct()
+	-- Never strip blur if the game's own Pause Menu / Photo Mode is currently active.
+	if is_game_paused_now() then
+		return
+	end
+	local ok_pl, playing = safe_call("GRAPHICS::_IS_ANIMPOSTFX_STACKHASH_PLAYING", "u32->b", PAUSE_MENU_BLUR_HASH)
+	if ok_pl and playing == true then
+		safe_call("GRAPHICS::_STOP_ANIMPOSTFX_STACKHASH", "u32->", PAUSE_MENU_BLUR_HASH)
+	end
+end
+
+local function engage_picker_handbrake(veh: string?)
+	if veh == nil or not is_valid_handle(veh) then
+		return
+	end
+	if picker_handbrake_veh ~= nil and picker_handbrake_veh ~= veh then
+		safe_call("VEHICLE::SET_VEHICLE_HANDBRAKE", "h,b->", picker_handbrake_veh :: string, false)
+		safe_call("ENTITY::FREEZE_ENTITY_POSITION", "h,b->", picker_handbrake_veh :: string, false)
+	end
+	picker_handbrake_veh = veh
+	safe_call("VEHICLE::SET_VEHICLE_HANDBRAKE", "h,b->", veh, true)
+	safe_call("ENTITY::FREEZE_ENTITY_POSITION", "h,b->", veh, true)
+end
+
+local function release_picker_handbrake(allow_natives: boolean?)
+	local veh = picker_handbrake_veh
+	picker_handbrake_veh = nil
+	if allow_natives ~= false and veh ~= nil and is_valid_handle(veh) then
+		local ok_ex, ex = safe_call("ENTITY::DOES_ENTITY_EXIST", "h->b", veh)
+		if ok_ex and ex == true then
+			safe_call("VEHICLE::SET_VEHICLE_HANDBRAKE", "h,b->", veh, false)
+			safe_call("ENTITY::FREEZE_ENTITY_POSITION", "h,b->", veh, false)
+		end
+	end
+end
+
+local function block_vehicle_picker_controls()
+	-- Disable BOTH pad group 0 (player) and group 2 (frontend/vehicle) just like VISE's own menu
+	-- so keyboard driving (W/S) and gamepad RT/LT/LS never accelerate the car while the picker is open.
+	for _, h in ipairs(PICKER_EXTRA_BLOCK_CONTROLS) do
+		safe_call("PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 0, h, false)
+		safe_call("PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 2, h, false)
+	end
+	if picker_open and tracked_veh ~= nil then
+		engage_picker_handbrake(tracked_veh)
+	end
+end
+
+local function ui_is_busy(): boolean
+	if UI == nil or type(UI.busy) ~= "function" then
+		return false
+	end
+	local ok, busy = pcall(UI.busy)
+	return ok and busy == true
+end
+
+local function ui_any_menu_button_held(): boolean
+	if UI == nil or type(UI.input) ~= "table" or type(UI.input.held) ~= "function" then
+		return false
+	end
+	for _, a in ipairs({ "accept", "back", "alt", "extra", "up", "down", "left", "right", "tab_left", "tab_right" }) do
+		local ok, h = pcall(UI.input.held, a)
+		if ok and h == true then
+			return true
+		end
+	end
+	return false
+end
+
+local function close_vehicle_rest_picker(confirmed: boolean, reason: string?, allow_natives: boolean?)
+	local was_open = picker_open
+	local menu = picker_menu
+	picker_open = false
+	picker_menu = nil
+	picker_base_opt = nil
+	picker_rows_by_hrs = {}
+	picker_confirm_row = nil
+	release_picker_handbrake(allow_natives)
+	if menu ~= nil and type(menu.close) == "function" then
+		pcall(function()
+			menu:close()
+		end)
+	end
+	if UI ~= nil and type(UI.close_all) == "function" then
+		pcall(UI.close_all)
+	end
+	if was_open then
+		ui_needs_drain = true
+		ui_drain_frames = 0
+		if allow_natives ~= false and reason ~= nil then
+			-- Immediately stop HUD_PauseMenu blur on forced closes (Escape / state_changed / reset / unload)
+			-- while still letting UI.tick drain held menu button releases on subsequent ticks.
+			stop_pause_blur_direct()
+		end
+	end
+	if was_open and not confirmed then
+		log_info("vehicle rest picker cancelled" .. (if reason ~= nil then " (" .. reason .. ")" else ""))
+	end
+end
+
+local function refresh_picker_labels()
+	local base = picker_base_opt
+	local menu = picker_menu
+	if base == nil or menu == nil or type(menu.get) ~= "function" then
+		return
+	end
+	local is_camper = base.id == "camper_bed"
+	local verb = if is_camper then "Sleep" else "Nap"
+	for _, hrs in ipairs(VEHICLE_REST_DURATIONS) do
+		local row = menu:get("dur_" .. tostring(hrs))
+		if row ~= nil then
+			local wake = format_wake_time(picker_cur_h, picker_cur_m, hrs)
+			row.badge = (if hrs == picker_selected_hours then "Selected  •  Wake " else "Wake ") .. wake
+		end
+	end
+	local confirm_row = menu:get("confirm")
+	if confirm_row ~= nil then
+		local wake = format_wake_time(picker_cur_h, picker_cur_m, picker_selected_hours)
+		confirm_row.label = string.format("Confirm %s (%dh)", verb, picker_selected_hours)
+		confirm_row.badge = "Wake " .. wake
+	end
+end
+
+local function open_vehicle_rest_picker(opt: SleepOption, ped: string)
+	if picker_open or sleep_stage ~= "idle" or fade_pending_revoke then
+		return
+	end
+	if UI == nil or type(UI.menu) ~= "function" then
+		log_warn("ui_kit unavailable; cannot open vehicle rest duration picker")
+		return
+	end
+
+	local is_camper = opt.id == "camper_bed"
+	local blocked_by_streak = opt.is_car_nap and car_nap_streak >= CAR_NAP_MAX_STREAK
+	local cur_h, cur_m = read_clock_hm()
+	picker_cur_h = cur_h
+	picker_cur_m = cur_m
+	picker_base_opt = opt
+	picker_selected_hours = if is_camper then CAMPER_DEFAULT_HOURS else CAR_NAP_DEFAULT_HOURS
+	picker_rows_by_hrs = {}
+	picker_confirm_row = nil
+
+	local title = if is_camper then "Sleep in Camper" else "Nap in Car"
+	local now_str = format_clock_hm(cur_h, cur_m)
+	local footer = if is_camper
+		then string.format("Current Time: %s  •  Full Camper Bed (Well-Rested)", now_str)
+		elseif blocked_by_streak
+		then string.format("Current Time: %s  •  Car Nap Limit Reached (%d/%d)", now_str, car_nap_streak, CAR_NAP_MAX_STREAK)
+		else string.format("Current Time: %s  •  Car Nap %d of %d", now_str, car_nap_streak + 1, CAR_NAP_MAX_STREAK)
+
+	local rows: { any } = {}
+	table.insert(rows, UI.info("Current Time", now_str, { id = "info_now" }))
+	if blocked_by_streak then
+		table.insert(rows, UI.info("Too Cramped", "Find a real bed, couch, camper, or motel", { id = "info_blocked" }))
+	end
+
+	for _, hrs in ipairs(VEHICLE_REST_DURATIONS) do
+		local label = if hrs == 1 then "1 Hour" else string.format("%d Hours", hrs)
+		local row = UI.action(label, function()
+			picker_selected_hours = hrs
+			refresh_picker_labels()
+			-- Move highlight directly onto Confirm so user sees the selected wake time and explicitly confirms.
+			if picker_menu ~= nil and type(picker_menu.select) == "function" then
+				picker_menu:select("confirm")
+			end
+		end, {
+			id = "dur_" .. tostring(hrs),
+			disabled = blocked_by_streak,
+		})
+		table.insert(rows, row)
+	end
+
+	local confirm_row = UI.action("Confirm", function()
+		if blocked_by_streak then
+			log_info(string.format("car nap blocked (streak=%d/%d; need real bed, couch, camper, or motel)", car_nap_streak, CAR_NAP_MAX_STREAK))
+			return
+		end
+		local chosen_h = picker_selected_hours
+		local base = picker_base_opt
+		if base == nil or tracked_ped == nil then
+			close_vehicle_rest_picker(false, "invalid_state")
+			return
+		end
+		local wake_preview = format_wake_time(picker_cur_h, picker_cur_m, chosen_h)
+		local chosen_opt: SleepOption = {
+			id = base.id,
+			label = base.label,
+			prompt_text = base.prompt_text,
+			priority = base.priority,
+			fee = base.fee,
+			hours = chosen_h,
+			grant_stamina_buff = base.grant_stamina_buff,
+			resets_car_nap_streak = base.resets_car_nap_streak,
+			is_car_nap = base.is_car_nap,
+			in_vehicle = true,
+			x = base.x,
+			y = base.y,
+			z = base.z,
+			source = base.source,
+		}
+		log_info(string.format("confirmed %s +%dh (now=%s -> wake=%s)", title, chosen_h, format_clock_hm(picker_cur_h, picker_cur_m), wake_preview))
+		close_vehicle_rest_picker(true)
+		begin_sleep(chosen_opt, tracked_ped :: string)
+	end, {
+		id = "confirm",
+		disabled = blocked_by_streak,
+	})
+	table.insert(rows, confirm_row)
+
+	local cancel_row = UI.action("Cancel", function()
+		close_vehicle_rest_picker(false, "cancel_button")
+	end, {
+		id = "cancel",
+	})
+	table.insert(rows, cancel_row)
+
+	-- NOTE: Do NOT pass hints = { accept, back } here — ui_kit_pause automatically appends
+	-- DEFAULT_HINTS (Select + Back), so passing them again produced 4 duplicate hints!
+	local menu = UI.menu(title, rows, {
+		footer = footer,
+		on_close = function()
+			if picker_open then
+				picker_open = false
+				picker_menu = nil
+				picker_base_opt = nil
+				picker_rows_by_hrs = {}
+				picker_confirm_row = nil
+				release_picker_handbrake(true)
+				ui_needs_drain = true
+				ui_drain_frames = 0
+				log_info("vehicle rest picker cancelled (back)")
+			end
+		end,
+	})
+
+	picker_menu = menu
+	refresh_picker_labels()
+
+	-- Pre-focus the default duration row (4h for Car Nap, 8h for Camper Bed) or Cancel if blocked.
+	local focus_id = if blocked_by_streak then "cancel" else ("dur_" .. tostring(picker_selected_hours))
+	if type(menu.select) == "function" then
+		menu:select(focus_id)
+	end
+
+	picker_open = true
+	picker_esc_was_down = input_is_down("ESCAPE") or input_is_down(0x1B)
+	block_vehicle_picker_controls()
+	menu:open()
+	log_info(string.format("opened %s duration picker (now=%s, default=%dh, streak=%d/%d)", title, now_str, picker_selected_hours, car_nap_streak, CAR_NAP_MAX_STREAK))
+end
+
+if vise and vise.events and vise.events.on then
+	pcall(vise.events.on, "sleep_rest_bridge:open_picker", function(payload: any)
+		local mode = "car"
+		if type(payload) == "table" and type(payload.mode) == "string" then
+			mode = payload.mode
+		end
+		pending_picker_open_mode = mode
+	end)
 end
 
 local function register_prompt_once()
@@ -1928,18 +2476,22 @@ local function register_prompt_once()
 		pos = { 1.0, 1.0, 1.0 },
 		enabled = false,
 		when = function()
-			return sleep_stage == "idle" and not fade_pending_revoke and current_option ~= nil
+			return sleep_stage == "idle"
+				and not fade_pending_revoke
+				and current_option ~= nil
+				and (current_option :: SleepOption).in_vehicle ~= true
 		end,
 		on_press = function()
-			if sleep_stage == "idle" and current_option ~= nil and tracked_ped ~= nil then
+			if sleep_stage == "idle" and current_option ~= nil and (current_option :: SleepOption).in_vehicle ~= true and tracked_ped ~= nil then
 				begin_sleep(current_option :: SleepOption, tracked_ped :: string)
 			end
 		end,
 	})
 end
 
-local function tick_prompt_hub(step_dt: number)
-	local want_prompt = sleep_stage == "idle" and current_option ~= nil
+local function tick_prompt_hub(step_dt: number, allow_ui_tick: boolean?)
+	local is_veh_opt = current_option ~= nil and (current_option :: SleepOption).in_vehicle == true
+	local want_prompt = sleep_stage == "idle" and current_option ~= nil and not is_veh_opt
 	if want_prompt or prompt_was_active or prompt_handle ~= nil then
 		if want_prompt then
 			register_prompt_once()
@@ -1958,13 +2510,64 @@ local function tick_prompt_hub(step_dt: number)
 		end
 		prompt_was_active = want_prompt
 	end
+
+	-- In-vehicle parked rest (car_nap / camper_bed) is STRICTLY a native Pause Menu entry
+	-- (zero in-car hotkeys, zero automatic hints/toasts when entering or stopping in a car).
+	sync_pause_menu_entry(if is_veh_opt then current_option else nil)
+
+	if pending_picker_open_mode ~= nil then
+		local req_mode = pending_picker_open_mode
+		pending_picker_open_mode = nil
+		if sleep_stage == "idle" and not fade_pending_revoke and is_veh_opt and current_option ~= nil and tracked_ped ~= nil then
+			open_vehicle_rest_picker(current_option :: SleepOption, tracked_ped :: string)
+		else
+			log_info("ignored picker open request (mode=" .. tostring(req_mode) .. "; vehicle no longer validly parked)")
+		end
+	end
+
+	if picker_open then
+		if not is_veh_opt or sleep_stage ~= "idle" or fade_pending_revoke then
+			close_vehicle_rest_picker(false, "state_changed", allow_ui_tick ~= false)
+		else
+			local esc_down = input_is_down("ESCAPE") or input_is_down(0x1B)
+			if esc_down and not picker_esc_was_down then
+				picker_esc_was_down = true
+				close_vehicle_rest_picker(false, "escape", allow_ui_tick ~= false)
+			else
+				picker_esc_was_down = esc_down
+			end
+		end
+	end
+
+	-- Keep ticking UI.tick across post-close drain frames until ui_kit has cleared BOTH
+	-- HUD_PauseMenu blur (0xF4089660) AND held menu button releases (A/B), and block
+	-- vehicle throttle/brake/steer + Start so the car never drives off mid-picker!
+	if allow_ui_tick ~= false and (picker_open or ui_needs_drain or ui_is_busy()) then
+		block_vehicle_picker_controls()
+		if UI ~= nil and type(UI.tick) == "function" then
+			pcall(UI.tick, step_dt)
+		end
+		if not picker_open then
+			ui_drain_frames += 1
+			if (not ui_is_busy() and not ui_any_menu_button_held()) or ui_drain_frames >= UI_DRAIN_MAX_FRAMES then
+				stop_pause_blur_direct()
+				ui_needs_drain = false
+				ui_drain_frames = 0
+			end
+		end
+	end
 end
 
 local function reset_transient_state(reason: string?, allow_natives: boolean, clear_observer: boolean)
+	close_vehicle_rest_picker(false, reason, allow_natives)
+	pending_picker_open_mode = nil
 	abort_sleep(reason, allow_natives)
 	current_option = nil
+	sync_pause_menu_entry(nil)
 	tracked_veh = nil
 	veh_stationary_sec = 0.0
+	was_game_paused = false
+	pause_release_grace_until_sec = 0.0
 	next_scan_sec = elapsed_sec + LODGING_SCAN_INTERVAL_SEC
 	next_door_scan_sec = elapsed_sec + MOTEL_DOOR_SCAN_INTERVAL_SEC
 	if clear_observer then
@@ -1979,23 +2582,126 @@ end
 
 local function tick(dt: number)
 	local step_dt = if is_finite_number(dt) and dt > 0.0 then math.min(dt, 0.25) else (1.0 / 60.0)
-	elapsed_sec += step_dt
+	local is_paused_now = is_game_paused_now()
 
-	-- Hard safety gates: never sleep, keep motel doors unlocked, or leave blips active during
-	-- loading screens, player switches, cutscenes, or missions.
+	-- Always service pending fade revokes BEFORE any loading/blocker gate so our own
+	-- FADE_TOKEN can never strand the game on a black/loading screen.
+	step_fade_revoke_watchdog()
+
+	-- Hard safety gates: never start sleep, keep motel doors unlocked, or leave blips active
+	-- during loading screens, player switches, cutscenes, or missions.
 	local ok_load, loading = safe_call("DLC::GET_IS_LOADING_SCREEN_ACTIVE", "->b")
 	if not ok_load or loading == true then
-		reset_transient_state("loading", false, true)
+		local own_fade_window = ok_load and loading == true and (
+			sleep_stage ~= "idle"
+			or fade_pending_revoke
+			or elapsed_sec < own_fade_grace_until_sec
+		)
+		if own_fade_window then
+			if is_paused_now then
+				was_game_paused = true
+				return
+			end
+			elapsed_sec += step_dt
+			if picker_open or ui_needs_drain then
+				block_vehicle_picker_controls()
+			end
+			-- CAMERA::_INITIATE_SCREEN_FADE_OUT can itself flip GET_IS_LOADING_SCREEN_ACTIVE=true
+			-- and keep it true for a few frames after fade_in finishes. While the player is still
+			-- actively playing, enforce normal mid-fade safety aborts, finish our sleep transition,
+			-- and avoid wiping blips / partner-sync / car-nap streak on our own fade!
+			local ok_idx_l, pidx_l = safe_call("PLAYER::GET_PLAYER_INDEX", "->i32")
+			local ok_play_l, playing_l = false, false
+			if ok_idx_l and is_finite_number(pidx_l) then
+				ok_play_l, playing_l = safe_call("PLAYER::IS_PLAYER_PLAYING", "i32->b", math.floor(pidx_l :: number))
+			end
+			local ok_ped_l, ped_l = safe_call("PLAYER::PLAYER_PED_ID", "->h")
+			local ok_ex_l, exists_l = false, false
+			if ok_ped_l and is_valid_handle(ped_l) then
+				ok_ex_l, exists_l = safe_call("ENTITY::DOES_ENTITY_EXIST", "h->b", ped_l :: string)
+			end
+			if ok_play_l and playing_l == true and ok_ex_l and exists_l == true then
+				local p_idx = math.floor(pidx_l :: number)
+				local p_ped = ped_l :: string
+				if sleep_stage ~= "idle" then
+					local abort_reason: string? = nil
+					local ok_sw_l, sw_l = safe_call("STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS", "->b")
+					local ok_cut_l, cut_l = safe_call("ANIMSCENE::_IS_CUTSCENE_PLAYING", "->b")
+					local ok_pd_l, pd_l = safe_call("PLAYER::IS_PLAYER_DEAD", "i32->b", p_idx)
+					local ok_ed_l, ed_l = safe_call("ENTITY::IS_ENTITY_DEAD", "h->b", p_ped)
+					local ok_dd_l, dd_l = safe_call("PED::IS_PED_DEAD_OR_DYING", "h->b", p_ped)
+					local ok_arr_l, arr_l = safe_call("PLAYER::IS_PLAYER_BEING_ARRESTED", "h,b->b", p_ped, false)
+					local ok_wl_l, wl_l = safe_call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", p_ped)
+					if ok_sw_l and sw_l == true then
+						abort_reason = "player_switch"
+					elseif ok_cut_l and cut_l == true then
+						abort_reason = "cutscene"
+					elseif is_mission_active() then
+						abort_reason = "mission"
+					elseif (ok_pd_l and pd_l == true) or (ok_ed_l and ed_l == true) or (ok_dd_l and dd_l == true) then
+						abort_reason = "player_dead"
+					elseif ok_arr_l and arr_l == true then
+						abort_reason = "arrested"
+					elseif ok_wl_l and is_finite_number(wl_l) and math.floor(wl_l :: number) > 0 then
+						abort_reason = "wanted"
+					elseif pending_sleep ~= nil then
+						local ps = pending_sleep :: SleepOption
+						if ps.id == "car_nap" or ps.id == "camper_bed" then
+							local ok_v_l, in_v_l = safe_call("PED::IS_PED_IN_ANY_VEHICLE", "h,b,b,b->b", p_ped, false, false, false)
+							if not (ok_v_l and in_v_l == true) then
+								abort_reason = "left_vehicle"
+							end
+						end
+					end
+
+					if abort_reason ~= nil then
+						abort_sleep(abort_reason, true)
+					else
+						step_sleep_machine(p_ped, p_idx)
+					end
+				end
+				tick_prompt_hub(step_dt)
+				return
+			end
+		end
+		-- Even on a real loading screen, pass allow_natives=ok_load so any initiated FADE_TOKEN
+		-- is ALWAYS revoked via CAMERA::_REVOKE_SCREEN_FADE_OUT.
+		own_fade_grace_until_sec = 0.0
+		reset_transient_state("loading", ok_load, true)
 		pending_partner_sync_for = nil
 		partner_sync_settle_char = 0
 		car_nap_streak = 0
 		restore_all_motel_doors("loading", false)
 		teardown_lodging_blips("loading", false, false)
-		tick_prompt_hub(step_dt)
+		tick_prompt_hub(step_dt, false)
 		return
 	end
 
-	step_fade_revoke_watchdog()
+	-- Pause Menu / Photo Mode gate: freeze elapsed_sec, fade_out timeouts, and bed/door scans
+	-- while keeping current_option + Pause Menu entry + pending_picker_open_mode intact.
+	if is_paused_now then
+		was_game_paused = true
+		return
+	end
+
+	elapsed_sec += step_dt
+	if was_game_paused then
+		was_game_paused = false
+		if current_option ~= nil and (current_option :: SleepOption).in_vehicle == true then
+			pause_release_grace_until_sec = elapsed_sec + PAUSE_RELEASE_GRACE_SEC
+		end
+	end
+
+	if picker_open or ui_needs_drain then
+		block_vehicle_picker_controls()
+	end
+
+	-- Loading flag is false: once our fade is completely finished, clear any residual post-fade grace
+	-- immediately so a subsequent genuine loading screen (e.g. Quick Load right after waking) is caught.
+	if sleep_stage == "idle" and not fade_pending_revoke then
+		own_fade_grace_until_sec = 0.0
+	end
+
 	drain_pending_blip_removals()
 
 	local ok_sw, switching = safe_call("STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS", "->b")
@@ -2079,9 +2785,17 @@ local function tick(dt: number)
 
 	local ok_ex, exists = safe_call("ENTITY::DOES_ENTITY_EXIST", "h->b", ped)
 	local ok_vis, visible = safe_call("ENTITY::IS_ENTITY_VISIBLE", "h->b", ped)
+	local vis_ok = ok_vis and visible == true
+	if ok_vis and visible ~= true then
+		-- GTA VI 1.0.2.1 clears IS_ENTITY_VISIBLE(ped) in First-Person mode; exempt FP while keeping Modmee hidden-ped guard.
+		local ok_fp, fp_active = safe_call("CAMERA::IS_FIRST_PERSON_CAMERA_ACTIVE", "b,b,b->b", true, true, true)
+		if ok_fp and fp_active == true then
+			vis_ok = true
+		end
+	end
 	local ok_dead, dead = safe_call("ENTITY::IS_ENTITY_DEAD", "h->b", ped)
 	local ok_dd, dd = safe_call("PED::IS_PED_DEAD_OR_DYING", "h->b", ped)
-	if not ok_ex or exists ~= true or not ok_vis or visible ~= true or (ok_dead and dead == true) or (ok_dd and dd == true) then
+	if not ok_ex or exists ~= true or not vis_ok or (ok_dead and dead == true) or (ok_dd and dd == true) then
 		reset_transient_state("ped_blocked", true, false)
 		tick_prompt_hub(step_dt)
 		return
@@ -2186,13 +2900,23 @@ end)
 
 vise.on_unload(function(reason: string?)
 	local allow_natives = reason ~= "shutdown"
+	local had_ui_activity = picker_open or ui_needs_drain or ui_is_busy()
 	reset_transient_state(reason or "unload", allow_natives, true)
+	if allow_natives and had_ui_activity then
+		if UI ~= nil and type(UI.tick) == "function" then
+			pcall(UI.tick, 0.016)
+		end
+		stop_pause_blur_direct()
+	end
+	ui_needs_drain = false
+	ui_drain_frames = 0
 	restore_all_motel_doors(reason or "unload", allow_natives)
 	teardown_lodging_blips(reason or "unload", allow_natives, true)
 	pending_partner_sync_for = nil
 	partner_sync_settle_char = 0
 	fade_pending_revoke = false
 	fade_revoke_deadline_sec = 0.0
+	own_fade_grace_until_sec = 0.0
 	if prompt_handle ~= nil then
 		pcall(function()
 			PromptHub.unregister("motel_sleep:rest")
@@ -2204,12 +2928,16 @@ vise.on_unload(function(reason: string?)
 end)
 
 log_info(string.format(
-	"loaded v2.0.0 (motel_fee=$%d, sleep=+%dh, couch=+%dh, car_nap=+%dh/max%d, camper_beds=4, motel_door_unlock=%s, map_blips=%s)",
+	"loaded v3.1.0 (motel_fee=$%d, sleep=+%dh, couch=+%dh, car_nap=pause_menu/max%d, fade=%d/%d/%dms layer=%d, camper_beds=4, leonida_hybrid=%s, motel_door_unlock=%s, map_blips=%s)",
 	MOTEL_FEE_DOLLARS,
 	SLEEP_HOURS,
 	COUCH_REST_HOURS,
-	CAR_NAP_HOURS,
 	CAR_NAP_MAX_STREAK,
+	FADE_OUT_MS,
+	math.floor(REST_HOLD_SEC * 1000),
+	FADE_IN_MS,
+	FADE_LAYER,
+	tostring(LEONIDA_MOTELS_HYBRID),
 	tostring(ENABLE_MOTEL_DOOR_UNLOCK),
 	tostring(ENABLE_LODGING_MAP_BLIPS)
 ))

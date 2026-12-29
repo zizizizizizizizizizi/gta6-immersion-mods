@@ -46,11 +46,8 @@ local SECONDARY_BATHROOM_DOOR_MODELS: { [string]: string } = {
 
 -- Strictly public gym / locker / communal-shower venue fixtures (never generic soap/towel/toiletroll clutter found in safehouses/motels).
 local PUBLIC_VENUE_FIXTURES: { [string]: boolean } = {
-	["0X434E1BC44DCEAB01"] = true, -- overhead shower/fixture A (Spots #6,#7,#10,#11,#12,#15) -- vise-validate: model-hash
-	["0XBFC97A94C006BBE8"] = true, -- communal shower fixture B (Spots #2,#3) -- vise-validate: model-hash
 	["0X949C31E3A13272A2"] = true, -- shower stall anchor A (Spots #6,#7,#15) -- vise-validate: model-hash
 	["0XBC8C7852750D8B19"] = true, -- shower stall anchor B (Spots #6,#7,#15) -- vise-validate: model-hash
-	["0XC9805472AA5E4997"] = true, -- communal shower floor fixture (Spots #2,#3) -- vise-validate: model-hash
 	["0XEC4EA4D03B1F27EA"] = true, -- locker/shower wall fixture (Spots #10,#11) -- vise-validate: model-hash
 	["0X72A819FADB1029E7"] = true, -- locker bench/fixture (Spots #10,#11) -- vise-validate: model-hash
 	["0XBE5C4E13D5DF45FE"] = true, -- prop_am_locker_02b -- vise-validate: model-hash
@@ -144,12 +141,15 @@ local function restore_all_unlocked(reason: string?, allow_natives: boolean)
 	if allow_natives then
 		for door_hash, info in pairs(unlocked_doors) do
 			if is_valid_u64(door_hash) then
-				safe_call("OBJECT::_RESET_DOOR_ACCESS_TYPE", "u64->", door_hash)
-				safe_call("OBJECT::_RESET_DOOR_ACCESS_GROUP", "u64->", door_hash)
-				if info.was_locked == true then
-					safe_call("OBJECT::_SET_DOOR_LOCK_STATE", "u64,i32->", door_hash, 1)
+				local ok_reg, registered = safe_call("OBJECT::_HAS_DOOR_BEEN_REGISTERED", "u64->b", door_hash)
+				if not ok_reg or registered == true then
+					safe_call("OBJECT::_RESET_DOOR_ACCESS_TYPE", "u64->", door_hash)
+					safe_call("OBJECT::_RESET_DOOR_ACCESS_GROUP", "u64->", door_hash)
+					if info.was_locked == true then
+						safe_call("OBJECT::_SET_DOOR_LOCK_STATE", "u64,i32->", door_hash, 1)
+					end
+					restored += 1
 				end
-				restored += 1
 			end
 		end
 	end
@@ -350,7 +350,6 @@ end
 
 local function tick(dt: number)
 	local step_dt = if is_finite_number(dt) and dt > 0.0 then math.min(dt, 0.25) else (1.0 / 60.0)
-	elapsed_sec += step_dt
 
 	-- Hard safety gates: never touch doors during loading screens (allow_natives=false), character switch, cutscenes, or missions.
 	local ok_load, loading = safe_call("DLC::GET_IS_LOADING_SCREEN_ACTIVE", "->b")
@@ -358,6 +357,14 @@ local function tick(dt: number)
 		reset_state("loading", false)
 		return
 	end
+
+	-- Pause Menu / Photo Mode gate: freeze elapsed_sec and stop volSphere+ITEMSET churn while paused.
+	local ok_pf, pause_flags = safe_call("MISC::_GET_PAUSE_STATE_FLAGS", "->u32")
+	if ok_pf and is_finite_number(pause_flags) and math.floor(pause_flags :: number) ~= 0 then
+		return
+	end
+
+	elapsed_sec += step_dt
 
 	local ok_sw, switching = safe_call("STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS", "->b")
 	if ok_sw and switching == true then

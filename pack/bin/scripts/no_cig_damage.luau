@@ -6,6 +6,7 @@
 --   DLC::GET_IS_LOADING_SCREEN_ACTIVE              ->b
 --   STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS        ->b
 --   ANIMSCENE::_IS_CUTSCENE_PLAYING                ->b
+--   INVENTORY::_HAS_PLAYER_GOT_MISSION_INVENTORY   ->b
 --   PLAYER::GET_PLAYER_INDEX                       ->i32
 --   PLAYER::IS_PLAYER_PLAYING                      i32->b
 --   PLAYER::PLAYER_PED_ID                          ->h
@@ -25,6 +26,7 @@
 --   PED::IS_PED_USING_ANY_SCENARIO                 h,b->b
 --   TASK::IS_PED_ACTIVE_IN_SCENARIO                h,b->b
 --   TASK::PED_HAS_USE_SCENARIO_TASK                h->b
+--   TASK::_GET_SCENARIO_TYPE_OF_POINT_PED_IS_USING h->u32          (scenario type hash; filtered against verified smoking scenarios)
 --   ENTITY::GET_LAST_ENTITY_TO_DAMAGE_ENTITY       h->h            (distinguishes self/prop damage from external attackers)
 --   ENTITY::_GET_ENTITY_MOST_RECENT_DAMAGER        h->h            (reads separate ECS field [comp+0x80]; survives CLEAR_ENTITY_LAST_DAMAGE_ENTITY)
 --   ENTITY::_HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY_RECENTLY h,h,i32,f32->b (recent external damager time-window check)
@@ -53,12 +55,34 @@ local MAX_TICK_DAMAGE_REFUND = 25          -- Maximum single-tick HP drop refund
 local MAX_SESSION_REFUND = 60              -- Hard cap on total HP refunded per smoking session (prevents infinite god-mode)
 local POST_CONTEXT_GRACE_SEC = 1.00        -- Brief grace window after smoking task/scenario exits for final-puff HP ticks
 local ALLOW_IN_VEHICLE = false             -- Keep false so vehicle collisions can never be refunded
+local SKIP_DURING_MISSION_INVENTORY = true -- Pause cleanly during story missions & mission inventory
 local LOG_SMOKING_DETECTION = true         -- Log ONCE on first refunded smoking tick to confirm exact 1.0.2.1 detection path
 local MAX_DIAGNOSTIC_LOGS = 5              -- Cap non-spammy diagnostic traces for unrefunded small non-hostile HP drops
 local DIAGNOSTIC_COOLDOWN_SEC = 1.5        -- Minimum seconds between diagnostic traces
 local ERROR_LOG_COOLDOWN_SEC = 10.0        -- Rate-limit native error logs so vise.log never floods
 
 local NULL_U64 = "0x0000000000000000"
+
+-- Verified GTA VI 1.0.2.1 smoking scenario type hashes (joaat of scenario catalog names).
+-- Unrelated scenarios (sitting, showering, leaning, sleeping, drinking, ATM, etc.) must NEVER trigger no_cig_damage.
+local SMOKING_SCENARIO_HASHES: { [number]: boolean } = {
+	[0x53C5566F] = true, -- stand_smoke
+	[0xE6A22895] = true, -- stand_smoke_blunt_hiphop
+	[0x2C43D2FF] = true, -- stand_smoke_drunk
+	[0x9C6DD335] = true, -- stand_smoke_gangvibe
+	[0x9D68B197] = true, -- stand_smoke_pipe
+	[0xC62144F0] = true, -- stand_armscrossed_gangvibe_smoke
+	[0x4F0067B6] = true, -- stand_cheer_smoke
+	[0x74D2C4DA] = true, -- stand_dance_hiphop_smoke
+	[0x4226A092] = true, -- lean_wall_back_smoke
+	[0x46A5C780] = true, -- lying_cabanabed_right_smoke
+	[0x7416A5A3] = true, -- prop_hottub_sitin_smoke
+	[0x850ABD1F] = true, -- prop_hottub_siton_smoke
+	[0x6E303BE4] = true, -- smoke_stand
+	[0xD44F48E0] = true, -- smoke_blunt
+	[0x0D2043AE] = true, -- smoke_lean_wall
+	[0x9478BA1F] = true, -- smoke_chair_roll
+}
 
 -- ============================================================================
 -- Runtime state (ephemeral; never written to save files)
@@ -85,6 +109,8 @@ type SmokingContext = {
 	scen_using: boolean,
 	scen_active: boolean,
 	scen_task: boolean,
+	scen_hash: number,
+	scen_smoking: boolean,
 }
 
 type DamageCheck = {
@@ -146,6 +172,20 @@ local function safe_call(native_name: string, sig: string, ...: any): (boolean, 
 		return false, nil
 	end
 	return true, result
+end
+
+local function is_mission_active(): boolean
+	if vise and vise.story and type(vise.story.is_mission_active) == "function" then
+		local ok_st, st_active = pcall(vise.story.is_mission_active)
+		if ok_st and st_active == true then
+			return true
+		end
+	end
+	local ok_mis, in_mission_inv = safe_call("INVENTORY::_HAS_PLAYER_GOT_MISSION_INVENTORY", "->b")
+	if not ok_mis or in_mission_inv == true then
+		return true
+	end
+	return false
 end
 
 local function reset_tracking()
@@ -226,13 +266,14 @@ local function inspect_damager(ped: string): DamageCheck
 	elseif is_valid_handle(recent_damager) and recent_damager ~= ped then
 		local prop_ent = get_held_prop()
 		if prop_ent == nil or recent_damager ~= prop_ent then
+			-- Binary-verified 0x04BCECD0->0x018E02C0: arg3=timeWindowMs (i32), arg4=minDamageFraction [0.0..1.0] (f32).
 			local ok_hit, hit_recently = safe_call(
 				"ENTITY::_HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY_RECENTLY",
 				"h,h,i32,f32->b",
 				ped,
 				recent_damager,
-				0,
-				2.0
+				2000,
+				0.0
 			)
 			if not ok_hit or hit_recently == true then
 				recent_ext = true
@@ -379,7 +420,8 @@ local function read_smoking_context(ped: string): SmokingContext
 	local ok_istate, istate_raw = safe_call("TASK::GET_ITEM_INTERACTION_STATE", "h->i32", ped)
 	local item_state = if ok_istate and is_finite_number(istate_raw) then math.floor(istate_raw :: number) else 0
 
-	-- Fallback entity & scenario checks (covers ambient smoking scenarios & prop interactions)
+	-- Fallback entity & smoking-scenario checks (strictly filtered to verified smoking scenarios
+	-- so unrelated scenarios like sitting, showering, drinking, or leaning never trigger no_cig_damage).
 	local ok_ient, ient_raw = safe_call("ENTITY::_IS_ENTITY_IN_ITEM_INTERACTION", "h->b", ped)
 	local item_ent = ok_ient and (ient_raw == true)
 
@@ -392,14 +434,24 @@ local function read_smoking_context(ped: string): SmokingContext
 	local ok_stask, stask_raw = safe_call("TASK::PED_HAS_USE_SCENARIO_TASK", "h->b", ped)
 	local scen_task = ok_stask and (stask_raw == true)
 
+	local scen_hash = 0
+	local scen_smoking = false
+	if scen_using or scen_active or scen_task then
+		local ok_sh, sh_raw = safe_call("TASK::_GET_SCENARIO_TYPE_OF_POINT_PED_IS_USING", "h->u32", ped)
+		if ok_sh and is_finite_number(sh_raw) then
+			scen_hash = math.floor(sh_raw :: number)
+			if scen_hash ~= 0 and SMOKING_SCENARIO_HASHES[scen_hash] == true then
+				scen_smoking = true
+			end
+		end
+	end
+
 	local active = item_task
 		or item_use
 		or (item_id ~= 0)
 		or (item_state ~= 0)
 		or item_ent
-		or scen_using
-		or scen_active
-		or scen_task
+		or scen_smoking
 
 	return {
 		active = active,
@@ -411,6 +463,8 @@ local function read_smoking_context(ped: string): SmokingContext
 		scen_using = scen_using,
 		scen_active = scen_active,
 		scen_task = scen_task,
+		scen_hash = scen_hash,
+		scen_smoking = scen_smoking,
 	}
 end
 
@@ -422,7 +476,7 @@ local function log_diagnostic_once(reason: string, drop: number, prev_hp: number
 	next_diag_log_sec = elapsed_sec + DIAGNOSTIC_COOLDOWN_SEC
 	vise.log(
 		string.format(
-			"[no_cig_damage] diag(%s): drop=%d (%d->%d) itask=%s iuse=%s iid=0x%X istate=%d ient=%s scen=%s/%s/%s dmg(ped=%s,veh=%s,obj=%s,any=%s,self=%s,prop=%s,has_last=%s,recent_ext=%s)",
+			"[no_cig_damage] diag(%s): drop=%d (%d->%d) itask=%s iuse=%s iid=0x%X istate=%d ient=%s scen=%s/%s/%s(0x%X,smoke=%s) dmg(ped=%s,veh=%s,obj=%s,any=%s,self=%s,prop=%s,has_last=%s,recent_ext=%s)",
 			reason,
 			drop,
 			prev_hp,
@@ -435,6 +489,8 @@ local function log_diagnostic_once(reason: string, drop: number, prev_hp: number
 			tostring(ctx.scen_using),
 			tostring(ctx.scen_active),
 			tostring(ctx.scen_task),
+			ctx.scen_hash,
+			tostring(ctx.scen_smoking),
 			tostring(dmg.by_ped),
 			tostring(dmg.by_veh),
 			tostring(dmg.by_obj),
@@ -449,7 +505,6 @@ end
 
 local function tick(dt: number)
 	local step_dt = if is_finite_number(dt) and dt > 0.0 then math.min(dt, 0.25) else (1.0 / 60.0)
-	elapsed_sec += step_dt
 
 	-- 1. Gate on active gameplay (fail-closed on loading screens, player switches, cutscenes, menus).
 	local ok_load, loading = safe_call("DLC::GET_IS_LOADING_SCREEN_ACTIVE", "->b")
@@ -457,6 +512,14 @@ local function tick(dt: number)
 		reset_tracking()
 		return
 	end
+
+	-- Pause Menu / Photo Mode gate: freeze elapsed_sec and skip smoking checks while paused.
+	local ok_pf, pause_flags = safe_call("MISC::_GET_PAUSE_STATE_FLAGS", "->u32")
+	if ok_pf and is_finite_number(pause_flags) and math.floor(pause_flags :: number) ~= 0 then
+		return
+	end
+
+	elapsed_sec += step_dt
 
 	local ok_sw, switching = safe_call("STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS", "->b")
 	if ok_sw and switching then
@@ -466,6 +529,11 @@ local function tick(dt: number)
 
 	local ok_cut, in_cutscene = safe_call("ANIMSCENE::_IS_CUTSCENE_PLAYING", "->b")
 	if not ok_cut or in_cutscene then
+		reset_tracking()
+		return
+	end
+
+	if SKIP_DURING_MISSION_INVENTORY and is_mission_active() then
 		reset_tracking()
 		return
 	end
@@ -531,13 +599,11 @@ local function tick(dt: number)
 	local drop = prev_hp - cur_hp
 
 	-- Track smoking-session transitions and grace window.
+	-- Never call CLEAR_ENTITY_LAST_DAMAGE_ENTITY on entry: wiping engine damage history breaks
+	-- cross-mod attribution in CriminalProfileRework and fair_cops.
 	if ctx.active then
 		if not was_in_smoking_context then
 			session_refunded_hp = 0
-			-- Clear stale external damage flags from earlier fights ONLY on clean non-combat entry with no same-tick HP drop.
-			if not hazard_or_combat and drop <= 0 then
-				safe_call("ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY", "h->", ped)
-			end
 		end
 		context_grace_until_sec = if hazard_or_combat then 0.0 else (elapsed_sec + POST_CONTEXT_GRACE_SEC)
 	else
@@ -651,11 +717,12 @@ end
 
 vise.log(
 	string.format(
-		"[no_cig_damage] loaded (max_tick_refund=%d, max_session_refund=%d, grace=%.2fs, allow_in_vehicle=%s, diag_cap=%d)",
+		"[no_cig_damage] loaded (max_tick_refund=%d, max_session_refund=%d, grace=%.2fs, allow_in_vehicle=%s, mission_safe=%s, diag_cap=%d)",
 		MAX_TICK_DAMAGE_REFUND,
 		MAX_SESSION_REFUND,
 		POST_CONTEXT_GRACE_SEC,
 		tostring(ALLOW_IN_VEHICLE),
+		tostring(SKIP_DURING_MISSION_INVENTORY),
 		MAX_DIAGNOSTIC_LOGS
 	)
 )

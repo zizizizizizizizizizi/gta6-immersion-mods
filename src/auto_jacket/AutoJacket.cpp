@@ -1,4 +1,4 @@
-// AutoJacket.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (Wishlist #20, v1.2.0)
+// AutoJacket.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (Wishlist #20, v1.4.0)
 //
 // Automatically re-equips the player's exact jacket (mesh + color/palette + open/closed state)
 // ONCE after body armor breaks/depletes or is unequipped — strictly fail-closed, one-shot,
@@ -44,6 +44,7 @@
 #include <windows.h>
 
 #include <vise.hpp>
+#include "AutoJacketClock.hpp"
 
 #include <algorithm>
 #include <array>
@@ -65,12 +66,13 @@
 namespace {
 
 constexpr const char* kPluginName    = "AutoJacket";
-constexpr const char* kPluginVersion = "1.2.0";
+constexpr const char* kPluginVersion = "1.4.0";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 // Verified GTA VI 1.0.2.1 (game_scarlett_master.exe) PE identity.
 constexpr uint32_t kExpectedCoffTimestamp = 0x6AF783D4u;
 constexpr uint64_t kExpectedImageSize     = 184995840ull; // 0x0B06D000
+constexpr uint64_t kMaxExpectedImageSize  = kExpectedImageSize + (16ull << 20); // allow native-PC appended sections (.pcdata/.pctext)
 
 // Verified engine helper & global RVAs (1.0.2.1).
 constexpr uint64_t kRvaPedOfHandle          = 0x0526E340ull; // void* PedOfHandle(const NativeHandle*)
@@ -267,8 +269,9 @@ struct Config {
 Config g_cfg{};
 
 // Script-thread-only state (Rule 4: no cross-thread native calls).
-std::array<CharSlot, 4> g_char_slots{};
-std::vector<uint32_t>   g_armor_conflict_slots{};
+std::array<CharSlot, 4>          g_char_slots{};
+auto_jacket::ActiveGameplayClock g_play_clock{};
+std::vector<uint32_t>            g_armor_conflict_slots{};
 bool                    g_conflict_table_loaded = false;
 bool                    g_initial_clothing_log  = false;
 uint32_t                g_active_char_hash      = 0u;
@@ -676,10 +679,13 @@ bool is_hud_screen_active(uint32_t screen_hash)
     return g_hud_screen_visible(entries, count, screen_hash) != 0u;
 }
 
-bool is_wardrobe_or_mod_menu_open(uint64_t now)
+bool is_shop_menu_open()
 {
-    if (is_hud_screen_active(kHashShopMenu))
-        return true;
+    return is_hud_screen_active(kHashShopMenu);
+}
+
+bool is_mod_menu_open(uint64_t now)
+{
     if (g_last_menu_poll_ms == 0u || (now - g_last_menu_poll_ms) >= 250u) {
         g_last_menu_poll_ms = now;
         g_cached_mod_menu_open =
@@ -687,6 +693,11 @@ bool is_wardrobe_or_mod_menu_open(uint64_t now)
             is_own_process_window_visible(L"ExtendedShopsMenu", L"ExtendedShops menu");
     }
     return g_cached_mod_menu_open;
+}
+
+bool is_wardrobe_or_mod_menu_open(uint64_t now)
+{
+    return is_shop_menu_open() || is_mod_menu_open(now);
 }
 
 void ensure_armor_conflict_slots_loaded()
@@ -742,9 +753,8 @@ bool is_tracked_outerwear_slot(uint32_t slot_hash)
         return false;
     if (slot_hash == kSlotJackets)
         return true;
-    if (g_cfg.include_vests_and_gilets.load(std::memory_order_relaxed) &&
-        (slot_hash == kSlotGilets || slot_hash == kSlotVests)) {
-        return true;
+    if (slot_hash == kSlotGilets || slot_hash == kSlotVests) {
+        return g_cfg.include_vests_and_gilets.load(std::memory_order_relaxed);
     }
     // Also honor engine-declared Body Armor conflicts from GetSlotConflictMeta(0xF8BB65BE)
     // excluding core non-outerwear base layers (so we never treat a shirt/pants slot as a jacket).
@@ -932,6 +942,7 @@ bool is_deferred_state(vise::NativeHandle ped)
 {
     if (invoke_bool_0(kNatIsCutscenePlaying, true)) return true;
     if (invoke_bool_0(kNatIsScreenFadingOut, true)) return true;
+    if (invoke_bool_0(kNatIsScreenFadedOut, true))  return true;
     if (invoke_bool_0(kNatIsScreenFadingIn, true))  return true;
     if (invoke_bool_0(kNatIsSaveInProgress, true))  return true;
     if (invoke_i32_0(kNatGetPauseStateFlags, 1) != 0) return true;
@@ -966,8 +977,10 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
         g_toggle_was_down = down;
     }
 
-    if (!g_cfg.enabled.load(std::memory_order_relaxed))
+    if (!g_cfg.enabled.load(std::memory_order_relaxed)) {
+        g_play_clock.reset_wall_anchor(now);
         return;
+    }
 
     // Throttle steady-state garment polling to 100 ms (33 ms ONLY while the currently active
     // protagonist's slot is in a transient state so switching protagonists never sticks at 33 ms).
@@ -1013,6 +1026,7 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
         invoke_bool_0(kNatIsLoadingScreenActive, true) ||
         invoke_bool_0(kNatIsInitLoadingActive, true);
     if (loading) {
+        g_play_clock.reset_wall_anchor(now);
         if (!g_was_loading_prev) {
             g_was_loading_prev = true;
             // Do not call outfit release natives during unloading screens; discard handles safely.
@@ -1026,6 +1040,7 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
 
     // Release any in-flight collection during protagonist switch, preserving ArmedArmorOn per character.
     if (invoke_bool_0(kNatIsPlayerSwitchInProgress, true)) {
+        g_play_clock.reset_wall_anchor(now);
         for (auto& s : g_char_slots) {
             if (s.state == JacketState::LoadingCollection) {
                 invalidate_slot(s, "player_switch_during_load", true);
@@ -1037,8 +1052,17 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
     }
 
     const int32_t player_idx = invoke_i32_0(kNatGetPlayerIndex, -1);
-    if (player_idx < 0 || !invoke_bool_i32(kNatIsPlayerPlaying, player_idx, false))
+    if (player_idx < 0 || !invoke_bool_i32(kNatIsPlayerPlaying, player_idx, false)) {
+        g_play_clock.reset_wall_anchor(now);
         return;
+    }
+
+    // Advance pause-aware active-gameplay clock (freezes whenever Pause Menu / pause flags are
+    // active so pausing right after armor breaks never expires MaxDeferMs or LoadingCollection!).
+    const bool is_paused =
+        (invoke_i32_0(kNatGetPauseStateFlags, 1) != 0) ||
+        is_hud_screen_active(kHashPauseMenu);
+    const uint64_t play_now = g_play_clock.tick(now, is_paused);
 
     const vise::NativeHandle ped = invoke_handle_0(kNatPlayerPedId);
     if (!ped.valid() || !invoke_bool_handle(kNatDoesEntityExist, ped, false))
@@ -1054,24 +1078,37 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
 
     CharSlot& slot = get_or_create_char_slot(char_hash, model_hash);
 
-    // Hard per-character invalidation checks (death, busted, screen faded out, wardrobe/Modmee/ExtendedShops, shower/sleep).
+    // Hard per-character invalidation checks (death, busted, Modmee/ExtendedShops, shower/sleep).
+    // Note: IS_SCREEN_FADED_OUT is handled as a deferred state (not death/busted) so normal
+    // cutscene or sleep fades do not wipe an armed jacket.
     const bool dead_or_busted =
         invoke_bool_i32(kNatIsPlayerDead, player_idx, true) ||
         invoke_bool_handle(kNatIsEntityDead, ped, true) ||
         invoke_bool_handle(kNatIsPedDeadOrDying, ped, true) ||
-        invoke_bool_hb(kNatIsPlayerBeingArrested, ped, true, true) ||
-        invoke_bool_0(kNatIsScreenFadedOut, true);
+        invoke_bool_hb(kNatIsPlayerBeingArrested, ped, true, true);
     if (dead_or_busted) {
-        invalidate_slot(slot, "dead_busted_or_faded", true);
+        invalidate_slot(slot, "dead_or_busted", true);
         slot.has_pre_snapshot = false;
         slot.pre_outerwear.clear();
         return;
     }
 
-    if (is_wardrobe_or_mod_menu_open(now)) {
-        invalidate_slot(slot, "wardrobe_shop_or_mod_menu", true);
+    if (is_mod_menu_open(now)) {
+        invalidate_slot(slot, "mod_menu", true);
         slot.has_pre_snapshot = false;
         slot.pre_outerwear.clear();
+        return;
+    }
+
+    if (is_shop_menu_open()) {
+        // If already armed/settling/loading, invalidate so wardrobe/clothing shop edits are never
+        // overwritten. While Idle, preserve pre_outerwear so buying Body Armor in a gun shop
+        // arms cleanly as soon as shop_menu closes.
+        if (slot.state != JacketState::Idle) {
+            invalidate_slot(slot, "shop_menu_while_armed", true);
+            slot.has_pre_snapshot = false;
+            slot.pre_outerwear.clear();
+        }
         return;
     }
 
@@ -1080,6 +1117,14 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
         invalidate_slot(slot, "activity_outfit", true);
         slot.has_pre_snapshot = false;
         slot.pre_outerwear.clear();
+        return;
+    }
+
+    // While the screen is fully faded out (e.g. normal cutscene/sleep transition), pause Idle and
+    // ArmedArmorOn polling so transient mid-fade outfit swaps do not clear or falsely trigger;
+    // WaitingSettle / LoadingCollection continue below where is_deferred_state() bounds deferral.
+    if ((slot.state == JacketState::Idle || slot.state == JacketState::ArmedArmorOn) &&
+        invoke_bool_0(kNatIsScreenFadedOut, false)) {
         return;
     }
 
@@ -1135,7 +1180,7 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
             slot.saved_fingerprint   = snap.core_fingerprint;
             slot.saved_perschar_hash = active_perschar;
             slot.state               = JacketState::ArmedArmorOn;
-            slot.state_since_ms      = now;
+            slot.state_since_ms      = play_now;
             slot.has_pre_snapshot    = false;
             slot.pre_outerwear.clear();
             const uint64_t ac = g_armed_count.fetch_add(1u, std::memory_order_relaxed) + 1u;
@@ -1149,7 +1194,7 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
         } else {
             // Brief 300ms confirm window in case PerscharRefresh strips the jacket 1-2 frames after armor appears.
             slot.state          = JacketState::ArmingConfirm;
-            slot.state_since_ms = now;
+            slot.state_since_ms = play_now;
         }
         return;
     }
@@ -1174,7 +1219,7 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
             slot.saved_fingerprint   = snap.core_fingerprint;
             slot.saved_perschar_hash = active_perschar;
             slot.state               = JacketState::ArmedArmorOn;
-            slot.state_since_ms      = now;
+            slot.state_since_ms      = play_now;
             slot.has_pre_snapshot    = false;
             slot.pre_outerwear.clear();
             const uint64_t ac = g_armed_count.fetch_add(1u, std::memory_order_relaxed) + 1u;
@@ -1185,7 +1230,7 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
                      slot.saved_outerwear[0].state_hash,
                      slot.saved_outerwear[0].slot_hash,
                      slot.saved_outerwear.size());
-        } else if ((now - slot.state_since_ms) > 350u) {
+        } else if (play_now >= slot.state_since_ms && (play_now - slot.state_since_ms) > 350u) {
             // Armor did not remove the jacket (compatible outerwear) — stay Idle.
             slot.state            = JacketState::Idle;
             slot.has_pre_snapshot = false;
@@ -1215,7 +1260,7 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
         if (!snap.has_body_armor) {
             // Body armor slot 0xF8BB65BE is now gone (shattered, 3s depleted strip, or manually unequipped).
             slot.state          = JacketState::WaitingSettle;
-            slot.state_since_ms = now;
+            slot.state_since_ms = play_now;
         }
         return;
     }
@@ -1224,10 +1269,10 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
         // If player re-equipped body armor before restore fired, stay cleanly armed!
         if (snap.has_body_armor) {
             slot.state          = JacketState::ArmedArmorOn;
-            slot.state_since_ms = now;
+            slot.state_since_ms = play_now;
             return;
         }
-        const uint64_t elapsed = now - slot.state_since_ms;
+        const uint64_t elapsed = (play_now >= slot.state_since_ms) ? (play_now - slot.state_since_ms) : 0u;
         if (elapsed > g_cfg.max_defer_ms.load(std::memory_order_relaxed)) {
             invalidate_slot(slot, "defer_timeout", true);
             return;
@@ -1280,7 +1325,7 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
         slot.pending_req_hi = req_hi;
         slot.has_req_id     = (req_lo != 0u || req_hi != 0u);
         slot.state          = JacketState::LoadingCollection;
-        slot.state_since_ms = now;
+        slot.state_since_ms = play_now;
         return;
     }
 
@@ -1288,10 +1333,10 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
         if (snap.has_body_armor) {
             release_pending_collection(slot, true);
             slot.state          = JacketState::ArmedArmorOn;
-            slot.state_since_ms = now;
+            slot.state_since_ms = play_now;
             return;
         }
-        const uint64_t elapsed = now - slot.state_since_ms;
+        const uint64_t elapsed = (play_now >= slot.state_since_ms) ? (play_now - slot.state_since_ms) : 0u;
         if (elapsed > 3500u) {
             invalidate_slot(slot, "collection_load_timeout", true);
             return;
@@ -1421,7 +1466,8 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     }
 
     if (img.coff_timestamp != kExpectedCoffTimestamp ||
-        img.image_size != kExpectedImageSize ||
+        img.image_size < kExpectedImageSize ||
+        img.image_size > kMaxExpectedImageSize ||
         img.base_address == 0) {
         log_line(VISE_LOG_WARN, true,
                  "unsupported game build: ts=0x%08X size=%llu (expected ts=0x%08X size=%llu) — staying inert",

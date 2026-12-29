@@ -1,8 +1,9 @@
 #pragma once
 
-// BystanderPolicy.hpp — Pure C++20 lock-free state & decision policy for InnocentBystander v1.4.0.
+// BystanderPolicy.hpp — Pure C++20 lock-free state & decision policy for InnocentBystander v1.7.0.
 // Zero Windows/VISE runtime dependencies so it compiles both inside InnocentBystander.asi and in
-// standalone C++20 unit tests verifying all Good Samaritan, self-defense, and vanilla boundaries.
+// standalone C++20 unit tests verifying all Good Samaritan, self-defense, pre-hit threat,
+// player-provocation, and vanilla boundaries.
 
 #include <array>
 #include <atomic>
@@ -13,8 +14,53 @@ namespace innocent_bystander {
 
 constexpr size_t kAttackerRingSize = 8u;
 constexpr size_t kThreatRingSize   = 16u;
+constexpr size_t kProvokedRingSize = 16u;
+
+// Pause-aware active-gameplay clock (mirrors CriminalProfileRework.cpp):
+// advances ONLY when unpaused (MISC::_GET_PAUSE_STATE_FLAGS == 0) with clamped per-tick dt
+// so Pause Menu / Alt-Tab / OS sleep NEVER expires self-defense, Good Samaritan, or grace windows.
+struct ActiveGameplayClock {
+    static constexpr uint64_t kInitialPlayMs = 1000u;
+    static constexpr uint64_t kMaxStepMs     = 250u;
+
+    std::atomic<uint64_t> play_ms{kInitialPlayMs};
+    uint64_t              last_wall_ms{0u};
+
+    uint64_t now_ms() const noexcept
+    {
+        return play_ms.load(std::memory_order_acquire);
+    }
+
+    uint64_t tick(uint64_t wall_ms, bool paused) noexcept
+    {
+        if (last_wall_ms == 0u) {
+            last_wall_ms = wall_ms;
+            return now_ms();
+        }
+        const uint64_t dt = (wall_ms > last_wall_ms) ? (wall_ms - last_wall_ms) : 0u;
+        last_wall_ms = wall_ms;
+        if (!paused && dt > 0u) {
+            const uint64_t clamped = (dt > kMaxStepMs) ? kMaxStepMs : dt;
+            play_ms.fetch_add(clamped, std::memory_order_acq_rel);
+        }
+        return now_ms();
+    }
+
+    void reset_wall_anchor(uint64_t wall_ms = 0u) noexcept
+    {
+        last_wall_ms = wall_ms;
+    }
+};
+
+// Unarmed LT ped-focus/greet safety: focusing a cop or civilian while unarmed MUST NOT be
+// treated as a hostile weapon aim (which would trigger 45s hard_offense or player_provoked).
+[[nodiscard]] inline constexpr bool should_treat_target_as_weapon_aim(bool player_is_armed) noexcept
+{
+    return player_is_armed;
+}
 
 struct EntityTimeSlot {
+    std::atomic<uint32_t> seq{0u};
     std::atomic<uint64_t> entity_ptr{0u};
     std::atomic<uint64_t> last_seen_ms{0u};
 };
@@ -26,8 +72,12 @@ public:
     {
         next_slot_.store(0u, std::memory_order_relaxed);
         for (auto& slot : slots_) {
-            slot.last_seen_ms.store(0u, std::memory_order_release);
+            const uint32_t s = slot.seq.load(std::memory_order_relaxed);
+            slot.seq.store(s + 1u, std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_release);
             slot.entity_ptr.store(0u, std::memory_order_relaxed);
+            slot.last_seen_ms.store(0u, std::memory_order_relaxed);
+            slot.seq.store(s + 2u, std::memory_order_release);
         }
     }
 
@@ -36,19 +86,26 @@ public:
         if (entity_key == 0u || now_ms == 0u)
             return;
 
-        // Refresh existing entry if already tracked.
+        // Refresh existing entry if already tracked (single-writer tick thread).
         for (auto& slot : slots_) {
             if (slot.entity_ptr.load(std::memory_order_relaxed) == entity_key) {
-                slot.last_seen_ms.store(now_ms, std::memory_order_release);
+                const uint32_t s = slot.seq.load(std::memory_order_relaxed);
+                slot.seq.store(s + 1u, std::memory_order_relaxed);
+                std::atomic_thread_fence(std::memory_order_release);
+                slot.last_seen_ms.store(now_ms, std::memory_order_relaxed);
+                slot.seq.store(s + 2u, std::memory_order_release);
                 return;
             }
         }
 
         const uint32_t idx = next_slot_.fetch_add(1u, std::memory_order_relaxed) % static_cast<uint32_t>(N);
         auto& slot = slots_[idx];
-        slot.last_seen_ms.store(0u, std::memory_order_release);
+        const uint32_t s = slot.seq.load(std::memory_order_relaxed);
+        slot.seq.store(s + 1u, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
         slot.entity_ptr.store(entity_key, std::memory_order_relaxed);
-        slot.last_seen_ms.store(now_ms, std::memory_order_release);
+        slot.last_seen_ms.store(now_ms, std::memory_order_relaxed);
+        slot.seq.store(s + 2u, std::memory_order_release);
     }
 
     bool contains(uint64_t entity_key, uint64_t now_ms, uint64_t window_ms) const noexcept
@@ -57,12 +114,18 @@ public:
             return false;
 
         for (const auto& slot : slots_) {
-            const uint64_t t1 = slot.last_seen_ms.load(std::memory_order_acquire);
-            if (t1 == 0u || now_ms < t1 || (now_ms - t1) > window_ms)
+            const uint32_t s1 = slot.seq.load(std::memory_order_acquire);
+            if ((s1 & 1u) != 0u)
                 continue;
+            const uint64_t t = slot.last_seen_ms.load(std::memory_order_relaxed);
             const uint64_t ptr = slot.entity_ptr.load(std::memory_order_relaxed);
-            const uint64_t t2 = slot.last_seen_ms.load(std::memory_order_acquire);
-            if (t1 == t2 && ptr == entity_key)
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const uint32_t s2 = slot.seq.load(std::memory_order_relaxed);
+            if (s1 != s2)
+                continue;
+            if (t == 0u || now_ms < t || (now_ms - t) > window_ms)
+                continue;
+            if (ptr == entity_key)
                 return true;
         }
         return false;
@@ -74,12 +137,16 @@ public:
             return false;
 
         for (const auto& slot : slots_) {
-            const uint64_t t1 = slot.last_seen_ms.load(std::memory_order_acquire);
-            if (t1 == 0u || now_ms < t1 || (now_ms - t1) > window_ms)
+            const uint32_t s1 = slot.seq.load(std::memory_order_acquire);
+            if ((s1 & 1u) != 0u)
                 continue;
+            const uint64_t t = slot.last_seen_ms.load(std::memory_order_relaxed);
             const uint64_t ptr = slot.entity_ptr.load(std::memory_order_relaxed);
-            const uint64_t t2 = slot.last_seen_ms.load(std::memory_order_acquire);
-            if (t1 == t2 && ptr != 0u)
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const uint32_t s2 = slot.seq.load(std::memory_order_relaxed);
+            if (s1 != s2)
+                continue;
+            if (t != 0u && now_ms >= t && (now_ms - t) <= window_ms && ptr != 0u)
                 return true;
         }
         return false;
@@ -91,12 +158,16 @@ public:
             return 0u;
         uint32_t count = 0u;
         for (const auto& slot : slots_) {
-            const uint64_t t1 = slot.last_seen_ms.load(std::memory_order_acquire);
-            if (t1 == 0u || now_ms < t1 || (now_ms - t1) > window_ms)
+            const uint32_t s1 = slot.seq.load(std::memory_order_acquire);
+            if ((s1 & 1u) != 0u)
                 continue;
+            const uint64_t t = slot.last_seen_ms.load(std::memory_order_relaxed);
             const uint64_t ptr = slot.entity_ptr.load(std::memory_order_relaxed);
-            const uint64_t t2 = slot.last_seen_ms.load(std::memory_order_acquire);
-            if (t1 == t2 && ptr != 0u)
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const uint32_t s2 = slot.seq.load(std::memory_order_relaxed);
+            if (s1 != s2)
+                continue;
+            if (t != 0u && now_ms >= t && (now_ms - t) <= window_ms && ptr != 0u)
                 ++count;
         }
         return count;
@@ -108,14 +179,18 @@ private:
 };
 
 struct PolicyConfigSnapshot {
-    bool     enabled                 = true;
-    bool     protect_only_when_clean = true;
-    bool     disable_in_missions     = true;
-    uint64_t offense_grace_ms        = 8000u;
-    bool     allow_self_defense      = true;
-    uint64_t self_defense_window_ms  = 15000u;
-    bool     allow_good_samaritan    = true;
-    uint64_t good_samaritan_window_ms = 12000u;
+    bool     enabled                  = true;
+    bool     protect_only_when_clean  = true;
+    bool     disable_in_missions      = true;
+    uint64_t offense_grace_ms         = 20000u;
+    uint64_t hard_offense_grace_ms    = 45000u;
+    bool     allow_self_defense         = true;
+    bool     allow_pre_hit_self_defense = true;
+    uint64_t self_defense_window_ms     = 15000u;
+    uint64_t provoked_window_ms         = 30000u;
+    uint64_t innocent_aim_guard_ms      = 10000u;
+    bool     allow_good_samaritan       = true;
+    uint64_t good_samaritan_window_ms   = 12000u;
 };
 
 struct PolicyState {
@@ -130,9 +205,17 @@ struct PolicyState {
     std::atomic<uint64_t> last_hard_offense_ms{0u};
     std::atomic<bool>     aiming_at_cop{false};
     std::atomic<bool>     aiming_at_innocent{false};
+    // Timestamp of last player weapon aim at an innocent non-attacker/non-threat NPC.
+    // Closes the "aim at gang member A -> buddy B pulls a gun" loophole so buddy B is not
+    // promoted as a brand-new pre-hit unprovoked aggressor.
+    std::atomic<uint64_t> last_innocent_aim_ms{0u};
 
     AtomicEntityWindow<kAttackerRingSize> attackers{};
     AtomicEntityWindow<kThreatRingSize>   active_threats{};
+    // Entities the player aimed at or damaged FIRST while they were not already attackers/threats.
+    // Prevents NPCs defending themselves against a player who started the confrontation from ever
+    // being treated as unprovoked pre-hit aggressors.
+    AtomicEntityWindow<kProvokedRingSize> player_provoked{};
 
     void reset() noexcept
     {
@@ -144,8 +227,10 @@ struct PolicyState {
         last_hard_offense_ms.store(0u, std::memory_order_relaxed);
         aiming_at_cop.store(false, std::memory_order_relaxed);
         aiming_at_innocent.store(false, std::memory_order_relaxed);
+        last_innocent_aim_ms.store(0u, std::memory_order_relaxed);
         attackers.clear();
         active_threats.clear();
+        player_provoked.clear();
     }
 
     void record_hard_offense(uint64_t now_ms) noexcept
@@ -190,7 +275,10 @@ struct PolicyState {
             return false;
         if (now_ms <= last_hard)
             return true;
-        return (now_ms - last_hard) <= cfg.offense_grace_ms;
+        const uint64_t grace_ms = (cfg.hard_offense_grace_ms > cfg.offense_grace_ms)
+                                      ? cfg.hard_offense_grace_ms
+                                      : cfg.offense_grace_ms;
+        return (now_ms - last_hard) <= grace_ms;
     }
 
     bool is_recent_attacker(const PolicyConfigSnapshot& cfg, uint64_t entity_key, uint64_t now_ms) const noexcept
@@ -212,6 +300,50 @@ struct PolicyState {
     {
         return cfg.allow_good_samaritan && active_threats.has_any(now_ms, cfg.good_samaritan_window_ms);
     }
+
+    bool is_player_provoked(const PolicyConfigSnapshot& cfg, uint64_t entity_key, uint64_t now_ms) const noexcept
+    {
+        return entity_key != 0u && player_provoked.contains(entity_key, now_ms, cfg.provoked_window_ms);
+    }
+
+    bool has_recent_innocent_aim(const PolicyConfigSnapshot& cfg, uint64_t now_ms) const noexcept
+    {
+        if (cfg.innocent_aim_guard_ms == 0u)
+            return false;
+        const uint64_t last_aim = last_innocent_aim_ms.load(std::memory_order_acquire);
+        if (last_aim == 0u)
+            return false;
+        if (now_ms <= last_aim)
+            return true;
+        return (now_ms - last_aim) <= cfg.innocent_aim_guard_ms;
+    }
+
+    // Strict unprovoked pre-hit aggressor gate (e.g. street mugger pulling/aiming a gun at a clean
+    // player before landing the first bullet). Rejects provoked NPCs, wanted/mission/cutscene states,
+    // recent aim-at-innocent (closing aim-at-A -> buddy-B retaliation), and any recent hard offense
+    // so starting a fight NEVER grants free self-defense or defenders.
+    // Also requires either the player is still innocent (has not yet fired/swung) OR this entity
+    // was ALREADY recorded as an attacker (so reactive security guards/bystanders aiming after the
+    // player shoots back are never misclassified as new unprovoked aggressors).
+    bool can_record_pre_hit_aggressor(const PolicyConfigSnapshot& cfg,
+                                      uint64_t entity_key,
+                                      uint64_t now_ms) const noexcept
+    {
+        if (!cfg.allow_self_defense || !cfg.allow_pre_hit_self_defense)
+            return false;
+        if (entity_key == 0u || is_bypassed(cfg))
+            return false;
+        if (has_recent_hard_offense(cfg, now_ms))
+            return false;
+        if (is_player_provoked(cfg, entity_key, now_ms))
+            return false;
+        const bool already_attacker = is_recent_attacker(cfg, entity_key, now_ms);
+        if (!already_attacker && has_recent_innocent_aim(cfg, now_ms))
+            return false;
+        if (!is_player_innocent(cfg, now_ms) && !already_attacker)
+            return false;
+        return true;
+    }
 };
 
 enum class CrimeDecision : uint8_t {
@@ -223,51 +355,95 @@ enum class CrimeDecision : uint8_t {
     SuppressGoodSamaritanVictimless,
 };
 
+// Verified GTA VI JOAAT direct violent / property / theft crime hashes that must NEVER be
+// suppressed as an innocent bystander (nor as victimless self-defense/Good Samaritan gunfire).
+inline constexpr bool is_direct_crime_hash(uint32_t crime_hash) noexcept
+{
+    switch (crime_hash) {
+        case 0xE28ECE7Eu: // CRIME_MURDER
+        case 0x123B539Fu: // CRIME_ATTEMPTED_MURDER
+        case 0xF9E7ECE4u: // CRIME_VANDALISM_VEHICLE
+        case 0x80FDC759u: // CRIME_VANDALISM
+        case 0x0BADC882u: // CRIME_ASSAULT
+        case 0xD7466D7Cu: // CRIME_ASSAULT_LAW
+        case 0xE926F6F0u: // CRIME_ASSAULT_PED
+        case 0x23D4CC22u: // CRIME_ASSAULT_DEADLY
+        case 0x7797FCE7u: // CRIME_MURDER_LAW
+        case 0x317C0D22u: // CRIME_MURDER_PED
+        case 0xB9D882C7u: // CRIME_VEHICULAR_HOMICIDE
+        case 0xFF0A3CC4u: // CRIME_HIT_AND_RUN
+        case 0xEEE7864Bu: // CRIME_GRAND_THEFT_AUTO
+        case 0x5A222674u: // CRIME_CARJACKING
+        case 0xA3BEDE4Cu: // CRIME_ROBBERY
+        case 0x68134DC7u: // CRIME_ARSON
+        case 0x3EBA7A37u: // CRIME_EXPLOSION
+        case 0x533B003Du: // CRIME_PROPERTY_DESTRUCTION
+        case 0xFEF47DA9u: // CRIME_RUN_OVER_PED
+        case 0x8CF7A919u: // CRIME_PED_STRIKE
+        case 0x29F4C455u: // CRIME_BATTERY
+        case 0x52CFDFEBu: // CRIME_VEHICLE_DAMAGE
+            return true;
+        default:
+            return false;
+    }
+}
+
 // Evaluates CLawManager::SubmitCrime for a player-suspect report.
-// Side effect: when a non-innocent player commits a crime against a non-attacker, non-threat victim
-// (e.g. hitting a cop or innocent civilian), taints `last_hard_offense_ms` immediately so subsequent
-// gunfire/BlamePed/InvCheck calls in the same incident also fall back 100% vanilla.
+// Side effect: whenever a report names a real non-attacker, non-threat victim (even on Frame 0
+// before the next 60 Hz script tick!) OR is a direct violent/property crime, immediately taints
+// `last_hard_offense_ms` and passes 100% vanilla so delayed witness reports, follow-up victimless
+// gunfire, BlamePed, and InvCheck also stay 100% vanilla.
 inline CrimeDecision evaluate_submit_crime(PolicyState& state,
                                            const PolicyConfigSnapshot& cfg,
                                            bool victimless,
                                            uint64_t victim_key,
-                                           uint64_t now_ms) noexcept
+                                           uint64_t now_ms,
+                                           uint32_t crime_hash = 0u) noexcept
 {
     if (state.is_bypassed(cfg))
         return CrimeDecision::PassVanilla;
 
-    // Hard boundary: aiming at a cop or recent hard offense (cop/civ hit, carjack, trespass, reckless ram)
-    // immediately disables Good Samaritan suppression and forces 100% vanilla for any non-self-defense crime.
+    // Hard boundary: aiming at a cop or recent hard offense (cop/civ hit, vehicle vandalism,
+    // carjack, trespass, reckless ram) immediately disables Good Samaritan & bystander protection
+    // for the full hard_offense_grace_ms window (covering delayed witness reports).
     const bool hard_offense = state.has_recent_hard_offense(cfg, now_ms);
+    const bool direct_crime = is_direct_crime_hash(crime_hash);
 
-    // 1. Self-defense check (unchanged from v1.3.0, plus strict cop-aim/hard-offense guard on victimless).
+    // 1. Self-defense check (against confirmed attacker ped/vehicle/driver, or victimless non-direct
+    //    gunshots while actively defending with no hard-offense taint).
     if (!victimless && victim_key != 0u && state.is_recent_attacker(cfg, victim_key, now_ms))
         return CrimeDecision::SuppressSelfDefenseAttacker;
-    if (victimless && !hard_offense && state.has_any_recent_attacker(cfg, now_ms))
+    if (victimless && !direct_crime && !hard_offense && state.has_any_recent_attacker(cfg, now_ms))
         return CrimeDecision::SuppressSelfDefenseVictimless;
 
     // 2. Good Samaritan active-shooter defense:
     //    - Against a confirmed active shooter/attacker: suppress if no cop-aim/hard-offense taint.
     //    - Victimless (shots fired / disturbance while engaging an active shooter): suppress ONLY when
-    //      an active threat is fresh, no hard offense occurred, and player is NOT aiming at a cop or civilian.
+    //      not a direct violent/property crime, an active threat is fresh, no hard offense occurred,
+    //      and player is NOT aiming at a cop or civilian.
     if (!hard_offense) {
         if (!victimless && victim_key != 0u && state.is_active_threat(cfg, victim_key, now_ms))
             return CrimeDecision::SuppressGoodSamaritanThreat;
         if (victimless &&
+            !direct_crime &&
             !state.aiming_at_innocent.load(std::memory_order_acquire) &&
             state.has_any_active_threat(cfg, now_ms))
             return CrimeDecision::SuppressGoodSamaritanVictimless;
     }
 
-    // 3. Innocent bystander check: suppress ONLY when player committed no offense within grace window.
+    // 3. Direct crime / real non-attacker, non-threat victim gate (runs BEFORE SuppressInnocent!):
+    //    Never suppress real crimes against non-threat victims (murder, attempted murder, stealth kill,
+    //    throwable, melee, <14 m/s vehicle strike, vehicle vandalism, or delayed witness report after
+    //    corpse despawn). Taint hard_offense immediately so follow-up calls stay 100% vanilla.
+    if (!victimless || direct_crime) {
+        state.record_hard_offense(now_ms);
+        return CrimeDecision::PassVanilla;
+    }
+
+    // 4. Genuine innocent bystander check: strictly victimless, non-direct reports when clean.
     if (!hard_offense && state.is_player_innocent(cfg, now_ms))
         return CrimeDecision::SuppressInnocent;
 
-    // 4. Non-innocent crime against a real non-threat victim (cop or innocent civilian):
-    //    taint hard_offense immediately so follow-up victimless/BlamePed/InvCheck calls also go vanilla.
-    if (!victimless && victim_key != 0u) {
-        state.record_hard_offense(now_ms);
-    }
     return CrimeDecision::PassVanilla;
 }
 

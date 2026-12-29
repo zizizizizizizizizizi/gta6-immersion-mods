@@ -1,5 +1,6 @@
 # Modmee: which body control moves what, as measured on this character. id, size of the effect (minus: the slider runs the other way), group | name.
 # Bundled slider list. An existing personal list for this character takes precedence.
+# 36c800c8 and b3e7142f (Breasts apart) carry the game's own names. They were not measured: their size of the effect is not known.
 07608fb2 0.0394 Other | Teeth additive bot
 083e8443 2.4092 Other | Teres
 0978bf99 1.1206 Arms and shoulders | Hand (left)
@@ -22,6 +23,7 @@
 33c4e1ea 1.1277 Arms and shoulders | Brachioradialis + Wrist
 35dc31b3 0.0022 Other | Oh facing dir
 3630b7d8 0.0036 Other | Tongue 2
+36c800c8 1.0000 Chest | Breasts: closer together
 37657a6b 0.8586 Arms and shoulders | Upper arm lo + Tricep lower
 377b0101 4.2166 Chest | Bot breast + Sec l full breast
 37e2fe88 0.1796 Other | Teeth r incisor11 bot 2
@@ -99,6 +101,7 @@ aeefe251 0.1796 Other | Teeth l incisor01 bot
 af56d3b2 0.0019 Arms and shoulders | Tricep lower (left) 3
 b0c81e7f 3.6098 Belly and waist | Spine 6
 b3925c52 0.2411 Legs | Calf
+b3e7142f 1.0000 Chest | Breasts: further apart
 b43049fd 0.1148 Belly and waist | Teeth l incisor11 bot + Spine (left)
 b65f7951 1.9930 Hips and butt | Butt + Gm l01 c pelvis cb
 b915959f 0.0898 Other | Teeth l canine01 top

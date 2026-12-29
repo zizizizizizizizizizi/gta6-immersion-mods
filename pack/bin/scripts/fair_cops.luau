@@ -10,7 +10,7 @@
 --   * NEVER calls LAW::REPORT_CRIME, LAW::_CREATE_INCIDENT_WITH_PED, LAW::_SET_CAN_LAW_ARREST_PED,
 --     or TASK::TASK_ARREST_PED on ambient NPCs (0x4A ECS pool exhaustion or silent no-op).
 --   * NEVER mutates global relationship groups, wanted levels, or _SET_SENSES_RANGE_MULTIPLIER
---     (100% orthogonal to InnocentBystander.asi and chill_cops.luau).
+--     (100% orthogonal to InnocentBystander.asi).
 --
 -- Verified 1.0.2.1 native ABI signatures (from game_scarlett_master.exe & natives.1.0.2.1.json):
 --   DLC::GET_IS_LOADING_SCREEN_ACTIVE                   ->b
@@ -49,7 +49,6 @@
 --   ENTITY::GET_LAST_ENTITY_TO_DAMAGE_ENTITY            h->h
 --   ENTITY::_GET_ENTITY_MOST_RECENT_DAMAGER             h->h
 --   ENTITY::_HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY_RECENTLY h,h,i32,f32->b
---   ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY              h,h,b,b->b
 --   PED::IS_PED_A_PLAYER                                h->b
 --   PED::IS_PED_HUMAN                                   h->b
 --   PED::_IS_PED_A_COP                                  h->b
@@ -57,7 +56,7 @@
 --   PED::IS_PED_IN_COMBAT                               h,u64,u64->b
 --   PED::IS_PED_IN_ANY_VEHICLE                          h,b,b,b->b
 --   PED::GET_VEHICLE_PED_IS_USING                       h,b->h
---   PED::GET_RELATIONSHIP_BETWEEN_PEDS                  h,h->i32           (0..2 = allied)
+--   PED::GET_RELATIONSHIP_BETWEEN_PEDS                  h,h->i32           (1..2 = allied; 0 = None in 1.0.2.1)
 --   TASK::IS_PED_CUFFED                                 h->b               (NULL-safe comp 0x20 check)
 --   PED::IS_PED_SHOOTING                                h->b
 --   PED::IS_PED_IN_MELEE_COMBAT                         h->b
@@ -66,6 +65,11 @@
 --   PED::_DID_PED_INITIATE_COMBAT                       h->b
 --   PED::IS_PED_PERFORMING_MELEE_ACTION                 h,i32,i32->b
 --   PED::GET_MELEE_TARGET_FOR_PED                       h->h
+--   MISC::_GET_PAUSE_STATE_FLAGS                        ->u32
+--   LAW::_FORGET_PED_MEMORY_OF_ENTITY                   h,h->
+--   EVENT::_EVENT_RESET_PED_RESPONSES                   h->
+--   PED::_IS_PED_TARGETTING_ENTITY                      h,h,b->b
+--   PED::_REMOVE_TARGET                                 h,h->
 --   PED::GET_CURRENT_TARGET_FOR_PED                     h->h
 --   PED::GET_JACK_TARGET                                h->h
 --   PED::IS_PED_FLEEING                                 h->b
@@ -103,9 +107,12 @@ local LOG_PREFIX = "[fair_cops] "
 
 local SCAN_INTERVAL_SEC = 0.25             -- Seconds between world scans
 local SCAN_RADIUS_M = 65.0                 -- Sphere radius around player
-local MAX_COPS_PER_SCAN = 12               -- Cap law peds evaluated per scan
-local MAX_NPCS_PER_SCAN = 28               -- Cap ambient NPCs evaluated per scan
-local MAX_VEHS_PER_SCAN = 18               -- Cap vehicles evaluated per scan
+local MAX_COPS_PER_SCAN = 8                -- Cap law peds evaluated per scan
+local MAX_NPCS_PER_SCAN = 16               -- Cap ambient NPCs evaluated per scan
+local MAX_VEHS_PER_SCAN = 12               -- Cap vehicles evaluated per scan
+local MAX_LOS_CHECKS_PER_SCAN = 16         -- Hard budget on cop sight/hearing sense checks per scan tick
+local MAX_TIER0_COPS_PER_SCAN = 4          -- Round-robin cap on idle cops evaluated for Tier 0 gaze per scan
+local DISMOUNT_MAX_SPEED_MPS = 6.0         -- Never issue TASK_EVERYONE_LEAVE_VEHICLE while vehicle speed >= 6.0 m/s
 
 local MAX_ACTIVE_INCIDENTS = 3             -- Anti-chaos concurrent NPC incident cap
 local INCIDENT_TIMEOUT_SEC = 35.0          -- Max active engagement duration before clean release
@@ -149,6 +156,7 @@ local TIER3_STOP_HOLD_SEC = 2.5            -- Seconds suspect car must remain st
 
 local VEHICLE_SAMPLE_TTL_SEC = 6.0
 local RECENT_DAMAGE_WINDOW_SEC = 3.0
+local RECENT_DAMAGE_WINDOW_MS = math.floor(RECENT_DAMAGE_WINDOW_SEC * 1000) -- binary-verified arg3=timeWindowMs, arg4=minDamageFraction [0.0..1.0]
 local ERROR_LOG_COOLDOWN_SEC = 10.0
 
 -- Verified 1.0.2.1 constants
@@ -157,7 +165,8 @@ local ENTITY_TYPE_PED = 1
 local ENTITY_TYPE_VEHICLE = 2
 local POP_TYPE_MAX_AMBIENT = 5             -- <=5 ambient/random; >=6 permanent/mission/scripted
 local VEH_CLASS_EMERGENCY = 18
-local REL_MAX_ALLIED = 2                   -- 0=Companion, 1=Respect, 2=Like (allied law/EMS/fire/security)
+local REL_MIN_ALLIED = 1                   -- Binary-verified 1.0.2.1 eAcquaintanceType: 0=None, 1=Respect, 2=Like, 3=Ignore, 4=Dislike, 5=Hate
+local REL_MAX_ALLIED = 2                   -- 1=Respect, 2=Like (allied law/EMS/fire/security; NEVER 0=None!)
 local ARMED_MELEE = 1
 local ARMED_PROJECTILE = 2
 local ARMED_FIREARM = 4
@@ -221,6 +230,7 @@ type NpcInfo = {
 	current_target: string?,
 	melee_target: string?,
 	jack_target: string?,
+	targeting_player: boolean,
 	cuffed: boolean,
 }
 
@@ -242,6 +252,7 @@ type Incident = {
 	initial_dist: number,
 	suspect_stopped_sec: number,
 	cuffed: boolean,
+	allow_world_event: boolean,
 	cops: { [string]: CopAssignment },
 }
 
@@ -258,9 +269,14 @@ type Candidate = {
 	priority: number,
 }
 
+type SenseBudget = {
+	remaining: number,
+}
+
 local elapsed_sec = 0.0
 local next_scan_sec = 0.0
 local next_warn_sec = 0.0
+local tier0_cop_cursor = 1
 
 local tracked_player_ped: string? = nil
 local scan_volume: number = -1
@@ -273,6 +289,26 @@ local cop_to_suspect: { [string]: string } = {}
 local gaze_cooldowns: { [string]: number } = {}
 local suspect_cooldowns: { [string]: number } = {}
 local vehicle_samples: { [string]: VehicleSample } = {}
+
+-- Shared cross-mod state (received via vise.events; automatically expires if publisher absent)
+local IB_STATE_TTL_SEC = 3.5
+local GS_DEFENDERS_TTL_SEC = 3.5
+local ib_clean_victim = false
+local ib_hard_offense = false
+local ib_updated_sec = -999.0
+local ib_aggressors: { [string]: boolean } = {}
+local ib_provoked: { [string]: boolean } = {}
+
+local gs_defenders: { [string]: boolean } = {}
+local gs_defenders_updated_sec = -999.0
+
+local contractor_crew: { [string]: boolean } = {}
+local contractor_guests: { [string]: boolean } = {}
+local contractor_mark: string? = nil
+
+local function is_contractor_entity(ped: string): boolean
+	return contractor_crew[ped] == true or contractor_guests[ped] == true or contractor_mark == ped
+end
 
 -- ============================================================================
 -- Helpers
@@ -304,6 +340,54 @@ local function is_valid_handle(handle: any): boolean
 	return #handle == 16 and handle ~= ZERO_HANDLE
 end
 
+local function hex32_to_handle(hex: any): string?
+	if type(hex) ~= "string" or #hex ~= 32 then
+		return nil
+	end
+	local bytes = table.create(16)
+	for i = 1, 16 do
+		local b = tonumber(string.sub(hex, i * 2 - 1, i * 2), 16)
+		if b == nil then
+			return nil
+		end
+		bytes[i] = string.char(b)
+	end
+	local h = table.concat(bytes)
+	if h == ZERO_HANDLE then
+		return nil
+	end
+	return h
+end
+
+local function is_ib_state_fresh(): boolean
+	return ib_updated_sec > -100.0 and (elapsed_sec - ib_updated_sec) <= IB_STATE_TTL_SEC
+end
+
+local function is_gs_defender(ped: string): boolean
+	if gs_defenders_updated_sec <= -100.0 or (elapsed_sec - gs_defenders_updated_sec) > GS_DEFENDERS_TTL_SEC then
+		return false
+	end
+	return gs_defenders[ped] == true
+end
+
+local function has_any_ib_aggressor(): boolean
+	if not is_ib_state_fresh() or not ib_clean_victim or ib_hard_offense then
+		return false
+	end
+	for _ in ib_aggressors do
+		return true
+	end
+	return false
+end
+
+local function is_ib_unprovoked_aggressor(ped: string): boolean
+	return is_ib_state_fresh() and ib_clean_victim and (not ib_hard_offense) and ib_aggressors[ped] == true
+end
+
+local function is_ib_provoked_ped(ped: string): boolean
+	return is_ib_state_fresh() and ib_provoked[ped] == true
+end
+
 local function safe_call(native_name: string, sig: string, ...: any): (boolean, any, any, any)
 	local ok, r1, r2, r3 = pcall(vise.native.call, native_name, sig, ...)
 	if not ok then
@@ -330,14 +414,25 @@ local function suspect_compliance_roll(handle: string): number
 end
 
 local function is_mission_active(): boolean
+	local story_checked = false
 	if vise and vise.story and type(vise.story.is_mission_active) == "function" then
 		local ok_st, st_active = pcall(vise.story.is_mission_active)
-		if ok_st and st_active == true then
-			return true
+		if ok_st then
+			story_checked = true
+			if st_active == true then
+				return true
+			end
 		end
 	end
 	local ok_mis, in_mission_inv = safe_call("INVENTORY::_HAS_PLAYER_GOT_MISSION_INVENTORY", "->b")
-	return ok_mis and in_mission_inv == true
+	if ok_mis then
+		return in_mission_inv == true
+	end
+	-- Fail-CLOSED if mission checks error/are unavailable (treat as in-mission)
+	if not story_checked then
+		return true
+	end
+	return true
 end
 
 local function is_entity_alive(ent: string): boolean
@@ -394,7 +489,7 @@ local function is_allied_to_cop(cop: string, npc: string): boolean
 	local ok_rel, rel = safe_call("PED::GET_RELATIONSHIP_BETWEEN_PEDS", "h,h->i32", cop, npc)
 	if ok_rel and is_finite_number(rel) then
 		local r = math.floor(rel :: number)
-		if r >= 0 and r <= REL_MAX_ALLIED then
+		if r >= REL_MIN_ALLIED and r <= REL_MAX_ALLIED then
 			return true
 		end
 	end
@@ -493,13 +588,14 @@ local function release_cop_assignment(cop: string, assign: CopAssignment, allow_
 	end
 end
 
-local function release_incident(suspect: string, reason: string, allow_natives: boolean)
+local function release_incident(suspect: string, reason: string, allow_natives: boolean, preserve_cops: boolean?)
 	local inc = active_incidents[suspect]
 	if inc == nil then
 		return
 	end
+	local clear_cops = allow_natives and (preserve_cops ~= true)
 	for cop, assign in inc.cops do
-		release_cop_assignment(cop, assign, allow_natives)
+		release_cop_assignment(cop, assign, clear_cops)
 	end
 	if allow_natives and inc.cuffed and is_ped_alive(suspect) then
 		safe_call("TASK::UNCUFF_PED", "h->", suspect)
@@ -529,6 +625,14 @@ local function teardown_all(reason: string, allow_natives: boolean, destroy_pool
 	gaze_cooldowns = {}
 	suspect_cooldowns = {}
 	vehicle_samples = {}
+	ib_clean_victim = false
+	ib_hard_offense = false
+	ib_updated_sec = -999.0
+	ib_aggressors = {}
+	ib_provoked = {}
+	gs_defenders = {}
+	gs_defenders_updated_sec = -999.0
+	tier0_cop_cursor = 1
 	if allow_natives and destroy_pools then
 		destroy_scan_resources()
 	else
@@ -542,25 +646,24 @@ local function teardown_all(reason: string, allow_natives: boolean, destroy_pool
 end
 
 -- ============================================================================
--- Senses Helpers (Explicit 1.0.2.1 ABIs, orthogonal to chill_cops senses mult)
+-- Senses Helpers (Explicit 1.0.2.1 ABIs, read-only without mutating senses mult)
 -- ============================================================================
-local function can_cop_see(cop: CopInfo, npc: NpcInfo, dist: number, max_dist: number): boolean
-	if dist > max_dist then
+local function can_cop_see(cop: CopInfo, npc: NpcInfo, dist: number, max_dist: number, sense_budget: SenseBudget): boolean
+	if dist > max_dist or sense_budget.remaining <= 0 then
 		return false
 	end
+	sense_budget.remaining -= 1
+	-- Strictly require engine ped vision cone + LOS (never fall back to 360-degree omniscient LOS).
 	local ok_see, can_see = safe_call("PED::_CAN_PED_SEE_TARGET_ENTITY", "h,h->b", cop.ped, npc.ped)
-	if ok_see and can_see == true then
-		return true
-	end
-	local ok_los, has_los = safe_call("ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY", "h,h,b,b->b", cop.ped, npc.ped, true, true)
-	return ok_los and has_los == true
+	return ok_see and can_see == true
 end
 
-local function can_cop_detect_tier2(cop: CopInfo, npc: NpcInfo, dist: number): boolean
-	if dist <= TIER2_SIGHT_DIST_M and can_cop_see(cop, npc, dist, TIER2_SIGHT_DIST_M) then
+local function can_cop_detect_tier2(cop: CopInfo, npc: NpcInfo, dist: number, sense_budget: SenseBudget): boolean
+	if dist <= TIER2_SIGHT_DIST_M and can_cop_see(cop, npc, dist, TIER2_SIGHT_DIST_M, sense_budget) then
 		return true
 	end
-	if dist <= TIER2_HEAR_DIST_M then
+	if dist <= TIER2_HEAR_DIST_M and sense_budget.remaining > 0 then
+		sense_budget.remaining -= 1
 		local ok_hear, can_hear = safe_call("PED::_CAN_PED_HEAR_TARGET_PED", "h,h->b", cop.ped, npc.ped)
 		if ok_hear and can_hear == true then
 			return true
@@ -607,6 +710,11 @@ local function collect_cops(
 							local ok_fc, fac = safe_call("LAW::_GET_LAW_FACTION_OF_PED", "h->i32", cop_h)
 							local is_law_ped = (ok_cp and is_cop == true) or (ok_fc and is_finite_number(fac) and math.floor(fac :: number) ~= 0)
 							if ok_ip and is_ped == true and is_law_ped then
+								-- Never hijack scripted / traffic-stop officers (e.g. sorryofficer sets BLOCKING_OF_NON_TEMPORARY_EVENTS=true).
+								local ok_blk, blocking = safe_call("PED::_GET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h->b", cop_h)
+								if ok_blk and blocking == true then
+									continue
+								end
 								local ok_pos, cx, cy, cz = safe_call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", cop_h, true)
 								if ok_pos and is_finite_number(cx) and is_finite_number(cy) and is_finite_number(cz) then
 									local ok_cmb, in_combat = safe_call("PED::IS_PED_IN_COMBAT", "h,u64,u64->b", cop_h, NULL_U64, NULL_U64)
@@ -637,17 +745,9 @@ local function collect_cops(
 
 									local is_in_combat = ok_cmb and in_combat == true
 									local is_arresting = ok_arr and arresting == true
-									local busy_with_player = false
-									if player_wanted > 0 then
-										if is_in_combat or is_arresting then
-											busy_with_player = true
-										else
-											local ok_t, tgt = safe_call("PED::GET_CURRENT_TARGET_FOR_PED", "h->h", cop_h)
-											if ok_t and tgt == player_ped then
-												busy_with_player = true
-											end
-										end
-									end
+									-- While player is wanted (>0 stars), never hijack nearby law peds (whether
+									-- fighting, searching, or driving to intercept) and never clear their tasks/siren.
+									local busy_with_player = player_wanted > 0
 
 									local assigned_here = cop_to_suspect[cop_h] ~= nil
 									local busy_other = (not assigned_here) and (is_in_combat or is_arresting)
@@ -770,9 +870,17 @@ local function is_eligible_suspect_ped(
 	player_ped: string,
 	partner_ped: string?,
 	cops_by_ped: { [string]: CopInfo },
-	vehs_by_id: { [string]: VehInfo }
+	vehs_by_id: { [string]: VehInfo },
+	allow_confirmed_world_event: boolean?
 ): (boolean, boolean, string?, number)
-	if not is_valid_handle(ped) or ped == player_ped or ped == partner_ped or cops_by_ped[ped] ~= nil then
+	if
+		not is_valid_handle(ped)
+		or ped == player_ped
+		or ped == partner_ped
+		or cops_by_ped[ped] ~= nil
+		or is_gs_defender(ped)
+		or is_contractor_entity(ped)
+	then
 		return false, false, nil, 0.0
 	end
 	if not is_ped_alive(ped) then
@@ -794,7 +902,7 @@ local function is_eligible_suspect_ped(
 	if ok_hu and is_human ~= true then
 		return false, false, nil, 0.0
 	end
-	if not is_ambient_entity(ped) then
+	if allow_confirmed_world_event ~= true and not is_ambient_entity(ped) then
 		return false, false, nil, 0.0
 	end
 	local ok_cop, is_cop = safe_call("PED::_IS_PED_A_COP", "h->b", ped)
@@ -835,33 +943,71 @@ local function is_eligible_suspect_ped(
 	return true, ok_iv and in_veh == true, veh, veh_speed
 end
 
-local function inspect_npc(ped: string, in_veh: boolean, veh: string?, veh_speed: number): NpcInfo?
+local function inspect_npc(ped: string, in_veh: boolean, veh: string?, veh_speed: number, player_ped: string): NpcInfo?
 	local ok_pos, nx, ny, nz = safe_call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", ped, true)
 	if not ok_pos or not is_finite_number(nx) or not is_finite_number(ny) or not is_finite_number(nz) then
 		return nil
 	end
 
-	local ok_aa, armed_any = safe_call("WEAPON::IS_PED_ARMED", "h,i32->b", ped, ARMED_ANY)
-	local ok_al, armed_lethal = safe_call("WEAPON::IS_PED_ARMED", "h,i32->b", ped, ARMED_LETHAL)
-	local ok_sh, shooting = safe_call("PED::IS_PED_SHOOTING", "h->b", ped)
-	local ok_cb, in_combat = safe_call("PED::IS_PED_IN_COMBAT", "h,u64,u64->b", ped, NULL_U64, NULL_U64)
-	local ok_ml, in_melee = safe_call("PED::IS_PED_IN_MELEE_COMBAT", "h->b", ped)
-	local ok_ma, melee_action = safe_call("PED::IS_PED_PERFORMING_MELEE_ACTION", "h,i32,i32->b", ped, 0, 0)
-	local ok_jk, jacking = safe_call("PED::IS_PED_JACKING", "h->b", ped)
-	local ok_am, aiming = safe_call("PED::_IS_PED_AIMING", "h->b", ped)
-	local ok_in, initiated = safe_call("PED::_DID_PED_INITIATE_COMBAT", "h->b", ped)
-	local ok_fl, fleeing = safe_call("PED::IS_PED_FLEEING", "h->b", ped)
-	local ok_sp, sprinting = safe_call("TASK::IS_PED_SPRINTING", "h->b", ped)
-	local ok_th, threat = safe_call("PED::IS_PED_RESPONDING_TO_THREAT", "h->b", ped)
+	local ok_aa, armed_any_raw = safe_call("WEAPON::IS_PED_ARMED", "h,i32->b", ped, ARMED_ANY)
+	local armed_any = ok_aa and armed_any_raw == true
+	local armed_lethal = false
+	if armed_any then
+		local ok_al, armed_lethal_raw = safe_call("WEAPON::IS_PED_ARMED", "h,i32->b", ped, ARMED_LETHAL)
+		armed_lethal = ok_al and armed_lethal_raw == true
+	end
+	local ok_sh, shooting_raw = safe_call("PED::IS_PED_SHOOTING", "h->b", ped)
+	local shooting = ok_sh and shooting_raw == true
+	local ok_cb, in_combat_raw = safe_call("PED::IS_PED_IN_COMBAT", "h,u64,u64->b", ped, NULL_U64, NULL_U64)
+	local in_combat = ok_cb and in_combat_raw == true
+	local ok_ml, in_melee_raw = safe_call("PED::IS_PED_IN_MELEE_COMBAT", "h->b", ped)
+	local in_melee = ok_ml and in_melee_raw == true
+	local ok_ma, melee_action_raw = safe_call("PED::IS_PED_PERFORMING_MELEE_ACTION", "h,i32,i32->b", ped, -1, 0)
+	local melee_action = ok_ma and melee_action_raw == true
+	local ok_jk, jacking_raw = safe_call("PED::IS_PED_JACKING", "h->b", ped)
+	local jacking = ok_jk and jacking_raw == true
+	local ok_am, aiming_raw = safe_call("PED::_IS_PED_AIMING", "h->b", ped)
+	local aiming = ok_am and aiming_raw == true
+
+	local initiated_combat = false
+	if shooting or in_combat or in_melee or melee_action then
+		local ok_in, initiated_raw = safe_call("PED::_DID_PED_INITIATE_COMBAT", "h->b", ped)
+		initiated_combat = ok_in and initiated_raw == true
+	end
+
+	local ok_fl, fleeing_raw = safe_call("PED::IS_PED_FLEEING", "h->b", ped)
+	local fleeing = ok_fl and fleeing_raw == true
 	local tracked_inc = active_incidents[ped]
+	local sprinting = false
+	if tracked_inc ~= nil then
+		local ok_sp, sprinting_raw = safe_call("TASK::IS_PED_SPRINTING", "h->b", ped)
+		sprinting = ok_sp and sprinting_raw == true
+	end
+	local ok_th, threat_raw = safe_call("PED::IS_PED_RESPONDING_TO_THREAT", "h->b", ped)
+	local responding_threat = ok_th and threat_raw == true
+
 	local cuffed = tracked_inc ~= nil and tracked_inc.cuffed == true
-	if not cuffed then
+	if
+		not cuffed
+		and (
+			tracked_inc ~= nil
+			or armed_any
+			or shooting
+			or in_combat
+			or in_melee
+			or melee_action
+			or jacking
+			or aiming
+			or fleeing
+			or responding_threat
+		)
+	then
 		local ok_cf, native_cuffed = safe_call("TASK::IS_PED_CUFFED", "h->b", ped)
 		cuffed = ok_cf and native_cuffed == true
 	end
 
 	local current_target: string? = nil
-	if ((ok_cb and in_combat == true) or (ok_am and aiming == true) or (ok_sh and shooting == true)) and is_ped_alive(ped) then
+	if in_combat or aiming or shooting then
 		local ok_ct, ct = safe_call("PED::GET_CURRENT_TARGET_FOR_PED", "h->h", ped)
 		if ok_ct and is_valid_handle(ct) then
 			current_target = ct :: string
@@ -869,7 +1015,7 @@ local function inspect_npc(ped: string, in_veh: boolean, veh: string?, veh_speed
 	end
 
 	local melee_target: string? = nil
-	if ((ok_ml and in_melee == true) or (ok_ma and melee_action == true)) and is_ped_alive(ped) then
+	if in_melee or melee_action then
 		local ok_mt, mt = safe_call("PED::GET_MELEE_TARGET_FOR_PED", "h->h", ped)
 		if ok_mt and is_valid_handle(mt) then
 			melee_target = mt :: string
@@ -877,11 +1023,17 @@ local function inspect_npc(ped: string, in_veh: boolean, veh: string?, veh_speed
 	end
 
 	local jack_target: string? = nil
-	if ok_jk and jacking == true and is_ped_alive(ped) then
+	if jacking then
 		local ok_jt, jt = safe_call("PED::GET_JACK_TARGET", "h->h", ped)
 		if ok_jt and is_valid_handle(jt) then
 			jack_target = jt :: string
 		end
+	end
+
+	local targeting_player = false
+	if armed_lethal then
+		local ok_tp, tp = safe_call("PED::_IS_PED_TARGETTING_ENTITY", "h,h,b->b", ped, player_ped, true)
+		targeting_player = ok_tp and tp == true
 	end
 
 	return {
@@ -892,21 +1044,22 @@ local function inspect_npc(ped: string, in_veh: boolean, veh: string?, veh_speed
 		in_veh = in_veh,
 		veh = veh,
 		veh_speed = veh_speed,
-		armed_any = ok_aa and armed_any == true,
-		armed_lethal = ok_al and armed_lethal == true,
-		shooting = ok_sh and shooting == true,
-		in_combat = ok_cb and in_combat == true,
-		in_melee = ok_ml and in_melee == true,
-		melee_action = ok_ma and melee_action == true,
-		jacking = ok_jk and jacking == true,
-		aiming = ok_am and aiming == true,
-		initiated_combat = ok_in and initiated == true,
-		fleeing = ok_fl and fleeing == true,
-		sprinting = ok_sp and sprinting == true,
-		responding_threat = ok_th and threat == true,
+		armed_any = armed_any,
+		armed_lethal = armed_lethal,
+		shooting = shooting,
+		in_combat = in_combat,
+		in_melee = in_melee,
+		melee_action = melee_action,
+		jacking = jacking,
+		aiming = aiming,
+		initiated_combat = initiated_combat,
+		fleeing = fleeing,
+		sprinting = sprinting,
+		responding_threat = responding_threat,
 		current_target = current_target,
 		melee_target = melee_target,
 		jack_target = jack_target,
+		targeting_player = targeting_player,
 		cuffed = cuffed,
 	}
 end
@@ -941,9 +1094,10 @@ local function collect_npcs(
 				if ok_e and is_valid_handle(ped) then
 					local ph = ped :: string
 					if by_ped[ph] == nil then
-						local elig, in_veh, veh, veh_speed = is_eligible_suspect_ped(ph, player_ped, partner_ped, cops_by_ped, vehs_by_id)
+						local allow_we = is_ib_unprovoked_aggressor(ph)
+						local elig, in_veh, veh, veh_speed = is_eligible_suspect_ped(ph, player_ped, partner_ped, cops_by_ped, vehs_by_id, allow_we)
 						if elig then
-							local info = inspect_npc(ph, in_veh, veh, veh_speed)
+							local info = inspect_npc(ph, in_veh, veh, veh_speed, player_ped)
 							if info ~= nil then
 								by_ped[ph] = info
 								table.insert(list, info)
@@ -964,13 +1118,14 @@ local function collect_npcs(
 
 	safe_call("ITEMSETS::_CLEAR_ITEMSET", "i32->", world_itemset)
 
-	-- Ensure drivers of scanned vehicles and active incident suspects are also inspected if still alive
+	-- Ensure drivers of scanned vehicles, confirmed unprovoked player aggressors (incl. freeroam
+	-- street muggers), and active incident suspects are also inspected if still alive
 	for _, vinfo in vehs_by_id do
 		local drv = vinfo.driver
 		if drv ~= nil and by_ped[drv] == nil then
-			local elig, in_veh, veh, veh_speed = is_eligible_suspect_ped(drv, player_ped, partner_ped, cops_by_ped, vehs_by_id)
+			local elig, in_veh, veh, veh_speed = is_eligible_suspect_ped(drv, player_ped, partner_ped, cops_by_ped, vehs_by_id, is_ib_unprovoked_aggressor(drv))
 			if elig then
-				local info = inspect_npc(drv, in_veh, veh, veh_speed)
+				local info = inspect_npc(drv, in_veh, veh, veh_speed, player_ped)
 				if info ~= nil then
 					by_ped[drv] = info
 					table.insert(list, info)
@@ -979,11 +1134,27 @@ local function collect_npcs(
 		end
 	end
 
-	for suspect in active_incidents do
+	if has_any_ib_aggressor() then
+		for agg_h in ib_aggressors do
+			if by_ped[agg_h] == nil and is_ped_alive(agg_h) then
+				local elig, in_veh, veh, veh_speed = is_eligible_suspect_ped(agg_h, player_ped, partner_ped, cops_by_ped, vehs_by_id, true)
+				if elig then
+					local info = inspect_npc(agg_h, in_veh, veh, veh_speed, player_ped)
+					if info ~= nil then
+						by_ped[agg_h] = info
+						table.insert(list, info)
+					end
+				end
+			end
+		end
+	end
+
+	for suspect, inc in active_incidents do
 		if by_ped[suspect] == nil and is_ped_alive(suspect) then
-			local elig, in_veh, veh, veh_speed = is_eligible_suspect_ped(suspect, player_ped, partner_ped, cops_by_ped, vehs_by_id)
+			local allow_we = inc.allow_world_event or is_ib_unprovoked_aggressor(suspect)
+			local elig, in_veh, veh, veh_speed = is_eligible_suspect_ped(suspect, player_ped, partner_ped, cops_by_ped, vehs_by_id, allow_we)
 			if elig then
-				local info = inspect_npc(suspect, in_veh, veh, veh_speed)
+				local info = inspect_npc(suspect, in_veh, veh, veh_speed, player_ped)
 				if info ~= nil then
 					by_ped[suspect] = info
 					table.insert(list, info)
@@ -1009,47 +1180,65 @@ local function detect_tier3_drivers(
 	local offenders: { [string]: string } = {}
 
 	-- 1. Ped strike check: non-mission ped (alive or just killed, or player) recently damaged by a moving ambient vehicle >= 7 m/s
-	local victims: { string } = { player_ped }
-	for _, npc in npcs do
-		table.insert(victims, npc.ped)
-	end
-	for _, dead_ped in recent_dead_peds do
-		table.insert(victims, dead_ped)
+	--    Skip completely when no fast ambient vehicle with an eligible driver is present (saves per-victim damage queries).
+	local has_fast_ambient_veh = false
+	for _, vinfo in vehs do
+		if vinfo.is_ambient and not vinfo.is_law_or_emergency and vinfo.driver ~= nil and npcs_by_ped[vinfo.driver] ~= nil then
+			local prev = vehicle_samples[vinfo.veh]
+			local peak_speed = if prev ~= nil and prev.speed > vinfo.speed then prev.speed else vinfo.speed
+			if peak_speed >= TIER3_PED_STRIKE_MIN_SPEED_MPS then
+				has_fast_ambient_veh = true
+				break
+			end
+		end
 	end
 
-	for _, victim in victims do
-		local ok_d1, dmg1 = safe_call("ENTITY::GET_LAST_ENTITY_TO_DAMAGE_ENTITY", "h->h", victim)
-		local ok_d2, dmg2 = safe_call("ENTITY::_GET_ENTITY_MOST_RECENT_DAMAGER", "h->h", victim)
-		local cand_veh: string? = nil
-		if ok_d1 and is_valid_handle(dmg1) and vehs_by_id[dmg1 :: string] ~= nil then
-			cand_veh = dmg1 :: string
-		elseif ok_d2 and is_valid_handle(dmg2) and vehs_by_id[dmg2 :: string] ~= nil then
-			cand_veh = dmg2 :: string
+	if has_fast_ambient_veh then
+		local victims: { string } = { player_ped }
+		for _, npc in npcs do
+			table.insert(victims, npc.ped)
+		end
+		for _, dead_ped in recent_dead_peds do
+			table.insert(victims, dead_ped)
 		end
 
-		if cand_veh ~= nil then
-			local vinfo = vehs_by_id[cand_veh]
-			if vinfo.is_ambient and not vinfo.is_law_or_emergency and vinfo.driver ~= nil and npcs_by_ped[vinfo.driver] ~= nil then
-				local prev = vehicle_samples[cand_veh]
-				local peak_speed = if prev ~= nil and prev.speed > vinfo.speed then prev.speed else vinfo.speed
-				if peak_speed >= TIER3_PED_STRIKE_MIN_SPEED_MPS then
-					local ok_rec, recent = safe_call(
-						"ENTITY::_HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY_RECENTLY",
-						"h,h,i32,f32->b",
-						victim,
-						cand_veh,
-						0,
-						RECENT_DAMAGE_WINDOW_SEC
-					)
-					if (ok_rec and recent == true) or vinfo.collided then
-						offenders[vinfo.driver] = "ped_strike"
+		for _, victim in victims do
+			local ok_d1, dmg1 = safe_call("ENTITY::GET_LAST_ENTITY_TO_DAMAGE_ENTITY", "h->h", victim)
+			local cand_veh: string? = nil
+			if ok_d1 and is_valid_handle(dmg1) and vehs_by_id[dmg1 :: string] ~= nil then
+				cand_veh = dmg1 :: string
+			else
+				local ok_d2, dmg2 = safe_call("ENTITY::_GET_ENTITY_MOST_RECENT_DAMAGER", "h->h", victim)
+				if ok_d2 and is_valid_handle(dmg2) and vehs_by_id[dmg2 :: string] ~= nil then
+					cand_veh = dmg2 :: string
+				end
+			end
+
+			if cand_veh ~= nil then
+				local vinfo = vehs_by_id[cand_veh]
+				if vinfo.is_ambient and not vinfo.is_law_or_emergency and vinfo.driver ~= nil and npcs_by_ped[vinfo.driver] ~= nil then
+					local prev = vehicle_samples[cand_veh]
+					local peak_speed = if prev ~= nil and prev.speed > vinfo.speed then prev.speed else vinfo.speed
+					if peak_speed >= TIER3_PED_STRIKE_MIN_SPEED_MPS then
+						local ok_rec, recent = safe_call(
+							"ENTITY::_HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY_RECENTLY",
+							"h,h,i32,f32->b",
+							victim,
+							cand_veh,
+							RECENT_DAMAGE_WINDOW_MS,
+							0.0
+						)
+						-- Require genuine recent damage to the victim ped (never fall back to vinfo.collided curb hits).
+						if ok_rec and recent == true then
+							offenders[vinfo.driver] = "ped_strike"
+						end
 					end
 				end
 			end
 		end
 	end
 
-	-- 2. Hard ram against an occupied vehicle (including player's car; never gentle traffic taps)
+	-- 2. Hard ram against an occupied vehicle (including player's car; never gentle traffic taps or curb/wall hits)
 	for _, vinfo in vehs do
 		local prev = vehicle_samples[vinfo.veh]
 		if
@@ -1072,16 +1261,17 @@ local function detect_tier3_drivers(
 					if other.veh ~= vinfo.veh and other.driver ~= nil then
 						local d = dist_3d(vinfo.x, vinfo.y, vinfo.z, other.x, other.y, other.z)
 						if d <= TIER3_RAM_VICTIM_RADIUS_M then
-							local ok_od, od = safe_call("ENTITY::GET_LAST_ENTITY_TO_DAMAGE_ENTITY", "h->h", other.veh)
 							local ok_or, orec = safe_call(
 								"ENTITY::_HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY_RECENTLY",
 								"h,h,i32,f32->b",
 								other.veh,
 								vinfo.veh,
-								0,
-								RECENT_DAMAGE_WINDOW_SEC
+								RECENT_DAMAGE_WINDOW_MS,
+								0.0
 							)
-							if (ok_od and od == vinfo.veh) or (ok_or and orec == true) or (vinfo.collided and other.collided) then
+							-- Require genuine recent damage from vinfo.veh to the occupied victim vehicle
+							-- (never trigger on curb/wall/prop hits where both cars merely set collided=true).
+							if ok_or and orec == true then
 								hit_occupied = true
 								break
 							end
@@ -1128,8 +1318,8 @@ local function detect_recent_player_attackers(player_ped: string, npcs_by_ped: {
 				"h,h,i32,f32->b",
 				player_ped,
 				cand,
-				0,
-				RECENT_DAMAGE_WINDOW_SEC
+				RECENT_DAMAGE_WINDOW_MS,
+				0.0
 			)
 			if ok_rec and recent == true then
 				attackers[cand :: string] = true
@@ -1144,15 +1334,40 @@ local function classify_offense(
 	npc: NpcInfo,
 	tier3_reason: string?,
 	attacked_player: boolean,
-	player_ped: string
+	player_ped: string,
+	unprovoked_player_aggressor: boolean,
+	player_provoked: boolean
 ): (number, string, number)
 	if npc.cuffed then
 		return 0, "", 0
 	end
 
+	-- Strict unprovoked-victim gate: if the player provoked this NPC first OR recently committed a
+	-- hard offense (e.g. shot Civilian A and A's buddy B retaliates), and the NPC is ONLY fighting
+	-- the player (not shooting/attacking other civilians or cops), never dispatch cops to rescue
+	-- a player who started the fight.
+	local player_tainted_vs_npc = player_provoked or (is_ib_state_fresh() and ib_hard_offense)
+	if player_tainted_vs_npc and tier3_reason == nil then
+		local targeting_other = (npc.current_target ~= nil and npc.current_target ~= player_ped)
+			or (npc.melee_target ~= nil and npc.melee_target ~= player_ped)
+		if not targeting_other and not npc.jacking then
+			return 0, "", 0
+		end
+	end
+
 	-- Tier 3: Hard hit-and-run or vehicular assault
 	if tier3_reason ~= nil then
 		return 3, tier3_reason, 300
+	end
+
+	-- Unprovoked lethal threat against clean player (e.g. street mugger drawing/aiming a gun
+	-- before landing the first shot, confirmed by InnocentBystander or direct weapon targeting).
+	if
+		(unprovoked_player_aggressor or (npc.targeting_player and not player_tainted_vs_npc))
+		and npc.armed_lethal
+		and (npc.shooting or npc.in_combat or npc.aiming or npc.targeting_player or attacked_player)
+	then
+		return 2, "unprovoked_armed_player_threat", 275
 	end
 
 	-- Tier 2: Active gunfire or lethal armed combat (including road-ragers attacking player or civilians)
@@ -1166,6 +1381,11 @@ local function classify_offense(
 	end
 	if attacked_player and npc.armed_lethal then
 		return 2, "armed_attack_player", 240
+	end
+
+	-- Unprovoked unarmed/melee assault against clean player
+	if unprovoked_player_aggressor and (npc.in_melee or npc.melee_action or npc.in_combat or attacked_player) then
+		return 1, "unprovoked_assault_player", 185
 	end
 
 	-- Tier 1: Carjacking, melee assault, weapon brandishing, or ongoing unarmed attack
@@ -1193,6 +1413,32 @@ local function classify_offense(
 	return 0, "", 0
 end
 
+local function defuse_cop_false_aggro_against_clean_player(cops: { CopInfo }, player_ped: string)
+	for _, cop in cops do
+		if cop.in_combat and not cop.busy_with_player then
+			local targeting_player = false
+			local ok_ct, ct = safe_call("PED::GET_CURRENT_TARGET_FOR_PED", "h->h", cop.ped)
+			if ok_ct and ct == player_ped then
+				targeting_player = true
+			else
+				local ok_tp, tp = safe_call("PED::_IS_PED_TARGETTING_ENTITY", "h,h,b->b", cop.ped, player_ped, false)
+				if ok_tp and tp == true then
+					targeting_player = true
+				end
+			end
+			if targeting_player then
+				safe_call("PED::_REMOVE_TARGET", "h,h->", cop.ped, player_ped)
+				safe_call("LAW::_FORGET_PED_MEMORY_OF_ENTITY", "h,h->", cop.ped, player_ped)
+				safe_call("EVENT::_EVENT_RESET_PED_RESPONSES", "h->", cop.ped)
+				safe_call("TASK::CLEAR_PED_TASKS", "h,b->", cop.ped, false)
+				cop.in_combat = false
+				cop.busy_other = false
+				log_info("defused cop false aggro against clean defending player")
+			end
+		end
+	end
+end
+
 -- ============================================================================
 -- Cop Task Dispatchers
 -- ============================================================================
@@ -1201,36 +1447,41 @@ local function find_available_cops(
 	npc: NpcInfo,
 	tier: number,
 	max_needed: number,
-	prefer_cruiser: boolean
+	prefer_cruiser: boolean,
+	sense_budget: SenseBudget
 ): { { cop: CopInfo, dist: number } }
 	local scored: { { cop: CopInfo, dist: number, sort_key: number } } = {}
+	local max_range = if tier == 3 then TIER3_MAX_DIST_M elseif tier == 2 then TIER2_HEAR_DIST_M else TIER1_MAX_DIST_M
 
 	for _, cop in cops do
+		if sense_budget.remaining <= 0 then
+			break
+		end
 		if not cop.busy_with_player and not cop.busy_other and cop_to_suspect[cop.ped] == nil then
-			if not is_allied_to_cop(cop.ped, npc.ped) then
-				local d = dist_3d(cop.x, cop.y, cop.z, npc.x, npc.y, npc.z)
-				local detected = false
-				if tier == 3 then
-					detected = d <= TIER3_MAX_DIST_M and can_cop_see(cop, npc, d, TIER3_MAX_DIST_M)
-				elseif tier == 2 then
-					detected = can_cop_detect_tier2(cop, npc, d)
-				else
-					detected = d <= TIER1_MAX_DIST_M and can_cop_see(cop, npc, d, TIER1_MAX_DIST_M)
+			local d = dist_3d(cop.x, cop.y, cop.z, npc.x, npc.y, npc.z)
+			if d <= max_range then
+				local bonus = 0.0
+				local eligible_for_tier = true
+				if prefer_cruiser then
+					if cop.is_cruiser and cop.is_driver then
+						bonus = -1000.0
+					elseif npc.in_veh and npc.veh_speed >= TIER3_PED_STRIKE_MIN_SPEED_MPS then
+						-- For Tier 3 pursuit, only assign cruiser drivers when suspect is moving fast
+						eligible_for_tier = false
+					end
 				end
 
-				if detected then
-					local bonus = 0.0
-					if prefer_cruiser then
-						if cop.is_cruiser and cop.is_driver then
-							bonus = -1000.0
-						else
-							-- For Tier 3 pursuit, only assign cruiser drivers when suspect is moving fast
-							if npc.in_veh and npc.veh_speed >= TIER3_PED_STRIKE_MIN_SPEED_MPS then
-								bonus = 9999.0
-							end
-						end
+				if eligible_for_tier and not is_allied_to_cop(cop.ped, npc.ped) then
+					local detected = false
+					if tier == 3 then
+						detected = can_cop_see(cop, npc, d, TIER3_MAX_DIST_M, sense_budget)
+					elseif tier == 2 then
+						detected = can_cop_detect_tier2(cop, npc, d, sense_budget)
+					else
+						detected = can_cop_see(cop, npc, d, TIER1_MAX_DIST_M, sense_budget)
 					end
-					if bonus < 9000.0 then
+
+					if detected then
 						table.insert(scored, { cop = cop, dist = d, sort_key = d + bonus })
 					end
 				end
@@ -1313,12 +1564,29 @@ local function issue_cop_tier2_task(cop: CopInfo, assign: CopAssignment, suspect
 			assign.cruiser = cop.veh
 		end
 		if dist <= TIER2_DISMOUNT_DIST_M and not assign.dismounted then
-			if is_entity_alive(cop.veh) then
-				safe_call("TASK::TASK_EVERYONE_LEAVE_VEHICLE", "h,b->", cop.veh, false)
+			if cop.veh_speed < DISMOUNT_MAX_SPEED_MPS then
+				if is_entity_alive(cop.veh) then
+					safe_call("TASK::TASK_EVERYONE_LEAVE_VEHICLE", "h,b->", cop.veh, false)
+				end
+				assign.dismounted = true
+				assign.last_task_sec = elapsed_sec
+				return
+			else
+				-- Vehicle is moving >= 6.0 m/s: never bail out at speed; let driver approach/brake first.
+				if cop.is_driver and is_entity_alive(cop.veh) then
+					if cop.is_cruiser and not assign.enabled_siren then
+						safe_call("VEHICLE::SET_VEHICLE_SIREN", "h,b->", cop.veh, true)
+						safe_call("VEHICLE::_SET_VEHICLE_AI_CAN_USE_SIREN", "h,b->", cop.veh, true)
+						assign.enabled_siren = true
+					end
+					if is_ped_alive(cop.ped) and is_ped_alive(suspect.ped) then
+						safe_call("TASK::TASK_VEHICLE_CHASE", "h,h,i32->", cop.ped, suspect.ped, 0)
+						safe_call("TASK::SET_TASK_VEHICLE_CHASE_IDEAL_PURSUIT_DISTANCE", "h,f32->", cop.ped, TIER3_PURSUIT_DIST_M)
+					end
+				end
+				assign.last_task_sec = elapsed_sec
+				return
 			end
-			assign.dismounted = true
-			assign.last_task_sec = elapsed_sec
-			return
 		end
 	end
 
@@ -1354,13 +1622,14 @@ local function start_incident(
 	npc: NpcInfo,
 	tier: number,
 	reason: string,
-	cops: { CopInfo }
+	cops: { CopInfo },
+	sense_budget: SenseBudget
 ): boolean
 	if active_incident_count >= MAX_ACTIVE_INCIDENTS then
 		return false
 	end
 	local max_cops = if tier == 2 then TIER2_MAX_COPS elseif tier == 3 then 1 else TIER1_MAX_COPS
-	local chosen = find_available_cops(cops, npc, tier, max_cops, tier == 3)
+	local chosen = find_available_cops(cops, npc, tier, max_cops, tier == 3, sense_budget)
 	if #chosen == 0 then
 		return false
 	end
@@ -1381,6 +1650,7 @@ local function start_incident(
 		initial_dist = chosen[1].dist,
 		suspect_stopped_sec = 0.0,
 		cuffed = false,
+		allow_world_event = is_ib_unprovoked_aggressor(npc.ped),
 		cops = {},
 	}
 
@@ -1431,9 +1701,11 @@ local function update_active_incidents(
 	px: number,
 	py: number,
 	pz: number,
+	player_wanted: number,
 	cops: { CopInfo },
 	cops_by_ped: { [string]: CopInfo },
-	npcs_by_ped: { [string]: NpcInfo }
+	npcs_by_ped: { [string]: NpcInfo },
+	sense_budget: SenseBudget
 )
 	local to_release: { { suspect: string, reason: string } } = {}
 
@@ -1451,10 +1723,10 @@ local function update_active_incidents(
 
 			for cop_h, assign in inc.cops do
 				local cinfo = cops_by_ped[cop_h]
-				if cinfo == nil or cinfo.busy_with_player or not is_ped_alive(cop_h) then
+				if cinfo == nil or cinfo.busy_with_player or player_wanted > 0 or not is_ped_alive(cop_h) then
 					table.insert(stale_cops, {
 						cop = cop_h,
-						busy_with_player = cinfo ~= nil and cinfo.busy_with_player == true,
+						busy_with_player = (player_wanted > 0) or (cinfo ~= nil and cinfo.busy_with_player == true),
 					})
 				else
 					active_cop_count += 1
@@ -1588,9 +1860,9 @@ local function update_active_incidents(
 				end
 
 				if inc.tier == 2 then
-					-- Pull up to TIER2_MAX_COPS if additional idle cops arrive
-					if active_cop_count < TIER2_MAX_COPS then
-						local extras = find_available_cops(cops, npc, 2, TIER2_MAX_COPS - active_cop_count, false)
+					-- Pull up to TIER2_MAX_COPS if additional idle cops arrive (never while player is wanted)
+					if player_wanted <= 0 and active_cop_count < TIER2_MAX_COPS then
+						local extras = find_available_cops(cops, npc, 2, TIER2_MAX_COPS - active_cop_count, false, sense_budget)
 						for _, ex in extras do
 							local assign: CopAssignment = {
 								last_task_sec = -999.0,
@@ -1628,7 +1900,7 @@ local function update_active_incidents(
 							assign.last_task_sec = -999.0
 							local cinfo = cops_by_ped[cop_h]
 							if cinfo ~= nil then
-								if cinfo.in_veh and cinfo.veh ~= nil and not assign.dismounted then
+								if cinfo.in_veh and cinfo.veh ~= nil and not assign.dismounted and cinfo.veh_speed < DISMOUNT_MAX_SPEED_MPS then
 									if is_entity_alive(cinfo.veh) then
 										safe_call("TASK::TASK_EVERYONE_LEAVE_VEHICLE", "h,b->", cinfo.veh, false)
 									end
@@ -1659,26 +1931,56 @@ local function update_active_incidents(
 	end
 
 	for _, item in to_release do
-		release_incident(item.suspect, item.reason, true)
+		release_incident(item.suspect, item.reason, true, player_wanted > 0)
 	end
 end
 
 -- ============================================================================
 -- Tier 0: Equal Gaze & Scrutiny (Idle On-Foot Cops Watch Suspicious NPCs)
 -- ============================================================================
-local function run_tier0_gaze(cops: { CopInfo }, npcs: { NpcInfo })
-	for _, cop in cops do
+local function run_tier0_gaze(cops: { CopInfo }, npcs: { NpcInfo }, sense_budget: SenseBudget)
+	if #cops == 0 or sense_budget.remaining <= 0 then
+		return
+	end
+
+	-- Pre-filter suspicious NPCs once to avoid nested O(cops * npcs) work on calm streets
+	local suspicious_npcs: { NpcInfo } = {}
+	for _, npc in npcs do
+		if not npc.cuffed and (npc.armed_any or npc.in_melee or npc.in_combat or npc.fleeing or npc.responding_threat) then
+			table.insert(suspicious_npcs, npc)
+		end
+	end
+	if #suspicious_npcs == 0 then
+		return
+	end
+
+	local cop_count = #cops
+	local evaluated_cops = 0
+	local start_idx = ((tier0_cop_cursor - 1) % cop_count) + 1
+	local last_idx = start_idx
+
+	for step = 0, cop_count - 1 do
+		if evaluated_cops >= MAX_TIER0_COPS_PER_SCAN or sense_budget.remaining <= 0 then
+			break
+		end
+		local idx = ((start_idx - 1 + step) % cop_count) + 1
+		last_idx = idx
+		local cop = cops[idx]
 		if not cop.in_veh and not cop.busy_with_player and not cop.busy_other and cop_to_suspect[cop.ped] == nil then
 			local ready_at = gaze_cooldowns[cop.ped]
 			if ready_at == nil or elapsed_sec >= ready_at then
+				evaluated_cops += 1
 				local best_npc: NpcInfo? = nil
 				local best_dist = TIER0_MAX_DIST_M + 1.0
 
-				for _, npc in npcs do
-					local suspicious = npc.armed_any or npc.in_melee or npc.in_combat or npc.fleeing or npc.responding_threat
-					if suspicious and not npc.cuffed and not is_allied_to_cop(cop.ped, npc.ped) then
-						local d = dist_3d(cop.x, cop.y, cop.z, npc.x, npc.y, npc.z)
-						if d < best_dist and can_cop_see(cop, npc, d, TIER0_MAX_DIST_M) then
+				for _, npc in suspicious_npcs do
+					if sense_budget.remaining <= 0 then
+						break
+					end
+					local d = dist_3d(cop.x, cop.y, cop.z, npc.x, npc.y, npc.z)
+					-- Check distance BEFORE relationship or LOS native calls
+					if d < best_dist and d <= TIER0_MAX_DIST_M then
+						if not is_allied_to_cop(cop.ped, npc.ped) and can_cop_see(cop, npc, d, TIER0_MAX_DIST_M, sense_budget) then
 							best_dist = d
 							best_npc = npc
 						end
@@ -1695,6 +1997,8 @@ local function run_tier0_gaze(cops: { CopInfo }, npcs: { NpcInfo })
 			end
 		end
 	end
+
+	tier0_cop_cursor = (last_idx % cop_count) + 1
 end
 
 -- ============================================================================
@@ -1745,10 +2049,12 @@ local function scan_world(player_ped: string)
 		end
 	end
 
+	local sense_budget: SenseBudget = { remaining = MAX_LOS_CHECKS_PER_SCAN }
+
 	local cops, cops_by_ped = collect_cops(px :: number, py :: number, pz :: number, player_ped, partner_ped, player_wanted)
 	if #cops == 0 then
 		if active_incident_count > 0 then
-			update_active_incidents(px :: number, py :: number, pz :: number, cops, cops_by_ped, {})
+			update_active_incidents(px :: number, py :: number, pz :: number, player_wanted, cops, cops_by_ped, {}, sense_budget)
 		end
 		return
 	end
@@ -1763,7 +2069,17 @@ local function scan_world(player_ped: string)
 
 	-- 1. Maintain & escalate/release active incidents first
 	if active_incident_count > 0 then
-		update_active_incidents(px :: number, py :: number, pz :: number, cops, cops_by_ped, npcs_by_ped)
+		update_active_incidents(px :: number, py :: number, pz :: number, player_wanted, cops, cops_by_ped, npcs_by_ped, sense_budget)
+	end
+
+	-- While player is wanted (>0 stars), yield all cops to vanilla law pursuit (no new incidents or Tier 0 gaze).
+	if player_wanted > 0 then
+		return
+	end
+
+	-- Prevent cop false aggro onto the innocent defending player when an unprovoked aggressor is active.
+	if has_any_ib_aggressor() then
+		defuse_cop_false_aggro_against_clean_player(cops, player_ped)
 	end
 
 	-- 2. Classify new offending ambient NPCs (Tier 3 / Tier 2 / Tier 1)
@@ -1776,7 +2092,16 @@ local function scan_world(player_ped: string)
 			if active_incidents[npc.ped] == nil then
 				local cd = suspect_cooldowns[npc.ped]
 				if cd == nil or elapsed_sec >= cd then
-					local tier, reason, prio = classify_offense(npc, tier3_drivers[npc.ped], player_attackers[npc.ped] == true, player_ped)
+					local is_unprovoked = is_ib_unprovoked_aggressor(npc.ped)
+					local is_provoked = is_ib_provoked_ped(npc.ped)
+					local tier, reason, prio = classify_offense(
+						npc,
+						tier3_drivers[npc.ped],
+						player_attackers[npc.ped] == true,
+						player_ped,
+						is_unprovoked,
+						is_provoked
+					)
 					if tier > 0 then
 						table.insert(candidates, {
 							npc = npc,
@@ -1797,10 +2122,10 @@ local function scan_world(player_ped: string)
 		end)
 
 		for _, cand in candidates do
-			if active_incident_count >= MAX_ACTIVE_INCIDENTS then
+			if active_incident_count >= MAX_ACTIVE_INCIDENTS or sense_budget.remaining <= 0 then
 				break
 			end
-			start_incident(cand.npc, cand.tier, cand.reason, cops)
+			start_incident(cand.npc, cand.tier, cand.reason, cops, sense_budget)
 		end
 	else
 		-- Still keep rolling vehicle samples fresh even when at max incidents
@@ -1809,22 +2134,33 @@ local function scan_world(player_ped: string)
 
 	-- 3. Tier 0 equal gaze & scrutiny for remaining idle on-foot cops
 	if #npcs > 0 then
-		run_tier0_gaze(cops, npcs)
+		run_tier0_gaze(cops, npcs, sense_budget)
 	end
 end
 
 local function tick(dt: number)
 	local step_dt = if is_finite_number(dt) and dt > 0.0 then math.min(dt, 0.25) else (1.0 / 60.0)
-	elapsed_sec += step_dt
 
-	-- 1. Strict safety gates FIRST: loading screen, player switch, cutscene, story mission / mission inventory
+	-- 1. Strict safety gates FIRST: loading screen (before pause so Load Game tears down cleanly),
+	--    Pause Menu / Photo Mode (freezes elapsed_sec & all timers), player switch, cutscene, story mission.
 	local ok_load, loading = safe_call("DLC::GET_IS_LOADING_SCREEN_ACTIVE", "->b")
 	if not ok_load or loading == true then
 		teardown_all("loading", false, false)
+		contractor_crew = {}
+		contractor_guests = {}
+		contractor_mark = nil
 		tracked_player_ped = nil
 		next_scan_sec = 0.0
 		return
 	end
+
+	-- Pause Menu / Photo Mode gate: freeze elapsed_sec, ib_updated_sec, and timers while paused.
+	local ok_pf, pause_flags = safe_call("MISC::_GET_PAUSE_STATE_FLAGS", "->u32")
+	if ok_pf and is_finite_number(pause_flags) and math.floor(pause_flags :: number) ~= 0 then
+		return
+	end
+
+	elapsed_sec += step_dt
 
 	local ok_sw, switching = safe_call("STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS", "->b")
 	if ok_sw and switching == true then
@@ -1869,6 +2205,12 @@ local function tick(dt: number)
 	end
 
 	local ped_h = player_ped :: string
+	local ok_arr, arrested = safe_call("PLAYER::IS_PLAYER_BEING_ARRESTED", "h,b->b", ped_h, true)
+	if ok_arr and arrested == true then
+		teardown_all("player_arrested", true, true)
+		return
+	end
+
 	if tracked_player_ped ~= ped_h then
 		if tracked_player_ped ~= nil then
 			teardown_all("protagonist_changed", true, true)
@@ -1897,6 +2239,117 @@ log_info(
 		INCIDENT_TIMEOUT_SEC
 	)
 )
+
+if vise and vise.events and vise.events.on then
+	pcall(vise.events.on, "innocent_bystander:state", function(payload: any)
+		if type(payload) ~= "table" then
+			return
+		end
+		ib_clean_victim = payload.clean_victim == true
+		ib_hard_offense = payload.hard_offense == true
+		ib_updated_sec = elapsed_sec
+
+		local next_agg: { [string]: boolean } = {}
+		if type(payload.aggressors) == "table" then
+			for _, hex in payload.aggressors do
+				local h = hex32_to_handle(hex)
+				if h ~= nil then
+					next_agg[h] = true
+				end
+			end
+		end
+		ib_aggressors = next_agg
+
+		local next_prov: { [string]: boolean } = {}
+		if type(payload.provoked) == "table" then
+			for _, hex in payload.provoked do
+				local h = hex32_to_handle(hex)
+				if h ~= nil then
+					next_prov[h] = true
+				end
+			end
+		end
+		ib_provoked = next_prov
+	end)
+
+	pcall(vise.events.on, "good_samaritans:defenders", function(payload: any)
+		if type(payload) ~= "table" then
+			return
+		end
+		gs_defenders_updated_sec = elapsed_sec
+		local next_def: { [string]: boolean } = {}
+		if type(payload.defenders) == "table" then
+			for _, hex in payload.defenders do
+				local h = hex32_to_handle(hex)
+				if h ~= nil then
+					next_def[h] = true
+				end
+			end
+		end
+		gs_defenders = next_def
+	end)
+
+	local function parse_contractor_list(payload: any): { [string]: boolean }
+		local next_set: { [string]: boolean } = {}
+		if type(payload) ~= "table" then
+			return next_set
+		end
+		if payload.active == false or payload.clear == true then
+			return next_set
+		end
+		local list = payload.peds or payload.crew or payload.targets or payload.guests
+		if type(list) ~= "table" then
+			list = payload -- Real Contractor emits a plain array of 32-char hex handle strings (or {} to clear)
+		end
+		for _, ent in list do
+			if is_valid_handle(ent) then
+				next_set[ent :: string] = true
+			else
+				local h = hex32_to_handle(ent)
+				if h ~= nil then
+					next_set[h] = true
+				end
+			end
+		end
+		return next_set
+	end
+
+	pcall(vise.events.on, "contractor_crew", function(payload: any)
+		contractor_crew = parse_contractor_list(payload)
+	end)
+	pcall(vise.events.on, "contractor_ours", function(payload: any)
+		if type(payload) == "string" then
+			local h = if is_valid_handle(payload) then payload else hex32_to_handle(payload)
+			if h ~= nil then
+				contractor_crew[h] = true
+			end
+		end
+	end)
+	pcall(vise.events.on, "contractor_guests", function(payload: any)
+		contractor_guests = parse_contractor_list(payload)
+	end)
+	pcall(vise.events.on, "contractor_mark", function(payload: any)
+		-- Real Contractor emits a raw 32-char hex string (or "" to clear); also accept table { mark = ... }
+		if type(payload) == "string" then
+			contractor_mark = if is_valid_handle(payload) then payload else hex32_to_handle(payload)
+			return
+		end
+		if type(payload) == "table" then
+			if payload.active == false or payload.clear == true then
+				contractor_mark = nil
+				return
+			end
+			local single = payload.mark or payload.ped or payload.target
+			if type(single) == "string" then
+				contractor_mark = if is_valid_handle(single) then single else hex32_to_handle(single)
+			else
+				contractor_mark = nil
+			end
+			return
+		end
+		contractor_mark = nil
+	end)
+end
 
 vise.on_tick(function(dt: number)
 	local ok, err = pcall(tick, dt)

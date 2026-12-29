@@ -1,4 +1,4 @@
-// CustomRadio.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (Wishlist #23, v3.0.0)
+// CustomRadio.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (Wishlist #23, v3.3.0)
 //
 // Seamless, real-time-safe multi-station custom radio song injector for GTA VI (1.0.2.1):
 //   - Drop audio files (.mp3, .wav, .flac, .m4a, .aac, .wma, .ogg, .opus) into per-station
@@ -73,6 +73,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <random>
 #include <span>
 #include <share.h>
 #include <string>
@@ -86,12 +87,13 @@ namespace {
 using namespace custom_radio;
 
 constexpr const char* kPluginName    = "CustomRadio";
-constexpr const char* kPluginVersion = "3.0.0";
+constexpr const char* kPluginVersion = "3.3.0";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 // Verified GTA VI 1.0.2.1 (game_scarlett_master.exe) PE identity.
 constexpr uint32_t kExpectedCoffTimestamp = 0x6AF783D4u;
 constexpr uint64_t kExpectedImageSize     = 184995840ull; // 0x0B06D000
+constexpr uint64_t kMaxExpectedImageSize  = kExpectedImageSize + (16ull << 20); // allow native-PC appended sections (.pcdata/.pctext)
 
 // Verified hook RVAs (1.0.2.1).
 constexpr uint64_t kRvaWavePlayerGenerate        = 0x00034EB0ull; // uint8_t(void* wavePlayer)
@@ -201,6 +203,17 @@ constexpr std::array<uint8_t, 16> kSigAudioLock = {
     0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53,
     0x48, 0x83, 0xEC, 0x28, 0x8B, 0x69, 0x1C, 0x48
 };
+// Unpatched body of sysCriticalSectionToken::Lock at 0x4B40 + 0x10 (verified against 1.0.2.1):
+// On Tequila Native (LARP_TTAS_SPINFIX), tequila_pc::engine::spins can detour bytes 0..13 of 0x4B40
+// before CustomRadio initializes; we ONLY call 0x4B40 (never hook it), so verifying a valid
+// detour opcode at +0x00 paired with the exact 32-byte body at +0x10 stays 100% fail-closed.
+constexpr uint64_t kRvaAudioLockBody = kRvaAudioLock + 0x10ull;
+constexpr std::array<uint8_t, 32> kSigAudioLockBody = {
+    0x8B, 0x19, 0x65, 0x48, 0x8B, 0x04, 0x25, 0x58,
+    0x00, 0x00, 0x00, 0x48, 0x89, 0xCE, 0x48, 0x8B,
+    0x00, 0x8B, 0xB8, 0x54, 0x14, 0x00, 0x00, 0x83,
+    0xFF, 0xFF, 0x0F, 0x84, 0x83, 0x00, 0x00, 0x00
+};
 constexpr std::array<uint8_t, 16> kSigAudioUnlock = {
     0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10, 0x75, 0x2A,
     0x49, 0xB8, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF
@@ -268,6 +281,7 @@ Track3GetDuckingDbFn  g_orig_dj_duck     = nullptr;
 constexpr RadioTrackMixParams kNeutralRadioTrackMixParams = make_neutral_radio_track_mix_params();
 
 std::atomic<bool>     g_shutting_down{false};
+std::atomic<bool>     g_audio_suppressed{false}; // true during cutscene, loading, player switch, pause, or not playing
 std::atomic<uint32_t> g_hook_in_flight{0u};
 std::atomic<uint32_t> g_tick_in_flight{0u};
 
@@ -309,9 +323,9 @@ struct Config {
     std::atomic<int>   toggle_vk{0};
     std::atomic<int>   reload_vk{0};
     std::atomic<int>   next_track_vk{0};
-    std::atomic<int>   mix_mode{static_cast<int>(MixMode::Weighted)};
+    std::atomic<int>   mix_mode{static_cast<int>(MixMode::Proportional)};
     std::atomic<float> custom_track_chance{0.50f};
-    std::atomic<int>   vanilla_track_estimate{35};
+    std::atomic<int>   vanilla_track_estimate{0};
     std::atomic<bool>  shuffle{true};
     std::atomic<float> master_gain_db{-3.0f};
     std::atomic<bool>  compensate_headroom{true};
@@ -384,20 +398,26 @@ std::atomic<float>    g_debug_last_headroom_db{0.0f};
 
 // ---- Script-thread-only radio library, broadcast clocks & multi-slot control state ------------
 
-constexpr uint64_t kSoundIdGraceMs     = 2500u; // Grace across vanilla track-to-track gaps
-constexpr uint64_t kWarmRetainMs       = 4500u; // Keep stream warm across gas-station repairs / brief exits / retunes
-constexpr uint64_t kWarmInstantDriftMs = 600u;  // Instant in-buffer resume threshold without re-seeking
+constexpr uint64_t kSoundIdGraceMs        = 2500u; // Grace across vanilla track-to-track gaps
+constexpr uint64_t kWarmRetainMs          = 4500u; // Keep stream warm across gas-station repairs / brief exits / retunes
+constexpr uint64_t kWarmInstantDriftMs    = kWarmRetainMs; // Full warm-retention window via O(1) buffer skip or in-place seek
+constexpr uint64_t kWorldAttachDebounceMs = 250u;  // Debounce passing NPC traffic flickering at audible range edge
+constexpr uint64_t kWorldReopenCooldownMs = 8000u; // Cooldown between cold reopens on the same non-player world station
 
 struct StationBank {
     std::string             slug;
     std::string             display_name;
-    uint32_t                primary_hash          = 0u;
-    uint32_t                secondary_hash        = 0u;
-    bool                    is_custom_only        = false;
-    bool                    last_observed_is_music = true;
-    bool                    was_audible_vanilla   = false;
-    uint32_t                last_track_sound_hash = 0u;
-    uint32_t                last_track_text_id    = 0u;
+    uint32_t                primary_hash           = 0u;
+    uint32_t                secondary_hash         = 0u;
+    uint32_t                vanilla_track_count    = 0u;
+    bool                    is_custom_only         = false;
+    bool                    last_observed_is_music = false;
+    bool                    last_observed_muted    = false;
+    bool                    was_audible_vanilla    = false;
+    uint32_t                last_track_sound_hash  = 0u;
+    uint32_t                last_track_text_id     = 0u;
+    uint64_t                world_audible_since_ms = 0u;
+    uint64_t                last_world_release_ms  = 0u;
     std::vector<TrackEntry> tracks;
     PlaylistSelector        selector;
     StationBroadcastClock   clock;
@@ -463,6 +483,7 @@ uint64_t g_radio_clock_ms            = 0u;
 uint64_t g_last_clock_wall_ms        = 0u;
 uint64_t g_last_bg_clock_sync_ms     = 0u;
 bool     g_clocks_preseeded          = false;
+bool     g_was_audio_suppressed      = false;
 uint64_t g_custom_tracks_started     = 0u;
 uint64_t g_last_summary_ms           = 0u;
 uint64_t g_last_sum_frames           = 0u;
@@ -638,10 +659,49 @@ bool verify_signature(const char* label, uint64_t rva, const std::array<uint8_t,
     }
     const auto* actual = reinterpret_cast<const uint8_t*>(addr);
     if (std::memcmp(actual, expected.data(), N) != 0) {
-        log_line(VISE_LOG_WARN, true, "signature mismatch at %s (0x%llX) — staying inert", label, rva);
+        log_line(VISE_LOG_WARN, true,
+                 "signature mismatch at %s (0x%llX, got %02X %02X %02X %02X %02X %02X) — staying inert",
+                 label, rva,
+                 N > 0 ? actual[0] : 0u, N > 1 ? actual[1] : 0u, N > 2 ? actual[2] : 0u,
+                 N > 3 ? actual[3] : 0u, N > 4 ? actual[4] : 0u, N > 5 ? actual[5] : 0u);
         return false;
     }
     return true;
+}
+
+bool verify_audio_lock_signature()
+{
+    if (kRvaAudioLock >= g_image_size || (g_image_size - kRvaAudioLock) < (0x10u + kSigAudioLockBody.size())) {
+        log_line(VISE_LOG_WARN, true, "signature AudioScriptLock (0x%llX) out of image range — staying inert", kRvaAudioLock);
+        return false;
+    }
+    const uint64_t addr = g_image_base + kRvaAudioLock;
+    if (!is_readable_range(addr, 0x10u + kSigAudioLockBody.size())) {
+        log_line(VISE_LOG_WARN, true, "signature AudioScriptLock (0x%llX) unreadable — staying inert", kRvaAudioLock);
+        return false;
+    }
+    const auto* actual = reinterpret_cast<const uint8_t*>(addr);
+    if (std::memcmp(actual, kSigAudioLock.data(), kSigAudioLock.size()) == 0) {
+        return true;
+    }
+    // Accept a runner-installed detour at 0x4B40 (e.g. Tequila Native LARP_TTAS_SPINFIX) ONLY when
+    // byte 0..1 is an x64 unconditional jump/trampoline AND bytes +0x10..+0x2F match 1.0.2.1 verbatim.
+    const bool is_detour =
+        actual[0] == 0xE9u ||
+        (actual[0] == 0xFFu && actual[1] == 0x25u) ||
+        (actual[0] == 0x48u && actual[1] == 0xB8u) ||
+        (actual[0] == 0x49u && actual[1] == 0xBBu);
+    const bool body_ok = (std::memcmp(actual + 0x10u, kSigAudioLockBody.data(), kSigAudioLockBody.size()) == 0);
+    if (is_detour && body_ok) {
+        log_line(VISE_LOG_INFO, false,
+                 "AudioScriptLock (0x%llX) has runner detour (%02X %02X) with verified 1.0.2.1 body — calling through detour",
+                 kRvaAudioLock, actual[0], actual[1]);
+        return true;
+    }
+    log_line(VISE_LOG_WARN, true,
+             "signature mismatch at AudioScriptLock (0x%llX, got %02X %02X %02X %02X %02X %02X, body_ok=%d) — staying inert",
+             kRvaAudioLock, actual[0], actual[1], actual[2], actual[3], actual[4], actual[5], body_ok ? 1 : 0);
+    return false;
 }
 
 bool verify_vtable_slots()
@@ -770,7 +830,7 @@ void load_config(const std::wstring& ini_path)
         } else if (key == "CUSTOMTRACKCHANCE") {
             g_cfg.custom_track_chance.store(parse_float_clamped(val, 0.50f, 0.0f, 1.0f), std::memory_order_relaxed);
         } else if (key == "VANILLATRACKESTIMATE") {
-            g_cfg.vanilla_track_estimate.store(parse_int_clamped(val, 35, 1, 200), std::memory_order_relaxed);
+            g_cfg.vanilla_track_estimate.store(parse_int_clamped(val, 0, 0, 200), std::memory_order_relaxed);
         } else if (key == "SHUFFLE") {
             g_cfg.shuffle.store(parse_bool(val, true), std::memory_order_relaxed);
         } else if (key == "MASTERGAINDB") {
@@ -794,10 +854,11 @@ void load_config(const std::wstring& ini_path)
     std::fclose(f);
 
     log_line(VISE_LOG_INFO, true,
-             "config loaded: enabled=%d mix_mode=%d chance=%.2f shuffle=%d gain=%.1fdB comp_headroom=%d fade=%dms hud=%d custom_host=%s toggle_vk=0x%02X debug=%d",
+             "config loaded: enabled=%d mix_mode=%d chance=%.2f vanilla_est=%d shuffle=%d gain=%.1fdB comp_headroom=%d fade=%dms hud=%d custom_host=%s toggle_vk=0x%02X debug=%d",
              g_cfg.enabled.load() ? 1 : 0,
              g_cfg.mix_mode.load(),
              g_cfg.custom_track_chance.load(),
+             g_cfg.vanilla_track_estimate.load(),
              g_cfg.shuffle.load() ? 1 : 0,
              g_cfg.master_gain_db.load(),
              g_cfg.compensate_headroom.load() ? 1 : 0,
@@ -964,7 +1025,23 @@ void scan_library()
     HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
     if (hFind == INVALID_HANDLE_VALUE) return;
 
-    const uint64_t seed_base = GetTickCount64() ^ 0x517CC1B727220A95ull;
+    auto make_runtime_entropy_seed = []() noexcept -> uint64_t {
+        uint64_t s = GetTickCount64();
+        LARGE_INTEGER qpc{};
+        QueryPerformanceCounter(&qpc);
+        s = splitmix64(s ^ static_cast<uint64_t>(qpc.QuadPart));
+        s = splitmix64(s ^ (static_cast<uint64_t>(GetCurrentProcessId()) << 32) ^
+                       static_cast<uint64_t>(GetCurrentThreadId()));
+        try {
+            std::random_device rd;
+            const uint64_t r = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+            s = splitmix64(s ^ r);
+        } catch (...) {
+        }
+        return s ? s : 0x517CC1B727220A95ull;
+    };
+    const uint64_t seed_base = make_runtime_entropy_seed();
+    g_mix_rng = PlaylistSelector(splitmix64(seed_base ^ 0xA5A5F0F012345678ull));
     std::vector<TrackEntry> custom_station_tracks;
 
     do {
@@ -1003,11 +1080,12 @@ void scan_library()
         StationBank bank{};
         bank.slug           = st_def ? std::string(st_def->canonical_slug) : slug_norm;
         bank.display_name   = display;
-        bank.primary_hash   = hashes[0];
-        bank.secondary_hash = (hashes.size() > 1u) ? hashes[1] : 0u;
-        bank.is_custom_only = false;
-        bank.tracks         = std::move(tracks);
-        bank.selector       = PlaylistSelector(seed_base ^ (static_cast<uint64_t>(hashes[0]) << 17));
+        bank.primary_hash        = hashes[0];
+        bank.secondary_hash      = (hashes.size() > 1u) ? hashes[1] : 0u;
+        bank.vanilla_track_count = st_def ? st_def->vanilla_track_count : 0u;
+        bank.is_custom_only      = false;
+        bank.tracks              = std::move(tracks);
+        bank.selector            = PlaylistSelector(splitmix64(seed_base ^ (static_cast<uint64_t>(hashes[0]) << 17)));
         bank.selector.reset(bank.tracks.size());
 
         g_total_custom_tracks += bank.tracks.size();
@@ -1128,10 +1206,13 @@ void reset_all_station_clocks()
 {
     for (auto& bank : g_station_banks) {
         bank.clock.reset();
-        bank.last_observed_is_music = true;
+        bank.last_observed_is_music = false;
+        bank.last_observed_muted    = false;
         bank.was_audible_vanilla    = false;
         bank.last_track_sound_hash  = 0u;
         bank.last_track_text_id     = 0u;
+        bank.world_audible_since_ms = 0u;
+        bank.last_world_release_ms  = 0u;
     }
     g_clocks_preseeded = false;
 }
@@ -1243,15 +1324,20 @@ bool is_always_custom_station(const StationBank& bank)
 
 bool should_inject_custom_track(const StationBank& bank)
 {
-    if (bank.tracks.empty()) return false;
+    size_t healthy_count = 0u;
+    for (const auto& t : bank.tracks) {
+        if (!t.failed) ++healthy_count;
+    }
+    if (healthy_count == 0u) return false;
     if (is_always_custom_station(bank)) return true;
 
     const auto mode = static_cast<MixMode>(g_cfg.mix_mode.load(std::memory_order_relaxed));
     double prob = 0.5;
     if (mode == MixMode::Proportional) {
-        const double c = static_cast<double>(bank.tracks.size());
-        const double v = static_cast<double>(std::max(1, g_cfg.vanilla_track_estimate.load(std::memory_order_relaxed)));
-        prob = c / (c + v);
+        prob = compute_proportional_custom_prob(
+            healthy_count,
+            bank.vanilla_track_count,
+            g_cfg.vanilla_track_estimate.load(std::memory_order_relaxed));
     } else {
         prob = static_cast<double>(std::clamp(g_cfg.custom_track_chance.load(std::memory_order_relaxed), 0.0f, 1.0f));
     }
@@ -1274,11 +1360,6 @@ bool is_bank_actively_streaming(size_t bank_idx) noexcept
 {
     const size_t s = find_slot_by_bank(bank_idx);
     return s < kMaxActiveStreams && !g_ctrl_slots[s].is_warm_retained;
-}
-
-bool is_bank_warm_or_active(size_t bank_idx) noexcept
-{
-    return find_slot_by_bank(bank_idx) < kMaxActiveStreams;
 }
 
 bool has_any_allocated_slot() noexcept
@@ -1305,10 +1386,29 @@ void publish_bank_hud_state(size_t bank_idx)
 
     const TrackEntry& tr = bank.tracks[bs.active_track_idx];
     const bool replace_dj     = g_cfg.replace_dj_chatter.load(std::memory_order_relaxed);
-    const bool slot_active    = is_bank_actively_streaming(bank_idx);
-    const bool slot_warm      = is_bank_warm_or_active(bank_idx);
+    const size_t slot_idx     = find_slot_by_bank(bank_idx);
+    const bool slot_active    = (slot_idx < kMaxActiveStreams) && !g_ctrl_slots[slot_idx].is_warm_retained;
+    const bool slot_warm      = (slot_idx < kMaxActiveStreams) && g_ctrl_slots[slot_idx].is_warm_retained;
+    const bool slot_is_player = (slot_idx < kMaxActiveStreams) && g_ctrl_slots[slot_idx].is_player_priority;
+    const bool suppressed     = g_audio_suppressed.load(std::memory_order_relaxed);
+
+    // Clear stale custom HUD + preduck whenever the station is playing vanilla audio or in DJ chatter
+    // without an active custom stream (prevents wrong-title HUD flashes when tuning in during DJ talk).
+    if (!slot_active &&
+        (bank.was_audible_vanilla || (!bank.is_custom_only && !replace_dj && !bank.last_observed_is_music))) {
+        g_hud_pool.set_station_vanilla(bank_idx, [](uint32_t h) { clear_vise_text_label(h); });
+        g_preduck_table.disarm_station(bank.primary_hash);
+        if (bank.secondary_hash != 0u) g_preduck_table.disarm_station(bank.secondary_hash);
+        return;
+    }
+
     const bool force_override = slot_active || bank.is_custom_only || replace_dj;
-    const bool preduck_elig   = slot_warm || bank.is_custom_only || replace_dj || bank.last_observed_is_music;
+    // Strict narrow preduck eligibility: ONLY when unpaused/uncutscene/unmuted AND the station
+    // actually owns an active playing custom track (or a warm-retained player track ready to resume).
+    // Inactive background stations NEVER stay preduck_eligible.
+    const bool preduck_elig = !suppressed && !bank.last_observed_muted &&
+                              (slot_active || (slot_warm && slot_is_player &&
+                                               (bank.is_custom_only || replace_dj || bank.last_observed_is_music)));
 
     if (!preduck_elig) {
         g_preduck_table.disarm_station(bank.primary_hash);
@@ -1395,7 +1495,10 @@ void stop_all_stream_slots(bool allow_natives = true)
 
 void warm_retain_all_slots_for_cutscene(uint64_t now_ms)
 {
+    g_audio_suppressed.store(true, std::memory_order_release);
+    g_was_audio_suppressed = true;
     g_preduck_table.clear_all();
+    g_hud_pool.clear_all_preduck_eligible();
     for (size_t s = 0; s < kMaxActiveStreams; ++s) {
         auto& ctrl  = g_ctrl_slots[s];
         auto& audio = g_audio_slots[s];
@@ -1404,6 +1507,7 @@ void warm_retain_all_slots_for_cutscene(uint64_t now_ms)
         // Silence audio output cleanly during cutscenes (so zero custom music bleeds over dialogue),
         // while keeping the decoded buffer warm up to kWarmRetainMs for instant post-vignette resume.
         audio.state.store(static_cast<uint8_t>(StreamSlotState::Inactive), std::memory_order_release);
+        audio.sound_id.store(0xFFFFu, std::memory_order_release);
         if (!ctrl.is_warm_retained) {
             ctrl.is_warm_retained = true;
             ctrl.warm_since_ms    = now_ms;
@@ -1507,7 +1611,7 @@ bool start_custom_track_in_slot(size_t s,
     }
     publish_bank_hud_state(bank_idx);
 
-    g_streamer.request_track(s, tr.full_path, gen, effective_seek_ms);
+    g_streamer.request_track(s, tr.full_path, gen, effective_seek_ms, is_player_priority);
     ++g_custom_tracks_started;
     if (!is_player_priority) {
         g_world_streams_started.fetch_add(1u, std::memory_order_relaxed);
@@ -1686,7 +1790,9 @@ WorldRadioProbe probe_all_world_stations(const vise::NativeHandle* outside_veh_f
             (void)safe_read_pod(st_addr + kOffStationMutedFlag, muted);
             snap.stream_slot_idx = stream_slot;
             snap.muted_byte      = muted;
-            snap.is_audible      = (stream_slot != -1 && muted == 0u) || snap.is_player_slot;
+            // Require actual active engine stream slot (stream_slot != -1) and unmuted state:
+            // never force outside_veh audible when out of range (stream_slot == -1)!
+            snap.is_audible      = (stream_slot != -1 && muted == 0u);
 
             if (track && is_canonical_user_addr(reinterpret_cast<uint64_t>(track), 0x310u)) {
                 snap.has_track = true;
@@ -1883,10 +1989,13 @@ uint8_t __fastcall detour_generate_frame(void* wp)
         }
 
         // 2. Sample-0 audio-thread Pre-Duck Table (before script tick promotes a newly streaming sound_id).
-        if (g_preduck_table.has_any()) {
+        if (!g_audio_suppressed.load(std::memory_order_acquire) && g_preduck_table.has_any()) {
             uint32_t mix_frame = 0u;
             const bool has_mix_frame = read_audio_mix_frame(mix_frame);
-            if (g_preduck_table.should_preduck(sound_id, mix_frame, has_mix_frame)) {
+            uint32_t armed_st_hash = 0u;
+            if (g_preduck_table.should_preduck_station(sound_id, mix_frame, has_mix_frame, armed_st_hash) &&
+                armed_st_hash != 0u &&
+                g_hud_pool.is_station_preduck_eligible(armed_st_hash)) {
                 uint16_t num_ch = 0u;
                 float* buf_base = nullptr;
                 float* ch0 = nullptr;
@@ -2060,6 +2169,7 @@ void __fastcall detour_apply_transition_mix(void* radio_track, const RadioTrackM
     if (!orig_fn) return;
 
     if (!g_shutting_down.load(std::memory_order_acquire) &&
+        !g_audio_suppressed.load(std::memory_order_acquire) &&
         radio_track && mix_params &&
         g_cfg.enabled.load(std::memory_order_relaxed)) {
         const uint64_t tr_addr = reinterpret_cast<uint64_t>(radio_track);
@@ -2074,19 +2184,30 @@ void __fastcall detour_apply_transition_mix(void* radio_track, const RadioTrackM
                 return;
             }
 
-            // Sample-0 Pre-Duck arming on the audio thread BEFORE GenerateFrame emits a single sample!
+            // Sample-0 Pre-Duck arming ONLY for actively streaming, unmuted stations that have
+            // an active/warm custom track eligible for pre-ducking (NEVER during silence/cutscenes/DJ).
             void* station = nullptr;
             uint32_t st_hash = 0u;
             if (safe_read_pod(reinterpret_cast<uint64_t>(sync_obj) + kOffTrackSyncStationPtr, station) &&
-                read_station_hash_from_station(station, st_hash) &&
-                g_hud_pool.is_station_preduck_eligible(st_hash)) {
-                uint32_t mix_frame = 0u;
-                const bool has_mix_frame = read_audio_mix_frame(mix_frame);
-                g_preduck_table.arm(sid, st_hash, mix_frame, has_mix_frame);
-                g_preduck_arms.fetch_add(1u, std::memory_order_relaxed);
-                g_mix_overrides_applied.fetch_add(1u, std::memory_order_relaxed);
-                orig_fn(radio_track, &kNeutralRadioTrackMixParams);
-                return;
+                station &&
+                is_canonical_user_addr(reinterpret_cast<uint64_t>(station), 0x660u)) {
+                const uint64_t st_addr = reinterpret_cast<uint64_t>(station);
+                int32_t stream_slot = -1;
+                uint8_t muted = 1u;
+                if (safe_read_pod(st_addr + kOffStationStreamSlot, stream_slot) &&
+                    safe_read_pod(st_addr + kOffStationMutedFlag, muted) &&
+                    stream_slot != -1 && muted == 0u &&
+                    read_station_hash_from_station(station, st_hash) &&
+                    g_hud_pool.is_station_preduck_eligible(st_hash)) {
+                    uint32_t mix_frame = 0u;
+                    const bool has_mix_frame = read_audio_mix_frame(mix_frame);
+                    if (g_preduck_table.arm(sid, st_hash, mix_frame, has_mix_frame)) {
+                        g_preduck_arms.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                    g_mix_overrides_applied.fetch_add(1u, std::memory_order_relaxed);
+                    orig_fn(radio_track, &kNeutralRadioTrackMixParams);
+                    return;
+                }
             }
         }
     }
@@ -2103,6 +2224,7 @@ float __fastcall detour_track3_get_ducking_db(void* track3_outer)
     if (!orig_fn) return 0.0f;
 
     if (!g_shutting_down.load(std::memory_order_acquire) &&
+        !g_audio_suppressed.load(std::memory_order_acquire) &&
         track3_outer &&
         g_cfg.enabled.load(std::memory_order_relaxed)) {
         const uint64_t outer_addr = reinterpret_cast<uint64_t>(track3_outer);
@@ -2118,7 +2240,10 @@ float __fastcall detour_track3_get_ducking_db(void* track3_outer)
             if (g_preduck_table.has_any()) {
                 uint32_t mix_frame = 0u;
                 const bool has_mix_frame = read_audio_mix_frame(mix_frame);
-                if (g_preduck_table.should_preduck(sid, mix_frame, has_mix_frame)) {
+                uint32_t armed_st_hash = 0u;
+                if (g_preduck_table.should_preduck_station(sid, mix_frame, has_mix_frame, armed_st_hash) &&
+                    armed_st_hash != 0u &&
+                    g_hud_pool.is_station_preduck_eligible(armed_st_hash)) {
                     g_dj_ducks_blocked.fetch_add(1u, std::memory_order_relaxed);
                     return 0.0f;
                 }
@@ -2159,8 +2284,10 @@ void sync_all_station_clocks_and_hud(uint64_t now_ms, bool force_all)
     g_last_bg_clock_sync_ms = now_ms;
 
     for (size_t b = 0; b < g_station_banks.size(); ++b) {
-        if (is_bank_actively_streaming(b)) continue; // Active stream slot drives EOF directly
         auto& bank = g_station_banks[b];
+        if (is_bank_actively_streaming(b) || bank.was_audible_vanilla) {
+            continue; // Active stream EOF or live vanilla track_changed drives rollover directly
+        }
         const BroadcastState& bs = bank.clock.state();
         if (!bs.initialized) {
             (void)bank.clock.resolve_at(
@@ -2347,6 +2474,8 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
 
     // Rule 4: save-reload, loading screen, protagonist-switch, and cutscene hygiene.
     if (invoke_bool_0(kNatIsLoadingScreenActive, true)) {
+        g_audio_suppressed.store(true, std::memory_order_release);
+        g_was_audio_suppressed = true;
         g_last_player_veh      = {};
         g_attached_outside_veh = false;
         g_player_station_hash  = 0u;
@@ -2359,13 +2488,17 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
 
     if (invoke_bool_0(kNatIsCutscenePlaying, false)) {
         // Keep broadcast clocks & pre-published HUD labels warm across cutscenes/vignettes so
-        // returning to gameplay has zero flicker & zero vanilla bleed, while silencing custom audio!
+        // returning to gameplay has zero flicker & zero vanilla bleed, while silencing custom audio
+        // and clearing all preduck eligibility so Hook 4/5 NEVER churn during cutscenes!
         g_last_clock_wall_ms = 0u;
         warm_retain_all_slots_for_cutscene(now_ms);
         return;
     }
 
     if (invoke_bool_0(kNatIsPlayerSwitchInProgress, false)) {
+        g_audio_suppressed.store(true, std::memory_order_release);
+        g_was_audio_suppressed = true;
+        g_hud_pool.clear_all_preduck_eligible();
         g_last_player_veh      = {};
         g_attached_outside_veh = false;
         g_player_station_hash  = 0u;
@@ -2376,6 +2509,8 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
 
     const int32_t player_idx = invoke_i32_0(kNatGetPlayerIndex, -1);
     if (player_idx < 0 || !invoke_bool_i32(kNatIsPlayerPlaying, player_idx, false)) {
+        g_audio_suppressed.store(true, std::memory_order_release);
+        g_was_audio_suppressed = true;
         g_last_player_veh      = {};
         g_attached_outside_veh = false;
         g_player_station_hash  = 0u;
@@ -2387,6 +2522,8 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
 
     const vise::NativeHandle ped = invoke_handle_0(kNatPlayerPedId);
     if (!ped.valid() || !invoke_bool_handle(kNatDoesEntityExist, ped, false)) {
+        g_audio_suppressed.store(true, std::memory_order_release);
+        g_was_audio_suppressed = true;
         g_last_player_veh      = {};
         g_attached_outside_veh = false;
         g_player_station_hash  = 0u;
@@ -2407,13 +2544,31 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
     g_last_player_ped_hi = ped.hi;
 
     // Advance pause-safe live broadcast clock (frozen during pause menu; dt clamped <= 250 ms).
+    // While paused, suppress pre-duck arming and clear preduck eligibility across all stations.
     const bool game_paused = (invoke_i32_0(kNatGetPauseStateFlags, 0) != 0);
-    if (game_paused || g_last_clock_wall_ms == 0u || now_ms < g_last_clock_wall_ms) {
+    if (game_paused) {
         g_last_clock_wall_ms = now_ms;
+        if (!g_was_audio_suppressed || !g_audio_suppressed.load(std::memory_order_relaxed)) {
+            g_audio_suppressed.store(true, std::memory_order_release);
+            g_was_audio_suppressed = true;
+            g_preduck_table.clear_all();
+            g_hud_pool.clear_all_preduck_eligible();
+        }
     } else {
-        const uint64_t dt_ms = (std::min<uint64_t>)(now_ms - g_last_clock_wall_ms, 250u);
-        g_radio_clock_ms += dt_ms;
-        g_last_clock_wall_ms = now_ms;
+        g_audio_suppressed.store(false, std::memory_order_release);
+        if (g_was_audio_suppressed) {
+            g_was_audio_suppressed = false;
+            for (size_t b = 0; b < g_station_banks.size(); ++b) {
+                publish_bank_hud_state(b);
+            }
+        }
+        if (g_last_clock_wall_ms == 0u || now_ms < g_last_clock_wall_ms) {
+            g_last_clock_wall_ms = now_ms;
+        } else {
+            const uint64_t dt_ms = (std::min<uint64_t>)(now_ms - g_last_clock_wall_ms, 250u);
+            g_radio_clock_ms += dt_ms;
+            g_last_clock_wall_ms = now_ms;
+        }
     }
 
     // Track player ped & vehicle (including outside running car speakers on double-tap Y exit).
@@ -2458,6 +2613,38 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
         g_active_vanilla_song_hashes[k] = wp.vanilla_song_hashes[k];
     }
 
+    // Build quick bank_idx -> snapshot pointer table (zero heap alloc) and refresh observed
+    // music/muted flags BEFORE syncing HUD & pre-duck eligibility so Frame 0 never uses stale flags.
+    std::array<const WorldStationSnapshot*, kMaxStationHudSlots> bank_snap{};
+    for (size_t i = 0; i < wp.count; ++i) {
+        const auto& snap = wp.stations[i];
+        if (snap.bank_idx < kMaxStationHudSlots) {
+            bank_snap[snap.bank_idx] = &snap;
+        }
+        if (snap.track_text_id > 1u) {
+            g_hud_pool.record_observed(snap.track_text_id);
+        }
+        if (snap.bank_idx < g_station_banks.size()) {
+            auto& bank = g_station_banks[snap.bank_idx];
+            bool changed = false;
+            const bool is_muted = (snap.muted_byte != 0u);
+            if (bank.last_observed_muted != is_muted) {
+                bank.last_observed_muted = is_muted;
+                changed = true;
+            }
+            if (snap.has_track) {
+                const bool is_music = (snap.track_text_id > 1u);
+                if (bank.last_observed_is_music != is_music) {
+                    bank.last_observed_is_music = is_music;
+                    changed = true;
+                }
+            }
+            if (changed) {
+                publish_bank_hud_state(snap.bank_idx);
+            }
+        }
+    }
+
     // 2. Keep all populated stations' BroadcastClocks & pre-published HUD slots continuously live,
     //    and immediately migrate any leased PRD0 label if a vanilla station transitions onto it!
     sync_all_station_clocks_and_hud(now_ms, /*force_all=*/false);
@@ -2468,36 +2655,6 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
             g_active_vanilla_song_count,
             [](uint32_t h, const std::string& t) { return set_vise_text_label(h, t); },
             [](uint32_t h) { clear_vise_text_label(h); });
-    }
-
-    if (wp.player_from_outside_veh && !g_attached_outside_veh) {
-        g_attached_outside_veh = true;
-        log_line(VISE_LOG_INFO, false, "continuing custom radio on vehicle outside 3D speakers (station=0x%08X)",
-                 wp.player_station_hash);
-    } else if (!wp.player_from_outside_veh && g_attached_outside_veh && wp.player_radio_on) {
-        g_attached_outside_veh = false;
-        log_line(VISE_LOG_INFO, false, "re-attached custom radio inside vehicle (station=0x%08X)",
-                 wp.player_station_hash);
-    }
-
-    // Build quick bank_idx -> snapshot pointer table (zero heap alloc).
-    std::array<const WorldStationSnapshot*, kMaxStationHudSlots> bank_snap{};
-    for (size_t i = 0; i < wp.count; ++i) {
-        const auto& snap = wp.stations[i];
-        if (snap.bank_idx < kMaxStationHudSlots) {
-            bank_snap[snap.bank_idx] = &snap;
-        }
-        if (snap.track_text_id > 1u) {
-            g_hud_pool.record_observed(snap.track_text_id);
-        }
-        if (snap.bank_idx < g_station_banks.size() && snap.has_track) {
-            auto& bank = g_station_banks[snap.bank_idx];
-            const bool is_music = (snap.track_text_id > 1u);
-            if (bank.last_observed_is_music != is_music) {
-                bank.last_observed_is_music = is_music;
-                publish_bank_hud_state(snap.bank_idx);
-            }
-        }
     }
 
     const bool shuffle    = g_cfg.shuffle.load(std::memory_order_relaxed);
@@ -2522,6 +2679,12 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
                 bank.tracks[ctrl.track_idx].duration_ms = opened_dur;
                 bank.clock.update_active_duration(ctrl.track_idx, opened_dur);
             }
+        }
+
+        // Sync broadcast clock if VBR/FLAC seek fell back to 0:00 (or landed keyframe) so clock never drifts.
+        uint64_t fallback_pos_ms = 0u;
+        if (g_streamer.consume_seek_fallback(s, ctrl.playing_gen, fallback_pos_ms)) {
+            bank.clock.sync_active_position(g_radio_clock_ms, ctrl.track_idx, fallback_pos_ms);
         }
 
         // 3a. Decoder error quarantine -> roll cleanly to next healthy custom track.
@@ -2595,34 +2758,39 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
         const bool audible_now = (snap != nullptr && snap->is_audible);
         if (!audible_now || (retuning && ctrl.is_player_priority && snap && !snap->is_player_slot)) {
             if (!ctrl.is_warm_retained) {
+                const uint16_t old_sid = g_audio_slots[s].sound_id.load(std::memory_order_relaxed);
                 ctrl.is_warm_retained = true;
                 ctrl.warm_since_ms    = now_ms;
                 ctrl.warm_clock_ms    = g_radio_clock_ms;
-                // If sound_id is still alive while fading out/repairing, keep PreDuckOnly (0.0f) so
-                // ZERO vanilla leaks; otherwise mark Inactive while preserving decoded ring buffer!
-                const uint16_t cur_sid = (snap && snap->sound_id != 0xFFFFu) ? snap->sound_id : 0xFFFFu;
-                g_audio_slots[s].sound_id.store(cur_sid, std::memory_order_release);
-                g_audio_slots[s].state.store(
-                    static_cast<uint8_t>((cur_sid != 0xFFFFu) ? StreamSlotState::PreDuckOnly : StreamSlotState::Inactive),
-                    std::memory_order_release);
-                publish_bank_hud_state(ctrl.bank_idx);
-            } else if ((now_ms - ctrl.warm_since_ms) > kWarmRetainMs) {
-                release_stream_slot(s);
-            } else if ((!snap || snap->sound_id == 0xFFFFu) &&
-                       g_audio_slots[s].state.load(std::memory_order_relaxed) == static_cast<uint8_t>(StreamSlotState::PreDuckOnly)) {
-                // Release stale PreDuckOnly sound_id immediately once the station stops streaming
-                // so a freed/reused audSyncId can never be silenced while warm-retained.
+                // Mark audio slot Inactive & clear sound_id while keeping decoded buffer/decoder
+                // warm in RAM so freed/background audSyncIds are NEVER silenced or churned!
                 g_audio_slots[s].state.store(static_cast<uint8_t>(StreamSlotState::Inactive), std::memory_order_release);
                 g_audio_slots[s].sound_id.store(0xFFFFu, std::memory_order_release);
+                if (old_sid != 0xFFFFu) {
+                    g_preduck_table.disarm_sound_id(old_sid);
+                }
+                publish_bank_hud_state(ctrl.bank_idx);
+            } else if ((now_ms - ctrl.warm_since_ms) > kWarmRetainMs) {
+                if (!ctrl.is_player_priority) {
+                    bank.last_world_release_ms = now_ms;
+                }
+                release_stream_slot(s);
             }
             continue;
         }
 
         // Station IS audible right now!
-        ctrl.last_audible_ms    = now_ms;
-        ctrl.is_player_priority = snap->is_player_slot;
+        ctrl.last_audible_ms = now_ms;
+        if (ctrl.is_player_priority != snap->is_player_slot) {
+            ctrl.is_player_priority = snap->is_player_slot;
+            g_streamer.set_slot_priority(s, snap->is_player_slot);
+        }
 
         // 3d. Warm resume (car repair finished, quick re-entry, brief retune bounce)!
+        // Covers the ENTIRE kWarmRetainMs window (4500ms) with zero cold-reopen cliff and zero clock lag:
+        //   - Path 1: O(1) wait-free ring-buffer skip-ahead when drift fits inside buffered frames (~1.0s).
+        //   - Path 2: In-place warm decoder seek (reuses open file/codec MFT) for 1.0s..4.5s drift.
+        //   - Path 3: Unknown-duration in-buffer resume with shift_slot_start_ms (zero clock lag).
         if (ctrl.is_warm_retained) {
             ctrl.is_warm_retained = false;
             const BroadcastDecision dec = bank.clock.resolve_at(
@@ -2644,31 +2812,83 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
             const uint64_t drift_ms = (g_radio_clock_ms >= ctrl.warm_clock_ms)
                 ? (g_radio_clock_ms - ctrl.warm_clock_ms)
                 : 0u;
-            const bool can_instant_resume =
+            const bool same_warm_track =
                 dec.resumed_same_track &&
                 dec.track_idx == ctrl.track_idx &&
                 drift_ms <= kWarmInstantDriftMs &&
-                snap->sound_id != 0xFFFFu &&
-                g_streamer.buffered_frames(s, ctrl.playing_gen) >= kMixerFrameSize;
+                snap->sound_id != 0xFFFFu;
 
-            if (can_instant_resume) {
-                g_audio_slots[s].preduck_from_zero.store(1u, std::memory_order_relaxed);
-                g_audio_slots[s].sound_id.store(snap->sound_id, std::memory_order_release);
-                g_audio_slots[s].state.store(static_cast<uint8_t>(StreamSlotState::ActiveCustom), std::memory_order_release);
-                g_preduck_table.disarm_sound_id(snap->sound_id);
-                ctrl.pending_next_custom       = false;
-                ctrl.sound_id_missing_since_ms = 0u;
-                publish_bank_hud_state(ctrl.bank_idx);
-                g_warm_resumes.fetch_add(1u, std::memory_order_relaxed);
-                log_line(VISE_LOG_INFO, false,
-                         "[slot %zu] instant warm resume on %s (drift=%llums sound_id=%u pd=%llu/%llu hud_hits=%llu mix=%llu)",
-                         s, bank.display_name.c_str(),
-                         static_cast<unsigned long long>(drift_ms),
-                         static_cast<unsigned>(snap->sound_id),
-                         static_cast<unsigned long long>(g_preduck_arms.load(std::memory_order_relaxed)),
-                         static_cast<unsigned long long>(g_preduck_blocks_silenced.load(std::memory_order_relaxed)),
-                         static_cast<unsigned long long>(g_hud_overrides_served.load(std::memory_order_relaxed)),
-                         static_cast<unsigned long long>(g_mixer_frames_injected.load(std::memory_order_relaxed)));
+            if (same_warm_track) {
+                const uint64_t drift_frames_u64 = (drift_ms * kRadioSampleRate) / 1000u;
+                const uint32_t avail_frames     = g_streamer.buffered_frames(s, ctrl.playing_gen);
+                const bool fits_in_ring =
+                    (drift_frames_u64 <= 0xFFFFFFFFull) &&
+                    (avail_frames >= static_cast<uint32_t>(drift_frames_u64) + kMixerFrameSize);
+
+                if (fits_in_ring) {
+                    if (drift_frames_u64 > 0u) {
+                        g_streamer.skip_buffered_frames(s, ctrl.playing_gen, static_cast<uint32_t>(drift_frames_u64));
+                    }
+                    g_streamer.set_slot_priority(s, snap->is_player_slot);
+                    g_audio_slots[s].preduck_from_zero.store(1u, std::memory_order_relaxed);
+                    g_audio_slots[s].sound_id.store(snap->sound_id, std::memory_order_release);
+                    g_audio_slots[s].state.store(static_cast<uint8_t>(StreamSlotState::ActiveCustom), std::memory_order_release);
+                    g_preduck_table.disarm_sound_id(snap->sound_id);
+                    ctrl.pending_next_custom       = false;
+                    ctrl.sound_id_missing_since_ms = 0u;
+                    publish_bank_hud_state(ctrl.bank_idx);
+                    g_warm_resumes.fetch_add(1u, std::memory_order_relaxed);
+                    log_line(VISE_LOG_INFO, false,
+                             "[slot %zu] instant warm resume on %s (drift=%llums skipped=%llufr sound_id=%u pd=%llu/%llu hud_hits=%llu mix=%llu)",
+                             s, bank.display_name.c_str(),
+                             static_cast<unsigned long long>(drift_ms),
+                             static_cast<unsigned long long>(drift_frames_u64),
+                             static_cast<unsigned>(snap->sound_id),
+                             static_cast<unsigned long long>(g_preduck_arms.load(std::memory_order_relaxed)),
+                             static_cast<unsigned long long>(g_preduck_blocks_silenced.load(std::memory_order_relaxed)),
+                             static_cast<unsigned long long>(g_hud_overrides_served.load(std::memory_order_relaxed)),
+                             static_cast<unsigned long long>(g_mixer_frames_injected.load(std::memory_order_relaxed)));
+                } else if (dec.seek_ms > 0u && ctrl.track_idx < bank.tracks.size()) {
+                    const TrackEntry& tr = bank.tracks[ctrl.track_idx];
+                    const uint64_t old_gen = ctrl.playing_gen;
+                    const uint64_t new_gen = ++g_next_gen;
+                    ctrl.playing_gen               = new_gen;
+                    ctrl.pending_next_custom       = false;
+                    ctrl.sound_id_missing_since_ms = 0u;
+                    g_audio_slots[s].track_gain_db.store(tr.gain_db, std::memory_order_relaxed);
+                    g_audio_slots[s].preduck_from_zero.store(1u, std::memory_order_relaxed);
+                    g_audio_slots[s].station_hash.store(snap->station_hash, std::memory_order_relaxed);
+                    g_audio_slots[s].sound_id.store(snap->sound_id, std::memory_order_release);
+                    g_audio_slots[s].active_gen.store(new_gen, std::memory_order_release);
+                    g_audio_slots[s].state.store(static_cast<uint8_t>(StreamSlotState::ActiveCustom), std::memory_order_release);
+                    g_preduck_table.disarm_sound_id(snap->sound_id);
+                    publish_bank_hud_state(ctrl.bank_idx);
+                    g_streamer.request_warm_seek(s, tr.full_path, old_gen, new_gen, dec.seek_ms, snap->is_player_slot);
+                    g_warm_resumes.fetch_add(1u, std::memory_order_relaxed);
+                    log_line(VISE_LOG_INFO, false,
+                             "[slot %zu] warm in-place seek resume on %s (drift=%llums seek=%llums sound_id=%u gen=%llu)",
+                             s, bank.display_name.c_str(),
+                             static_cast<unsigned long long>(drift_ms),
+                             static_cast<unsigned long long>(dec.seek_ms),
+                             static_cast<unsigned>(snap->sound_id),
+                             static_cast<unsigned long long>(new_gen));
+                } else if (avail_frames >= kMixerFrameSize) {
+                    // Unknown-duration track: resume from existing buffer and shift clock start to avoid drift.
+                    bank.clock.shift_slot_start_ms(drift_ms);
+                    g_streamer.set_slot_priority(s, snap->is_player_slot);
+                    g_audio_slots[s].preduck_from_zero.store(1u, std::memory_order_relaxed);
+                    g_audio_slots[s].sound_id.store(snap->sound_id, std::memory_order_release);
+                    g_audio_slots[s].state.store(static_cast<uint8_t>(StreamSlotState::ActiveCustom), std::memory_order_release);
+                    g_preduck_table.disarm_sound_id(snap->sound_id);
+                    ctrl.pending_next_custom       = false;
+                    ctrl.sound_id_missing_since_ms = 0u;
+                    publish_bank_hud_state(ctrl.bank_idx);
+                    g_warm_resumes.fetch_add(1u, std::memory_order_relaxed);
+                } else {
+                    start_custom_track_in_slot(s, ctrl.bank_idx, dec.track_idx, dec.seek_ms,
+                                               snap->station_hash, snap->sound_id, snap->is_player_slot,
+                                               /*preduck_from_zero=*/true, dec.resumed_same_track, now_ms);
+                }
             } else {
                 start_custom_track_in_slot(s, ctrl.bank_idx, dec.track_idx, dec.seek_ms,
                                            snap->station_hash, snap->sound_id, snap->is_player_slot,
@@ -2734,10 +2954,18 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
         }
     }
 
-    // Mark non-audible stations so returning to them knows it's a fresh tune (sample-0 pre-duck!).
+    // Mark non-audible stations so returning to them knows it's a fresh tune, and track
+    // world-station audibility onset for passing-NPC cold-reopen debouncing.
     for (size_t b = 0; b < g_station_banks.size(); ++b) {
         if (!bank_snap[b] || !bank_snap[b]->is_audible) {
-            g_station_banks[b].was_audible_vanilla = false;
+            g_station_banks[b].was_audible_vanilla    = false;
+            g_station_banks[b].world_audible_since_ms = 0u;
+        } else if (!bank_snap[b]->is_player_slot) {
+            if (g_station_banks[b].world_audible_since_ms == 0u) {
+                g_station_banks[b].world_audible_since_ms = now_ms;
+            }
+        } else {
+            g_station_banks[b].world_audible_since_ms = 0u;
         }
     }
 
@@ -2752,6 +2980,20 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
         const bool track_changed =
             (snap.track_sound_hash != 0u && snap.track_sound_hash != bank.last_track_sound_hash) ||
             (snap.track_text_id > 1u && snap.track_text_id != bank.last_track_text_id);
+
+        // Passing-NPC debounce & cooldown (NEVER affects player car/earbuds):
+        // Prevents brief range-edge traffic flicker or repeated passing NPCs from cold-reopening
+        // the same world station 4-5x/min and starving player audio on the decode worker.
+        if (!snap.is_player_slot) {
+            if (bank.world_audible_since_ms == 0u ||
+                (now_ms - bank.world_audible_since_ms) < kWorldAttachDebounceMs) {
+                continue;
+            }
+            if (bank.last_world_release_ms != 0u &&
+                (now_ms - bank.last_world_release_ms) < kWorldReopenCooldownMs) {
+                continue;
+            }
+        }
 
         if (!bank.was_audible_vanilla) {
             // Freshly audible station (player tuned in, entered car, repaired car, or walked near
@@ -2776,13 +3018,18 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
                                                    /*preduck_from_zero=*/true, dec.resumed_same_track, now_ms);
                         continue;
                     }
-                    // Pool saturated (all kMaxActiveStreams busy): disarm sample-0 pre-ducking so
-                    // this overflow world station plays vanilla cleanly instead of cycling 800 ms mutes.
+                    // Pool saturated (all kMaxActiveStreams busy): keep clock & HUD aligned with vanilla
+                    // and disarm sample-0 pre-ducking so this overflow world station plays vanilla cleanly.
+                    bank.clock.mark_vanilla_on_air(g_radio_clock_ms);
                     g_hud_pool.set_station_flags(snap.bank_idx, false, false);
                     g_preduck_table.disarm_station(bank.primary_hash);
                     if (bank.secondary_hash != 0u) g_preduck_table.disarm_station(bank.secondary_hash);
                     if (snap.sound_id != 0xFFFFu) g_preduck_table.disarm_sound_id(snap.sound_id);
                 }
+            } else if (!allow_slot) {
+                // Bug 4(c): Tuned in during vanilla DJ chatter / non-music segment — clear stale
+                // on_air_custom so HUD NEVER flashes a wrong custom title over vanilla DJ talk!
+                bank.clock.mark_vanilla_on_air(g_radio_clock_ms);
             }
             bank.was_audible_vanilla = true;
             publish_bank_hud_state(snap.bank_idx);
@@ -2806,8 +3053,14 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
                         start_custom_track_in_slot(s, snap.bank_idx, dec.track_idx, dec.seek_ms,
                                                    snap.station_hash, snap.sound_id, snap.is_player_slot,
                                                    /*preduck_from_zero=*/false, /*resumed_same_track=*/false, now_ms);
+                        continue;
                     }
-                    continue;
+                    // Pool saturated: fall back cleanly to vanilla so clock & HUD never diverge from audio.
+                    bank.clock.mark_vanilla_on_air(g_radio_clock_ms);
+                    g_hud_pool.set_station_flags(snap.bank_idx, false, false);
+                    g_preduck_table.disarm_station(bank.primary_hash);
+                    if (bank.secondary_hash != 0u) g_preduck_table.disarm_station(bank.secondary_hash);
+                    if (snap.sound_id != 0xFFFFu) g_preduck_table.disarm_sound_id(snap.sound_id);
                 }
             } else {
                 bank.clock.mark_vanilla_on_air(g_radio_clock_ms);
@@ -2815,9 +3068,64 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
             publish_bank_hud_state(snap.bank_idx);
         }
     }
+
+    // 5. Outside-car speaker attach/detach/re-attach logging — strictly gated to populated custom
+    //    stations that are actually audible & playing custom audio (NEVER fires on vanilla stations
+    //    or when out of audible range!).
+    bool player_station_is_audible_custom = false;
+    if (wp.player_radio_on && wp.player_station_hash != 0u) {
+        const auto bit = g_hash_to_bank.find(wp.player_station_hash);
+        if (bit != g_hash_to_bank.end() && bit->second < g_station_banks.size()) {
+            const WorldStationSnapshot* psnap = bank_snap[bit->second];
+            if (psnap && psnap->is_audible && is_bank_actively_streaming(bit->second)) {
+                player_station_is_audible_custom = true;
+            }
+        }
+    }
+    if (wp.player_from_outside_veh) {
+        if (player_station_is_audible_custom && !g_attached_outside_veh) {
+            g_attached_outside_veh = true;
+            log_line(VISE_LOG_INFO, false, "continuing custom radio on vehicle outside 3D speakers (station=0x%08X)",
+                     wp.player_station_hash);
+        } else if (!player_station_is_audible_custom && g_attached_outside_veh) {
+            g_attached_outside_veh = false;
+            log_line(VISE_LOG_INFO, false, "detached from vehicle outside speakers (radio off or out of audible range)");
+        }
+    } else if (g_attached_outside_veh) {
+        g_attached_outside_veh = false;
+        if (wp.player_radio_on && player_station_is_audible_custom) {
+            log_line(VISE_LOG_INFO, false, "re-attached custom radio inside vehicle (station=0x%08X)",
+                     wp.player_station_hash);
+        } else {
+            log_line(VISE_LOG_INFO, false, "detached from vehicle outside speakers (radio off or out of audible range)");
+        }
+    }
 }
 
 // ---- Rollback & clean shutdown ----------------------------------------------------------------
+
+bool unregister_hook_with_retry(const char* label, vise_handle_t& handle)
+{
+    if (!vise_handle_valid(handle)) {
+        return true;
+    }
+    vise_status_t st = VISE_OK;
+    for (int attempt = 0; attempt < 25; ++attempt) {
+        st = g_host.unregister_hook(handle);
+        if (st == VISE_OK || st == VISE_ERR_NOT_FOUND) {
+            handle = {};
+            return true;
+        }
+        if (st != VISE_ERR_UNAVAILABLE) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    log_line(VISE_LOG_WARN, false,
+             "unregister_hook(%s #%u) still attached (%s) — keeping trampoline live for vanilla pass-through",
+             label, static_cast<unsigned>(handle.id), vise_status_name(st));
+    return false;
+}
 
 bool rollback_registrations()
 {
@@ -2825,29 +3133,16 @@ bool rollback_registrations()
     stop_all_stream_slots(/*allow_natives=*/false);
 
     if (vise_handle_valid(g_tick_handle)) {
-        g_host.unregister_tick(g_tick_handle);
+        (void)g_host.unregister_tick(g_tick_handle);
         g_tick_handle = {};
     }
-    if (vise_handle_valid(g_hook_dj_duck)) {
-        g_host.unregister_hook(g_hook_dj_duck);
-        g_hook_dj_duck = {};
-    }
-    if (vise_handle_valid(g_hook_apply_mix)) {
-        g_host.unregister_hook(g_hook_apply_mix);
-        g_hook_apply_mix = {};
-    }
-    if (vise_handle_valid(g_hook_artist_text)) {
-        g_host.unregister_hook(g_hook_artist_text);
-        g_hook_artist_text = {};
-    }
-    if (vise_handle_valid(g_hook_song_text)) {
-        g_host.unregister_hook(g_hook_song_text);
-        g_hook_song_text = {};
-    }
-    if (vise_handle_valid(g_hook_generate)) {
-        g_host.unregister_hook(g_hook_generate);
-        g_hook_generate = {};
-    }
+
+    bool all_unregistered = true;
+    all_unregistered &= unregister_hook_with_retry("TrackType3::GetDuckingDb",          g_hook_dj_duck);
+    all_unregistered &= unregister_hook_with_retry("TrackType1::ApplyTransitionMix",    g_hook_apply_mix);
+    all_unregistered &= unregister_hook_with_retry("FindEntityRadioArtistText",         g_hook_artist_text);
+    all_unregistered &= unregister_hook_with_retry("FindEntityRadioSongText",           g_hook_song_text);
+    all_unregistered &= unregister_hook_with_retry("audWavePlayer::GenerateFrame",      g_hook_generate);
 
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
     for (int i = 0; i < 150 &&
@@ -2860,7 +3155,9 @@ bool rollback_registrations()
 
     const bool drained = (g_hook_in_flight.load(std::memory_order_acquire) == 0u &&
                           g_tick_in_flight.load(std::memory_order_acquire) == 0u);
-    if (drained) {
+    // Per vise.h:332, g_orig_* trampolines remain callable for process lifetime; NEVER null them
+    // if ANY hook failed to unregister so still-attached detours always forward safely to vanilla.
+    if (all_unregistered && drained) {
         std::atomic_ref<WavePlayerGenerateFn>(g_orig_generate).store(nullptr, std::memory_order_release);
         std::atomic_ref<FindEntityRadioTextFn>(g_orig_song_text).store(nullptr, std::memory_order_release);
         std::atomic_ref<FindEntityRadioTextFn>(g_orig_artist_text).store(nullptr, std::memory_order_release);
@@ -2889,6 +3186,8 @@ bool rollback_registrations()
         g_radio_clock_ms       = 0u;
         g_last_clock_wall_ms   = 0u;
         g_clocks_preseeded     = false;
+        g_was_audio_suppressed = false;
+        g_audio_suppressed.store(false, std::memory_order_release);
         g_active_vanilla_song_count = 0u;
         g_hud_pool.reset_all();
         g_preduck_table.clear_all();
@@ -2901,7 +3200,7 @@ bool rollback_registrations()
         g_player_station_hash  = 0u;
         for (auto& p : g_pacers) p.reset_all();
     }
-    return drained;
+    return all_unregistered && drained;
 }
 
 } // namespace
@@ -2945,7 +3244,8 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         return VISE_OK;
     }
     if (img.coff_timestamp != kExpectedCoffTimestamp ||
-        img.image_size != kExpectedImageSize ||
+        img.image_size < kExpectedImageSize ||
+        img.image_size > kMaxExpectedImageSize ||
         img.base_address == 0) {
         log_line(VISE_LOG_WARN, true,
                  "unsupported game binary (timestamp=0x%08X size=%llu; expected 0x%08X / %llu) — staying inert",
@@ -2973,7 +3273,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         !verify_signature("GetCurrentTrack_Tramp",                 kRvaGetCurrentTrack,           kSigGetCurrentTrackTramp) ||
         !verify_signature("GetCurrentTrack_Body",                  kRvaGetCurrentTrackBody,       kSigGetCurrentTrackBody) ||
         !verify_signature("GetTrackTextId",                        kRvaGetTrackTextId,            kSigGetTrackTextId) ||
-        !verify_signature("AudioScriptLock",                       kRvaAudioLock,                 kSigAudioLock) ||
+        !verify_audio_lock_signature() ||
         !verify_signature("AudioScriptUnlock",                     kRvaAudioUnlock,               kSigAudioUnlock) ||
         !verify_signature("GetStationByIndex",                     kRvaGetStationByIndex,         kSigGetStationByIndex) ||
         !verify_signature("GetStationIndexByHash",                 kRvaGetStationIndexByH,        kSigGetStationIndexByHash) ||

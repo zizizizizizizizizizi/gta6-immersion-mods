@@ -140,7 +140,7 @@ local OUTDOOR_BEACH_SHOWER_PROPS: { [string]: { floor_offset_z: number, label: s
 }
 
 -- Verified indoor shower stall centers (open interior space) & inward plumbing-wall normals
--- derived from all_spots.jsonl, vise_spot_logger.log, and visually verified live stall geometry across all 5 interiors.
+-- derived from visually verified live stall geometry across all 5 interiors.
 -- GTA heading convention: 0 deg = +Y (North), 90 deg = -X (West), 180 deg = -Y (South), 270 deg = +X (East).
 -- Inward normal from GTA heading: (wall_nx, wall_ny) = (-sin(hdg), cos(hdg)).
 type KnownShowerSpot = {
@@ -1361,6 +1361,7 @@ local function apply_cleanliness(ped: string, player_idx: number, wetness: numbe
 	local who = if ok_who and is_finite_number(who_raw) then math.floor(who_raw :: number) else 0
 	if who == PERSCHAR_JASON or who == PERSCHAR_LUCIA then
 		safe_call("PERSCHAR::_RESET_PERSCHAR_DIRT", "u32->", who)
+		safe_call("PERSCHAR::_SET_PERSCHAR_DIRT_INTENSITY", "u32,f32->", who, 0.0)
 	end
 end
 
@@ -1570,8 +1571,7 @@ local function start_shower(cand: ShowerCandidate, ped: string, player_idx: numb
 	scenario_launch_sec = 0.0
 	scenario_first_launch_sec = 0.0
 
-	-- Clear sticky prior-session damage flag & latch baseline so Frame 1 never falsely aborts.
-	safe_call("ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY", "h->", ped)
+	-- Latch baseline damage/health without wiping engine DamageHistory.
 	local ok_hp, hp_raw = safe_call("ENTITY::GET_ENTITY_HEALTH", "h->i32", ped)
 	prev_health = if ok_hp and is_finite_number(hp_raw) then math.floor(hp_raw :: number) else nil
 	local ok_dmg, by_ped = safe_call("ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ANY_PED", "h->b", ped)
@@ -1677,7 +1677,6 @@ end
 
 local function tick(dt: number)
 	local step_dt = if is_finite_number(dt) and dt > 0.0 then math.min(dt, 0.25) else (1.0 / 60.0)
-	elapsed_sec += step_dt
 
 	-- 1. Hard safety gates: never stay active during loading, character switch, cutscenes, missions,
 	--    vehicles, combat, ragdoll, arrest, water/swimming, or invalid player.
@@ -1688,6 +1687,17 @@ local function tick(dt: number)
 		tick_prompt_hub(step_dt)
 		return
 	end
+
+	-- Pause Menu / Photo Mode gate: freeze elapsed_sec, timeouts, PTFX/audio reasserts, and keep prompt hidden.
+	local ok_pf, pause_flags = safe_call("MISC::_GET_PAUSE_STATE_FLAGS", "->u32")
+	if ok_pf and is_finite_number(pause_flags) and math.floor(pause_flags :: number) ~= 0 then
+		if prompt_handle ~= nil then
+			prompt_handle:set_enabled(false)
+		end
+		return
+	end
+
+	elapsed_sec += step_dt
 
 	local ok_sw, switching = safe_call("STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS", "->b")
 	if ok_sw and switching == true then
@@ -1802,6 +1812,13 @@ local function tick(dt: number)
 	local ok_cmb, in_combat = safe_call("PED::IS_PED_IN_COMBAT", "h,u64,u64->b", ped, NULL_U64, NULL_U64)
 	if ok_cmb and in_combat == true then
 		reset_tracking("combat", true, false)
+		tick_prompt_hub(step_dt)
+		return
+	end
+
+	local ok_wl, wanted_raw = safe_call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", ped)
+	if ok_wl and is_finite_number(wanted_raw) and math.floor(wanted_raw :: number) > 0 then
+		reset_tracking("wanted", true, false)
 		tick_prompt_hub(step_dt)
 		return
 	end

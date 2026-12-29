@@ -1,5 +1,5 @@
 diff --git a/source/src/cat_reset.inc b/source/src/cat_reset.inc
-index a7067ec..48d2d34 100644
+index f81c08f..996738a 100644
 --- a/source/src/cat_reset.inc
 +++ b/source/src/cat_reset.inc
 @@ -18,7 +18,7 @@ bool cr_default_list(int k, std::vector<Item>& out)
@@ -27,21 +27,23 @@ index 6ec9714..2e6efe3 100644
      if ((k>=17 && k<=25) || k==39 || k==40 || k==42) return Accessories;
      return Clothes;
 diff --git a/source/src/creator.inc b/source/src/creator.inc
-index fb751d5..6dd051b 100644
+index b42e14a..ff48064 100644
 --- a/source/src/creator.inc
 +++ b/source/src/creator.inc
-@@ -8836,8 +8836,9 @@ void cc_doll_tick()
+@@ -9847,10 +9847,11 @@ void cc_doll_tick()
                  // the very pieces her copy wears at the close - the list read off the copy now, in one write
                  // (wd_keep_tick), and the dress gate gives that list for the game's re-dress that follows (gt_body).
                  if (!relook && !gone && !g_cc.open && d.ptr && real == PERSCHAR_LUCIA && g_subj.who == real && g_cc_who == real &&
 -                    !g_subj.cross && !g_pe.on && !game_layers(real) && !full_pending(real) && !shower_active(real))
 +                    !g_subj.cross && !g_pe.on && !game_layers(real) && !full_pending(real) && !shower_active(real) && !un_manual_on())
                      wd_close_player(d);
+                 if (!relook && !gone && !g_cc.open && g_subj.who == real && g_cc_who == real)
+                     owe_pick(real);  // (0.42.6) also when somebody else is played before it is on them
 +                nk_on_editor_close(real, relook, gone);
                  if (!relook)  // (made again for another look: what was picked and changed still counts at the close)
                      g_wd_changed_in_subj = false, g_ol_picked_in_subj = false;
                  g_subj = Subj{};
-@@ -10275,7 +10276,7 @@ void wd_close_player(const CcDoll& d)
+@@ -11476,7 +11477,7 @@ void wd_close_player(const CcDoll& d)
      // A place can hold several selected designs. Protect existing IDs
      // confirmed alongside the new pick, keeping the player's own variants.
      for (auto& [k, row] : edits.kinds) {
@@ -50,20 +52,20 @@ index fb751d5..6dd051b 100644
          for (const auto& x : out)
              if (wd_item_in(g_wear.kinds.at(k),x.h) && contains(items,x.h) && !wd_item_in(row,x.h) &&
                  std::any_of(row.begin(),row.end(),[&](Item y){return wd_share_place(wd_places(y.h),wd_places(x.h));}))
-@@ -12176,6 +12177,8 @@ void cc_build(CcView& v)
- #ifndef MODMEE_CHARACTER
-         gtaward::row(v);
+@@ -13631,6 +13632,8 @@ void cc_build(CcView& v)
  #endif
+ #endif
+         sleep_in::row(v);
 +        if (!g_pe.on)
 +            cc_row(v, 7, "No clothes (Naked)\x1f" "Off|On", A_NAKED, 0, un_manual_on() ? "01" : "10", un_manual_on());
          if (cc_ui3_on()) {  // ui3 (12-19): the saved outfits as tiles ("Save here" first: a new outfit in the next free place)
              v.keys = "Arrows choose   Enter: try on, again: keep   Menu or pad X: more   Esc: back   Type a name: find a person's outfit   F5 close";
              su_outfit_rows(v, body, who);
 diff --git a/source/src/dressgate.inc b/source/src/dressgate.inc
-index 0440e9a..b7bdcba 100644
+index 5b9f1a7..045946e 100644
 --- a/source/src/dressgate.inc
 +++ b/source/src/dressgate.inc
-@@ -741,7 +741,9 @@ bool gt_choice_piece(uint32_t who, uint32_t h)
+@@ -778,7 +778,9 @@ bool gt_choice_piece(uint32_t who, uint32_t h)
  // places) that is neither the set's nor what the game showed there when k was last picked.
  bool gt_steps_aside(uint32_t who, int k, const std::vector<Item>& game, const WearSet& w)
  {
@@ -75,7 +77,7 @@ index 0440e9a..b7bdcba 100644
      const auto b = w.base.find(k);
      if (b == w.base.end())
 diff --git a/source/src/garment.inc b/source/src/garment.inc
-index f990805..dea419a 100644
+index 65019ab..c85b79c 100644
 --- a/source/src/garment.inc
 +++ b/source/src/garment.inc
 @@ -6,6 +6,19 @@ namespace garment {
@@ -98,7 +100,7 @@ index f990805..dea419a 100644
  // A missing watch can still be repaired without retrying a rejected necklace.
  // A different outfit, even without a dress callback, ends the exception.
  bool same_outfit(const std::vector<Item>& a,const std::vector<Item>& b)
-@@ -110,7 +123,7 @@ void tick(bool preserve)
+@@ -170,7 +183,7 @@ void tick(bool preserve)
      };
      if(!preserve || g_cc.open || g_subj.on || g_pe.on || g_bs_on || !who || g_cc_who!=who ||
         g_load_now || g_load_screen || g_hl_transition || g_game_cut || g_cc_release.pending ||
@@ -106,8 +108,8 @@ index f990805..dea419a 100644
 +       !g_pool_ok || !g_req_ok || g_gt_pend>=0 || g_story_manual || orig_due_for(who) || nk_busy()){
          cancel();return;
      }
-     if(r.actor && !sameActor(r)){cancel();return;}
-@@ -130,10 +143,11 @@ void tick(bool preserve)
+     // (A dress call after a jewellery restore: what became of the clothes is still read once, give_back)
+@@ -191,10 +204,11 @@ void tick(bool preserve)
      const Item selected=g_wear.has(1) && g_wear.kinds.at(1).size()==1 ? g_wear.kinds.at(1).front() : Item{};
      const bool shirt=selected.h && wd_needs_state({selected.h,WD_BASE});
      const bool gems=g_wear.has(22)||g_wear.has(23)||g_wear.has(24)||g_wear.has(25);
@@ -120,8 +122,8 @@ index f990805..dea419a 100644
 +    if(!shirt && !gems && !hair && !privateStyle && !bh){cancel();return;}
      if(g_now<3 || bs_game_switching() || !who_fresh() || !real_player_ptr() || !real_player_ped().valid() ||
         ol_busy() || story_saving() || ch_hold() || coll_valid(g_pending) ||
-        (who==PERSCHAR_LUCIA && g_cfg.enabled && g_stage!=Stage::Ready)){
-@@ -141,7 +155,7 @@ void tick(bool preserve)
+        (who==PERSCHAR_LUCIA && look_wanted() && g_stage!=Stage::Ready)){
+@@ -202,7 +216,7 @@ void tick(bool preserve)
          return;
      }
      const auto me=real_player_ped();
@@ -130,7 +132,7 @@ index f990805..dea419a 100644
          if(!r.settled)cancel();
          return;
      }
-@@ -224,18 +238,26 @@ void tick(bool preserve)
+@@ -288,18 +302,26 @@ void tick(bool preserve)
      }
      r.next=g_now+2;
      if(g_wd_keep.st==1 || current.empty())return;
@@ -160,7 +162,7 @@ index f990805..dea419a 100644
      const bool changed=shirt && wd_repair_present(want,selected);
      if(!changed && want==current){
          if (privateStyle) {
-@@ -254,11 +276,12 @@ void tick(bool preserve)
+@@ -318,11 +340,12 @@ void tick(bool preserve)
          return;
      }
      if(!r.initial.empty() && orig_sorted(current)==orig_sorted(r.initial))return;
@@ -598,11 +600,11 @@ index fa1b9c6..7cd849b 100644
      g_nk = NkState{};
  }
 diff --git a/source/src/salon.inc b/source/src/salon.inc
-index e53e10a..48ad921 100644
+index 25cab79..c931ea5 100644
 --- a/source/src/salon.inc
 +++ b/source/src/salon.inc
-@@ -31,7 +31,7 @@ struct Salon {
-     double at = -1e9;
+@@ -44,7 +44,7 @@ struct Salon {
+     SalonStamp preview, receipt;
  } g_salon;
  
 -bool salon_kind(int k) { return story_style::cosmetic(k) || (k >= 39 && k <= 41); }  // hair to tattoos, piercings, grills, chest hair
@@ -610,7 +612,7 @@ index e53e10a..48ad921 100644
  bool salon_piece(const Item& i)
  {
      return i.h && !gt_preview_piece(i) && !story_body::essential(story_body::place(i.h)) &&
-@@ -94,7 +94,7 @@ SalonChange salon_change(const std::vector<Item>& first, const std::vector<Item>
+@@ -122,7 +122,7 @@ SalonChange salon_change(const std::vector<Item>& first, const std::vector<Item>
  // One kind of the choice over a row: a whole outfit, or the wardrobe's picks of that kind (without the look's own).
  void salon_over(std::vector<Item>& row, int k, const SalonChange::Kind& x, const std::vector<Item>* own = nullptr)
  {
@@ -620,10 +622,10 @@ index e53e10a..48ad921 100644
      std::erase_if(row, [&](const Item& i) {
          if (story_body::essential(story_body::place(i.h)) || gt_preview_piece(i)) return false;
 diff --git a/source/src/shopui.inc b/source/src/shopui.inc
-index 8142db3..640607c 100644
+index 61980dc..63c1bfa 100644
 --- a/source/src/shopui.inc
 +++ b/source/src/shopui.inc
-@@ -1132,22 +1132,24 @@ bool su_style_run(const CcView& v, int i, int& a, int& b, std::string& base)
+@@ -1265,22 +1265,24 @@ bool su_style_run(const CcView& v, int i, int& a, int& b, std::string& base)
  // a card's kind in words (the wardrobe's 43 kinds, as the strip names them)
  const char* su_kind_word(int k)
  {
@@ -654,7 +656,7 @@ index 8142db3..640607c 100644
  }
  // a colour named in a style's name ("Light Pink", "Black & Gray", "Faded Black"): up to two; false when none is known
  bool su_var_cols(const std::string& var, SuCol& a, SuCol& b, bool& two)
-@@ -1209,7 +1211,7 @@ inline float su_lum(SuCol c) { return 0.2126f * c.r + 0.7152f * c.g + 0.0722f *
+@@ -1342,7 +1344,7 @@ inline float su_lum(SuCol c) { return 0.2126f * c.r + 0.7152f * c.g + 0.0722f *
  // the kinds' own tint for a card with no colour in its name (clothes slate, hair warm, skin art violet, jewellery gold)
  SuCol su_kind_tint(int k)
  {
@@ -664,7 +666,7 @@ index 8142db3..640607c 100644
      if (k >= 36 && k <= 38)
          return {0.34f, 0.22f, 0.40f, 1};
 diff --git a/source/src/thumbs.inc b/source/src/thumbs.inc
-index cca40f2..6ed185e 100644
+index 46df36d..0c59902 100644
 --- a/source/src/thumbs.inc
 +++ b/source/src/thumbs.inc
 @@ -249,7 +249,7 @@ uint32_t tb_look_sig()  // the editor's copy's own script only (its pieces are r
@@ -686,10 +688,10 @@ index cca40f2..6ed185e 100644
  {
      int n = 0;
 diff --git a/source/src/ui1.inc b/source/src/ui1.inc
-index bb5b00f..35f2193 100644
+index 4cca381..7464555 100644
 --- a/source/src/ui1.inc
 +++ b/source/src/ui1.inc
-@@ -515,7 +515,7 @@ void su_wd_section(CcView& v, int k, const std::vector<uint16_t>& rows, const st
+@@ -534,7 +534,7 @@ void su_wd_section(CcView& v, int k, const std::vector<uint16_t>& rows, const st
      // what is worn in each place of this kind (several-at-once kinds: one per place)
      std::unordered_map<uint32_t, std::string> worn_at;
      std::unordered_map<uint32_t, uint32_t> worn_h;
@@ -699,7 +701,7 @@ index bb5b00f..35f2193 100644
              const std::string nm = su_worn_name(h);
              for (uint32_t sl : wd_places(h))
 diff --git a/source/src/wardrobe.inc b/source/src/wardrobe.inc
-index 4560de0..7984356 100644
+index 22bbb24..4c28985 100644
 --- a/source/src/wardrobe.inc
 +++ b/source/src/wardrobe.inc
 @@ -7,7 +7,7 @@
@@ -726,7 +728,7 @@ index 4560de0..7984356 100644
  constexpr const char* STR[4112] = {
      "", "247 Big Chug T-Shirt", "Light Pink", "247 Big Chug Tank", "Bright Green", "247 Chuggernaut T-Shirt", "White", "247 Chuggernaut Tank",
 diff --git a/source/src/wardrobe_more.inc b/source/src/wardrobe_more.inc
-index 6f7fe13..1b866e9 100644
+index 1547a52..9711d1a 100644
 --- a/source/src/wardrobe_more.inc
 +++ b/source/src/wardrobe_more.inc
 @@ -7,6 +7,9 @@ struct WdLibraryEntry {
@@ -739,9 +741,9 @@ index 6f7fe13..1b866e9 100644
  };
  #include "wardrobe_index.inc"
  constexpr uint32_t WD_MASK = 0x7505EF42u, WD_WRAP = 0xBF718B3Au, WD_BAND = 0xB8F8D0AEu, WD_PIGMENT = 0x83BC550Au;
-@@ -22,9 +25,30 @@ struct WdLibrary {
-     std::unordered_set<uint32_t> skip, protectedSlots;
+@@ -23,7 +26,12 @@ struct WdLibrary {
      std::vector<WdLibraryEntry> pending, accepted;
+     std::unordered_map<uint32_t, std::string> mask_labels;
      size_t refused = 0, empty = 0, incomplete = 0, identity = 0, unmapped = 0;
 -    size_t counts[4] = {};  // original mask and pigment groups only
 +    size_t counts[4] = {};       // original mask and pigment groups only
@@ -752,6 +754,11 @@ index 6f7fe13..1b866e9 100644
 +    bool hair_logged = false;
  };
  WdLibrary g_wd_library;
+ // Display only. Read at most 64 KiB plus one byte even if the file grows.
+@@ -50,6 +58,22 @@ void wd_mask_labels(WdLibrary& r)
+             r.mask_labels.try_emplace(id, label);
+     }
+ }
 +int wd_body_hair_bucket(int kind)
 +{
 +    return kind == 41 ? 0 : kind == 43 ? 1 : kind == 44 ? 2 : kind == 45 ? 3 : kind == 46 ? 4 : kind == 47 ? 5 : kind == 48 ? 6 : kind == 49 ? 7 : -1;
@@ -771,7 +778,7 @@ index 6f7fe13..1b866e9 100644
  bool wd_library_tick(int budget, WdSlice slice = {})
  {
      auto& r = g_wd_library;
-@@ -52,7 +76,50 @@ bool wd_library_tick(int budget, WdSlice slice = {})
+@@ -78,7 +102,50 @@ bool wd_library_tick(int budget, WdSlice slice = {})
              protect(zt::BODY_UPPER);
              protect(zt::BODY_LOWER);
              protect(zt::BARE_LAYERS);
@@ -823,7 +830,7 @@ index 6f7fe13..1b866e9 100644
              r.scanning = true;
          }
          auto consider = [&](WdLibraryEntry e) {
-@@ -78,6 +145,14 @@ bool wd_library_tick(int budget, WdSlice slice = {})
+@@ -105,6 +172,14 @@ bool wd_library_tick(int budget, WdSlice slice = {})
                  e.kind = live == g_wd_slot.end() ? mapped->second : wd_kind_of(e.h);
                  if (e.kind < 0 || e.kind >= WD_N || (e.kind == 30 && e.slot != 0xCB9390D3u) || e.kind == 42)
                      return;
@@ -838,7 +845,7 @@ index 6f7fe13..1b866e9 100644
              }
              r.pending.push_back(e);
          };
-@@ -111,11 +186,12 @@ bool wd_library_tick(int budget, WdSlice slice = {})
+@@ -138,11 +213,12 @@ bool wd_library_tick(int budget, WdSlice slice = {})
          r.skip.erase(r.skip.begin());
      }
      while (budget-- > 0 && r.next < r.pending.size() && !slice.expired()) {
@@ -852,7 +859,7 @@ index 6f7fe13..1b866e9 100644
          if (coll_insert(c, e.h, WD_BASE)) {
              bool complete = false;
              const auto a = coll_items(c, &complete);
-@@ -126,23 +202,93 @@ bool wd_library_tick(int budget, WdSlice slice = {})
+@@ -153,23 +229,93 @@ bool wd_library_tick(int budget, WdSlice slice = {})
              }
              if (!complete) ++r.incomplete;
              else if (a.empty()) ++r.empty;
@@ -950,7 +957,7 @@ index 6f7fe13..1b866e9 100644
                         e.slot == WD_BAND ? "Head wrap" : e.slot == WD_PIGMENT ? "Hair tint" :
                         e.slot == 0x9EE0C21Au ? "Duffel bag" : e.slot == 0xA0D27180u ? "Backpack" :
 diff --git a/source/src/wear.inc b/source/src/wear.inc
-index beba3c5..3830cff 100644
+index 08bdec6..2a91cbc 100644
 --- a/source/src/wear.inc
 +++ b/source/src/wear.inc
 @@ -31,8 +31,8 @@ bool wd_layers(int a,int b) {
@@ -964,7 +971,7 @@ index beba3c5..3830cff 100644
  inline bool wd_full_body(int k) { return (modmee::wardrobe::bit(k)&modmee::wardrobe::suits)!=0; }
  inline bool wd_top_bottom(int k) { return (modmee::wardrobe::bit(k)&(modmee::wardrobe::tops|modmee::wardrobe::bottoms))!=0; }
  // Clothing categories can compete even with distinct physical slots. Resolve
-@@ -177,6 +177,8 @@ void wd_kits_tick(int budget, WdSlice slice = {wd_ms, wd_ms() + 2.0})
+@@ -184,6 +184,8 @@ void wd_kits_tick(int budget, WdSlice slice = {wd_ms, wd_ms() + 2.0})
  // a piece picked replaces what is worn in the same place, and nothing else. Read once, a part each tick, from the
  // game's list for the human body (COutfitManager item catalog 0; read only - VISE notes, MIT).
  std::unordered_map<uint32_t, uint32_t> g_wd_slot;  // game piece -> its place
@@ -973,7 +980,7 @@ index beba3c5..3830cff 100644
  uint32_t g_wd_slot_at = 0;
  bool g_wd_refresh_failed = false;
  bool g_wd_slots_done = false;
-@@ -247,6 +249,11 @@ void wd_slots_tick(uint32_t budget, WdSlice slice = {})
+@@ -254,6 +256,11 @@ void wd_slots_tick(uint32_t budget, WdSlice slice = {})
                  ++badSlots;
                  continue;
              }
@@ -985,7 +992,7 @@ index beba3c5..3830cff 100644
              const auto old = g_wd_slot.find(h);
              if (!g_wd_refresh || old == g_wd_slot.end() || old->second != slot)
                  pending[h] = slot;
-@@ -287,6 +294,27 @@ uint32_t wd_slot(uint32_t h)
+@@ -294,6 +301,27 @@ uint32_t wd_slot(uint32_t h)
      const auto it = g_wd_slot.find(h);
      return it == g_wd_slot.end() ? 0 : it->second;
  }
@@ -1013,10 +1020,10 @@ index beba3c5..3830cff 100644
  // the catalog piece a worn game piece belongs to (nullptr: none, or not read yet)
  const wd::Piece* wd_piece_of_item(uint32_t h)
  {
-@@ -336,6 +364,18 @@ void wd_more_places()
-     add(0x9EE0C21Au, 27);  // duffels
+@@ -344,6 +372,18 @@ void wd_more_places()
      add(0xF8BB65BEu, 28);  // body armour
      add(0xCB9390D3u, 30);  // beltattachments, kept separate from bags
+     if (g_cfg.brow_place) add(WD_BROWS, 35);  // the shops sell no eyebrows: no catalog piece can teach it
 +    // Verified 1.0.2.1 body & pubic hair live slots (style slots separated from colour slots):
 +    add(0x13CF4B00u, 44);  // armpit hair
 +    add(0x904BB7CEu, 45);  // leg hair (Jason 0xc8c73da0)
@@ -1032,7 +1039,7 @@ index beba3c5..3830cff 100644
      // Additional named tattoo slots, verified by hashing their native names.
      for (uint32_t slot : {
               0xABB2213Bu, 0xFD51EE81u, 0x69057228u, 0x9AB1C4DEu, 0xF3A56B84u,  // arms
-@@ -377,6 +417,8 @@ void wd_places_build(WdSlice slice = {})
+@@ -385,6 +425,8 @@ void wd_places_build(WdSlice slice = {})
  // the kind the Z-ROX appearance pages give a game piece (-1: none of the wardrobe's, or not on those pages)
  int wd_kind_by_page(uint32_t h)
  {
@@ -1041,7 +1048,7 @@ index beba3c5..3830cff 100644
      switch (appear_sub(h)) {
      case 0: return 31;                                            // hair styles
      case 1: return 32;                                            // hair colour
-@@ -386,7 +428,14 @@ int wd_kind_by_page(uint32_t h)
+@@ -394,7 +436,14 @@ int wd_kind_by_page(uint32_t h)
      case 11: case 12: case 13: case 14: case 15: case 16: case 17: return 36;  // makeup
      case 18: case 19: return 37;                                  // nails
      case 20: case 21: case 22: case 23: return 38;                // tattoos
@@ -1057,7 +1064,7 @@ index beba3c5..3830cff 100644
      case 45: return 40;                                           // grills
      default: return -1;
      }
-@@ -405,6 +454,8 @@ int wd_kind_of(uint32_t h)
+@@ -413,6 +462,8 @@ int wd_kind_of(uint32_t h)
      if (g_wd_mask_ids.count(h))
          return 19;
      if (const uint32_t sl = wd_slot(h)) {
@@ -1066,7 +1073,7 @@ index beba3c5..3830cff 100644
          const auto it = g_wd_slot_kind.find(sl);
          if (it != g_wd_slot_kind.end()) {
              const int k = it->second;
-@@ -416,6 +467,13 @@ int wd_kind_of(uint32_t h)
+@@ -424,6 +475,13 @@ int wd_kind_of(uint32_t h)
      }
      return wd_kind_by_page(h);
  }
@@ -1080,7 +1087,7 @@ index beba3c5..3830cff 100644
  // A hair style the game's barbers and salons sell: a catalog Hairstyle, or the hair piece one becomes on a body (not
  // its colour part). In the game's own outfit of a played character it is a choice made in the game (look_sub,
  // plugin.cpp; the look's own pieces and Lucia's stock hair are told apart there). Lucia's own hair is not in the
-@@ -556,6 +614,8 @@ bool wd_in_kind(int k, uint32_t h)
+@@ -565,6 +623,8 @@ bool wd_in_kind(int k, uint32_t h)
      // own category. Putting on a replacement still uses physical places.
      if ((kind == 19 && k == 17) || (kind == 17 && k == 19))
          return false;
@@ -1089,7 +1096,7 @@ index beba3c5..3830cff 100644
      if (k < 0 || k >= static_cast<int>(g_wd_kind_slots.size()))
          return false;
      return wd_share_place(wd_places(h), g_wd_kind_slots[k]);
-@@ -859,6 +919,11 @@ std::vector<Item> wd_merge(const std::vector<Item>& cur, const WearSet& w0, bool
+@@ -890,6 +950,11 @@ std::vector<Item> wd_merge(const std::vector<Item>& cur, const WearSet& w0, bool
      }
      const bool full_on = !bare && w.any_on(wd_full_body), tb_on = !bare && w.any_on(wd_top_bottom);
      const bool hat_on = !bare && w.has(17) && !w.kinds.at(17).empty(), helmet_on = !bare && w.has(18) && !w.kinds.at(18).empty();
@@ -1101,7 +1108,7 @@ index beba3c5..3830cff 100644
      std::vector<Item> out;
      Item live_tint{};
      out.reserve(cur.size() + picked.size() + 4);
-@@ -913,8 +978,10 @@ std::vector<Item> wd_merge(const std::vector<Item>& cur, const WearSet& w0, bool
+@@ -944,8 +1009,10 @@ std::vector<Item> wd_merge(const std::vector<Item>& cur, const WearSet& w0, bool
          for (auto it = w.kinds.begin(); !off && it != w.kinds.end(); ++it)
              if (it->second.empty() && !w.partial(it->first) && !(bare && wd_cloth(it->first)) && wd_in_kind(it->first, i.h))
                  off = true;  // that kind taken off
@@ -1114,7 +1121,7 @@ index beba3c5..3830cff 100644
          if (!off && k >= 0 && (((blocked & wd_bit(k)) && !under_layer(i, k)) || (!stock && !wd_additive(k) && ((full_on && wd_top_bottom(k)) || (tb_on && wd_full_body(k)))) ||
                                 (hat_on && k == 18) || (helmet_on && k == 17)))
              off = true;
-@@ -947,7 +1014,7 @@ std::vector<Item> wd_merge(const std::vector<Item>& cur, const WearSet& w0, bool
+@@ -978,7 +1045,7 @@ std::vector<Item> wd_merge(const std::vector<Item>& cur, const WearSet& w0, bool
          if (!w.has(k) && !(bare && wd_cloth(k)) && !(helmet_on && k == 17) && !(hat_on && k == 18) &&
              !(blocked & wd_bit(k)) && (stock || wd_additive(k) || (!(full_on && (wd_top_bottom(k) || wd_full_body(k))) && !(tb_on && wd_full_body(k)))))
              for (const auto& x : v)
@@ -1123,7 +1130,7 @@ index beba3c5..3830cff 100644
                      out.push_back(x);
      // Copy face: last, over whatever the body wears (its own head, a whole look's, a shop's). Only once the face is
      // checked and its owner is in memory - until then the body keeps the head it has (never a body without one).
-@@ -1156,7 +1223,7 @@ struct WdPage {
+@@ -1291,7 +1358,7 @@ struct WdPage {
      std::vector<int> kinds;
  };
  const WdPage WD_PAGES[] = {
@@ -1132,7 +1139,7 @@ index beba3c5..3830cff 100644
      {"Makeup and nails", "makeup and nails", {36, 37}},
      {"Tattoos", "tattoos", {38}},
      {"Clothes", "clothes", {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 29, 10, 11, 12, 13, 14, 15, 16, 26, 27, 28, 30}},
-@@ -1167,5 +1234,5 @@ const char* const WD_SHORT[] = {"Tops", "Shirts", "Sweatshirts", "Hoodies", "Jac
+@@ -1302,5 +1369,5 @@ const char* const WD_SHORT[] = {"Tops", "Shirts", "Sweatshirts", "Hoodies", "Jac
                                  "Pants", "Shorts", "Skirts", "Bikini", "Leggings", "Shoes", "Socks", "Hats", "Helmets", "Masks",
                                  "Glasses", "Headphones", "Necklaces", "Watches", "Bracelets", "Rings", "Gloves", "Bags", "Armor", "Outfits",
                                  "Other", "Hairstyle", "Hair colour", "Beard", "Beard colour", "Eyebrows", "Makeup", "Nails", "Tattoos", "Piercings",
@@ -1140,10 +1147,10 @@ index beba3c5..3830cff 100644
 +                                "Grills", "Chest hair", "Other", "Body hair", "Armpit hair", "Leg hair", "Pubic hair", "Fine body hair", "Body hair colour", "Pubic hair colour"};
  static_assert(std::size(WD_SHORT) == std::size(wd::CATS), "a short name for every kind");
 diff --git a/source/src/wear_ui.inc b/source/src/wear_ui.inc
-index c34e5da..01d566a 100644
+index 7700534..d5d9753 100644
 --- a/source/src/wear_ui.inc
 +++ b/source/src/wear_ui.inc
-@@ -125,7 +125,7 @@ const char* const WD_ONE[] = {"top", "shirt", "sweatshirt", "hoodie", "jacket",
+@@ -127,7 +127,7 @@ const char* const WD_ONE[] = {"top", "shirt", "sweatshirt", "hoodie", "jacket",
                                "pants", "shorts", "skirt", "bikini bottom", "leggings", "shoes", "socks", "hat", "helmet", "mask",
                                "glasses", "headphones", "necklace", "watch", "bracelet", "ring", "gloves", "bag", "armor", "outfit",
                                "piece", "hair", "hair colour", "beard", "beard colour", "eyebrows", "makeup", "nails", "tattoo", "piercing",
@@ -1151,8 +1158,8 @@ index c34e5da..01d566a 100644
 +                              "grills", "chest hair", "piece", "torso/lower body hair", "armpit hair", "leg hair", "pubic hair", "fine body hair", "body hair colour", "pubic hair colour"};
  static_assert(std::size(WD_ONE) == std::size(wd::CATS), "a name for one of every kind");
  #include "wardrobe_more.inc"
- #include "stock_rows.inc"
-@@ -159,9 +159,10 @@ struct WdExtraBuild {
+ #include "may_not_show.inc"
+@@ -162,9 +162,10 @@ struct WdExtraBuild {
      bool before(uint32_t a, uint32_t b) const {
          const auto& x = rows[a];
          const auto& y = rows[b];
@@ -1164,7 +1171,7 @@ index c34e5da..01d566a 100644
          return x.label < y.label;
      }
      // Bottom-up stable merge. A large category can yield inside a merge.
-@@ -201,10 +202,12 @@ struct WdExtraBuild {
+@@ -204,10 +205,12 @@ struct WdExtraBuild {
              if (slice.expired()) return false;
              const auto& e = entries[accepted++];
              if (byId.count(e.h)) continue;
@@ -1180,7 +1187,7 @@ index c34e5da..01d566a 100644
              auto& x = rows.back();
              x.featured = e.featured;
              if (e.featured) x.low += " furry animal novelty costume fox cat";
-@@ -289,7 +292,6 @@ void wd_extra_build(WdSlice slice = {})
+@@ -293,7 +296,6 @@ void wd_extra_build(WdSlice slice = {})
          note(zt::HEADS);
          note(zt::BODY_UPPER);
          note(zt::BODY_LOWER);
@@ -1188,7 +1195,7 @@ index c34e5da..01d566a 100644
          note(zt::BARE_LAYERS);
          // The live model owns the hair, not the name hash.
          build.add(WD_LUCIA_HAIR, WD_BASE, 0x6B13B6B43F959856ull, 31, 2, "Lucia's own hair");
-@@ -304,7 +306,7 @@ void wd_extra_build(WdSlice slice = {})
+@@ -308,7 +310,7 @@ void wd_extra_build(WdSlice slice = {})
          if (wd_find(p.h) || g_wd_item_piece.count(p.h) || build.byId.count(p.h))
              continue;  // the catalog's own, or a part of one of its pieces
          const bool known = is_wearable(p.h) || appear_sub(p.h) >= 0;
@@ -1197,7 +1204,7 @@ index c34e5da..01d566a 100644
              (!known && body_places.count(wd_slot(p.h)))) {
              continue;
          }
-@@ -313,7 +315,10 @@ void wd_extra_build(WdSlice slice = {})
+@@ -317,7 +319,10 @@ void wd_extra_build(WdSlice slice = {})
          const auto& who = g_people[it->second];
          if (vise::game::model_hash64(who.first.c_str()) != m) continue;
          const int sx = cc_sex(who.first, cc_tag(who.first));
@@ -1207,9 +1214,9 @@ index c34e5da..01d566a 100644
 +            psex = bh_sex;
 +        build.add(p.h, p.v, m, k, psex, who.second + "'s " + WD_ONE[k]);
      }
-     if (!build.finish(slice) || slice.expired()) return;
-     build.publish();
-@@ -423,7 +428,7 @@ int look_off(uint32_t h, bool woman)
+     // Starred rows of an earlier session that this one does not have.
+     if (wd_load_kept())
+@@ -435,7 +440,7 @@ int look_off(uint32_t h, bool woman)
      if (g_cfg.look_unknown)
          return 0;
      const int sub = appear_sub(h), k = wd_kind_of(h);
@@ -1218,7 +1225,7 @@ index c34e5da..01d566a 100644
          return 2;
      if (is_known_identity(h) || k >= 0 || wd_piece_of_item(h) || look_pp_has(h))
          return 0;
-@@ -660,6 +665,11 @@ bool wd_extra_visible(const WdExtra& x, int sex)
+@@ -687,6 +692,11 @@ bool wd_extra_visible(const WdExtra& x, int sex)
          const int body = sex ? sex : wd_clothing_body();
          return !g_pe.on && body && (g_wd_wear_any || wd_fits_sex(x.sex, body));
      }
@@ -1230,7 +1237,7 @@ index c34e5da..01d566a 100644
      return x.kind == 19 || (x.kind == 32 && !g_pe.on) || wd_fits_sex(x.sex, sex);
  }
  std::vector<int> wd_page_kinds(int page, int sex)
-@@ -1084,6 +1094,8 @@ void wd_build(CcView& v, int page)
+@@ -1134,6 +1144,8 @@ void wd_build(CcView& v, int page)
          ai_rows(v,page,kinds);
      }
  #endif
@@ -1239,8 +1246,8 @@ index c34e5da..01d566a 100644
      g_wd_strip_kinds.clear();
      if (kinds.size() > 1)  // shop-ui: the kinds are a strip under the tabs (Left/Right or a click); a picked kind has a mark
          for (size_t c = 0; c < kinds.size(); ++c) {
-@@ -1451,7 +1463,7 @@ void wd_press(int act, int arg, int chip)
-             logf("mask pick: %s on %s, slot %08x, state %08x", plabel.c_str(), who.c_str(), wd_slot(p.h), p.v);
+@@ -1556,7 +1568,7 @@ void wd_press(int act, int arg, int chip)
+         const bool closedInk = k == 38 && w.ink_only();
          if (!w.has(k)) {
              wd_note_was(w, k);
 -            auto worn = wd_stack(k) ? wd_worn_in(g_wd_seen, k) : std::vector<Item>{};
@@ -1248,7 +1255,7 @@ index c34e5da..01d566a 100644
              if (wd_additive(k)) {
                  for (auto x : g_wd_seen)
                      if (wd_kind_of(x.h)==k && wd_find(x.h) && !wd_item_in(worn,x.h) && worn.size()<64) worn.push_back(x);
-@@ -1521,6 +1533,16 @@ void wd_press(int act, int arg, int chip)
+@@ -1628,6 +1640,16 @@ void wd_press(int act, int arg, int chip)
              if (k != 38 && !pl.empty())
                  v.erase(std::remove_if(v.begin(), v.end(), [&](const Item& x) { return wd_share_place(wd_places(x.h), pl); }), v.end());
              v.push_back(p);
@@ -1265,10 +1272,10 @@ index c34e5da..01d566a 100644
          } else {
              if (v.size() == 1 && v[0].h == p.h && !wd_state_change(v[0], p)) {
                  if (replaced)
-@@ -4141,6 +4163,10 @@ struct WdReadback {
- };
+@@ -4536,6 +4558,10 @@ struct WdReadback {
  WdReadback g_wd_readback;
  namespace garment { void tick(bool preserve); bool pending(); }
+ namespace her_clothes { bool on_its_way(); }  // her_clothes.inc
 +bool nk_editor_world_busy()
 +{
 +    return g_cc.open || g_subj.on || g_wd_keep.st == 1 || (g_wd_keep_kick > 0 && g_now - g_wd_keep_kick < 0.6);
@@ -1276,7 +1283,7 @@ index c34e5da..01d566a 100644
  void wd_keep_tick()
  {
      // Reopening releases the request, but a visit without edits can still
-@@ -4287,6 +4313,8 @@ void wd_keep_tick()
+@@ -4690,6 +4716,8 @@ void wd_keep_tick()
      // editor closed on Jason's copy with Lucia played, and in that pass she was still taken for him - his look with his
      // set laid over it, his body hair with them, was asked for and put on her a second later.
      // A failed read can hide a cancelled preview. Time the next valid choice from scratch.
@@ -1285,7 +1292,7 @@ index c34e5da..01d566a 100644
      if (!who_fresh()) {
          fresh_since.clear();
          static double said = -1e9;
-@@ -4539,7 +4567,7 @@ void wd_keep_tick()
+@@ -4947,7 +4975,7 @@ void wd_keep_tick()
              continue;
          }
          auto& v = g_wear.kinds[p->cat];

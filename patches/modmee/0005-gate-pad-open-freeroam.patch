@@ -1,0 +1,59 @@
+diff --git a/source/src/creator.inc b/source/src/creator.inc
+index 18d6fe5..75fe5ae 100644
+--- a/source/src/creator.inc
++++ b/source/src/creator.inc
+@@ -3564,6 +3564,38 @@ void cc_editor_key_unused()
+         logf("creator: the editor's key was pressed while %s - nothing done", wnd ? "another program's window is in front" : "no window is in front");
+     }
+ }
++// Gate opening Modmee via gamepad combo (e.g. RB+D-Right) to on-foot, unpaused,
++// non-Photo-Studio, non-cutscene freeroam so a back paddle mapped to RB never opens
++// the editor mid-drive or inside Photo Studio.
++bool cc_pad_open_freeroam_ok()
++{
++    {
++        vise::NativeCall nc{};
++        if (!call(0x6F9A64F38E2B40A7ULL, nc) || nc.return_bool())  // DLC::GET_IS_LOADING_SCREEN_ACTIVE
++            return false;
++    }
++    {
++        vise::NativeCall nc{};
++        if (!call(0x720E1FEEB8C2F549ULL, nc) || nc.return_u32() != 0u)  // MISC::_GET_PAUSE_STATE_FLAGS (Pause + Photo Mode 0x80)
++            return false;
++    }
++    {
++        vise::NativeCall nc{};
++        if (!call(0x5729033625EDA6F2ULL, nc) || nc.return_bool())  // ANIMSCENE::_IS_CUTSCENE_PLAYING
++            return false;
++    }
++    {
++        vise::NativeCall nc{};
++        nc.push_handle(real_player_ped());
++        nc.push_bool(false);
++        nc.push_bool(false);
++        nc.push_bool(false);
++        if (!call(0xE2DA35F466854298ULL, nc) || nc.return_bool())  // PED::IS_PED_IN_ANY_VEHICLE
++            return false;
++    }
++    return true;
++}
++
+ CcPadHit cc_pad_tick(bool front,bool model=false)
+ {
+     CcPadHit h;
+@@ -3613,9 +3645,12 @@ CcPadHit cc_pad_tick(bool front,bool model=false)
+     const uint32_t c = g_cpad.combo;
+     // all down, the last-named one just now (a mute does not count here: closing again works while one is still held). Only in
+     // that order: the game's own partner switch is the other way round (D-pad Right held for its menu, then RB), and must never
+-    // open the editor.
+-    if (c && (b & c) == c && (fresh & g_cpad.combo_last)) {
+-        if (front || (!(g_cc.open||model) && cc_front())) {
++    // open the editor. Also reject LB when LB is not part of the configured combo (avoids VODKA LB+RB+* chords), and gate
++    // opening fresh from gameplay to on-foot, unpaused, non-Photo-Studio, non-cutscene freeroam.
++    const bool lb_conflict = ((c & cpad::LB) == 0u) && ((b & cpad::LB) != 0u);
++    if (c && !lb_conflict && (b & c) == c && (fresh & g_cpad.combo_last)) {
++        const bool is_open_now = (g_cc.open || model);
++        if (is_open_now ? front : (cc_front() && cc_pad_open_freeroam_ok())) {
+             h.toggle = true;
+             g_cpad.used = g_now;
+         }

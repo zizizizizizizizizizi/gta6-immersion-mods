@@ -231,11 +231,8 @@ public:
         for (size_t i = 0; i < kMaxStationHudSlots; ++i) {
             slots_[i].primary_hash.store(0u, std::memory_order_relaxed);
             slots_[i].secondary_hash.store(0u, std::memory_order_relaxed);
-            slots_[i].song_hash.store(0u, std::memory_order_relaxed);
-            slots_[i].artist_hash.store(0u, std::memory_order_relaxed);
-            slots_[i].on_air_custom.store(0u, std::memory_order_relaxed);
-            slots_[i].force_override.store(0u, std::memory_order_relaxed);
-            slots_[i].preduck_eligible.store(0u, std::memory_order_relaxed);
+            write_slot_atomic(slots_[i], 0u, 0u, false, false, false);
+            slots_[i].seq.store(0u, std::memory_order_release);
             ctrl_[i] = ControlState{};
         }
         observed_count_ = 0u;
@@ -303,9 +300,7 @@ public:
             ctrl.owned_song_hash != 0u && ctrl.owned_artist_hash != 0u &&
             !is_avoided_vanilla(ctrl.owned_song_hash) &&
             !is_hash_owned_by_other_station(bank_idx, ctrl.owned_song_hash)) {
-            slot.force_override.store(force_override ? 1u : 0u, std::memory_order_release);
-            slot.preduck_eligible.store(preduck_eligible ? 1u : 0u, std::memory_order_release);
-            slot.on_air_custom.store(1u, std::memory_order_release);
+            write_slot_atomic(slot, ctrl.owned_song_hash, ctrl.owned_artist_hash, true, force_override, preduck_eligible);
             out_song_hash   = ctrl.owned_song_hash;
             out_artist_hash = ctrl.owned_artist_hash;
             return true;
@@ -354,12 +349,9 @@ public:
             return false;
         }
 
-        // Publish new hashes atomically BEFORE clearing the previous pair (zero race window!).
-        slot.song_hash.store(chosen.song_hash, std::memory_order_relaxed);
-        slot.artist_hash.store(chosen.artist_hash, std::memory_order_relaxed);
-        slot.force_override.store(force_override ? 1u : 0u, std::memory_order_relaxed);
-        slot.preduck_eligible.store(preduck_eligible ? 1u : 0u, std::memory_order_relaxed);
-        slot.on_air_custom.store(1u, std::memory_order_release);
+        // Publish new (song_hash, artist_hash, flags) atomically under seqlock BEFORE clearing
+        // the previous pair so concurrent HUD/audio readers NEVER observe a torn pair!
+        write_slot_atomic(slot, chosen.song_hash, chosen.artist_hash, true, force_override, preduck_eligible);
 
         if (old_song != 0u && old_song != chosen.song_hash) {
             clear_fn(old_song);
@@ -449,11 +441,7 @@ public:
         auto& slot = slots_[bank_idx];
         auto& ctrl = ctrl_[bank_idx];
 
-        slot.on_air_custom.store(0u, std::memory_order_release);
-        slot.force_override.store(0u, std::memory_order_release);
-        slot.preduck_eligible.store(0u, std::memory_order_release);
-        slot.song_hash.store(0u, std::memory_order_release);
-        slot.artist_hash.store(0u, std::memory_order_release);
+        write_slot_atomic(slot, 0u, 0u, false, false, false);
 
         if (ctrl.owned_song_hash != 0u) {
             clear_fn(ctrl.owned_song_hash);
@@ -471,19 +459,34 @@ public:
     void set_station_flags(size_t bank_idx, bool force_override, bool preduck_eligible) noexcept
     {
         if (bank_idx >= kMaxStationHudSlots) return;
-        slots_[bank_idx].force_override.store(force_override ? 1u : 0u, std::memory_order_release);
-        slots_[bank_idx].preduck_eligible.store(preduck_eligible ? 1u : 0u, std::memory_order_release);
+        auto& slot = slots_[bank_idx];
+        const uint32_t sh = slot.song_hash.load(std::memory_order_relaxed);
+        const uint32_t ah = slot.artist_hash.load(std::memory_order_relaxed);
+        const bool on_air = (slot.on_air_custom.load(std::memory_order_relaxed) != 0u);
+        write_slot_atomic(slot, sh, ah, on_air, force_override, preduck_eligible);
+    }
+
+    // Clears preduck_eligible on ALL stations atomically (e.g. cutscene/pause/loading)
+    // while preserving pre-published HUD labels so gameplay resume has zero HUD flicker.
+    void clear_all_preduck_eligible() noexcept
+    {
+        const size_t n = station_count_.load(std::memory_order_relaxed);
+        for (size_t i = 0; i < n && i < kMaxStationHudSlots; ++i) {
+            auto& slot = slots_[i];
+            if (slot.preduck_eligible.load(std::memory_order_relaxed) == 0u) continue;
+            const uint32_t sh = slot.song_hash.load(std::memory_order_relaxed);
+            const uint32_t ah = slot.artist_hash.load(std::memory_order_relaxed);
+            const bool on_air = (slot.on_air_custom.load(std::memory_order_relaxed) != 0u);
+            const bool fo     = (slot.force_override.load(std::memory_order_relaxed) != 0u);
+            write_slot_atomic(slot, sh, ah, on_air, fo, false);
+        }
     }
 
     // Updates on-air pre-duck eligibility without publishing HUD labels (used when HudTextOverride=0).
     void set_station_preduck_only(size_t bank_idx, bool on_air_custom, bool preduck_eligible) noexcept
     {
         if (bank_idx >= kMaxStationHudSlots) return;
-        slots_[bank_idx].song_hash.store(0u, std::memory_order_relaxed);
-        slots_[bank_idx].artist_hash.store(0u, std::memory_order_relaxed);
-        slots_[bank_idx].force_override.store(0u, std::memory_order_relaxed);
-        slots_[bank_idx].preduck_eligible.store(preduck_eligible ? 1u : 0u, std::memory_order_relaxed);
-        slots_[bank_idx].on_air_custom.store(on_air_custom ? 1u : 0u, std::memory_order_release);
+        write_slot_atomic(slots_[bank_idx], 0u, 0u, on_air_custom, false, preduck_eligible);
     }
 
     template <typename ClearFn>
@@ -495,7 +498,8 @@ public:
         }
     }
 
-    // Wait-free lookup usable from ANY thread (HUD text detours + audio thread Hook 4).
+    // Wait-free bounded-seqlock lookup usable from ANY thread (HUD text detours + audio thread Hook 4/5).
+    // Guarantees song_hash, artist_hash, and flags are ALWAYS read as an atomically consistent snapshot.
     StationHudLookup lookup_by_station_hash(uint32_t station_hash) const noexcept
     {
         StationHudLookup res{};
@@ -506,13 +510,32 @@ public:
             const uint32_t h2 = slots_[i].secondary_hash.load(std::memory_order_relaxed);
             if (station_hash == h1 || (h2 != 0u && station_hash == h2)) {
                 res.found = true;
-                if (slots_[i].on_air_custom.load(std::memory_order_acquire) != 0u) {
-                    res.on_air_custom    = true;
-                    res.force_override   = (slots_[i].force_override.load(std::memory_order_relaxed) != 0u);
-                    res.preduck_eligible = (slots_[i].preduck_eligible.load(std::memory_order_relaxed) != 0u);
-                    res.song_hash        = slots_[i].song_hash.load(std::memory_order_relaxed);
-                    res.artist_hash      = slots_[i].artist_hash.load(std::memory_order_relaxed);
+                const auto& slot = slots_[i];
+                constexpr uint32_t kMaxSeqlockRetries = 8u;
+                for (uint32_t attempt = 0u; attempt < kMaxSeqlockRetries; ++attempt) {
+                    const uint32_t s1 = slot.seq.load(std::memory_order_acquire);
+                    if ((s1 & 1u) != 0u) {
+                        continue; // Writer active; retry without blocking
+                    }
+                    const uint8_t  on_air   = slot.on_air_custom.load(std::memory_order_relaxed);
+                    const uint8_t  force_ov = slot.force_override.load(std::memory_order_relaxed);
+                    const uint8_t  preduck  = slot.preduck_eligible.load(std::memory_order_relaxed);
+                    const uint32_t sh       = slot.song_hash.load(std::memory_order_relaxed);
+                    const uint32_t ah       = slot.artist_hash.load(std::memory_order_relaxed);
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    const uint32_t s2 = slot.seq.load(std::memory_order_relaxed);
+                    if (s1 == s2) {
+                        if (on_air != 0u) {
+                            res.on_air_custom    = true;
+                            res.force_override   = (force_ov != 0u);
+                            res.preduck_eligible = (preduck != 0u);
+                            res.song_hash        = sh;
+                            res.artist_hash      = ah;
+                        }
+                        return res;
+                    }
                 }
+                // Fail-closed if writer remained active across all bounded retries (never return torn pair).
                 return res;
             }
         }
@@ -534,6 +557,7 @@ private:
     static constexpr size_t kMaxObservedFallback = 6u;
 
     struct AtomicSlot {
+        std::atomic<uint32_t> seq{0u}; // Even = quiescent, odd = writer updating fields
         std::atomic<uint32_t> primary_hash{0u};
         std::atomic<uint32_t> secondary_hash{0u};
         std::atomic<uint32_t> song_hash{0u};
@@ -542,6 +566,24 @@ private:
         std::atomic<uint8_t>  force_override{0u};
         std::atomic<uint8_t>  preduck_eligible{0u};
     };
+
+    static void write_slot_atomic(AtomicSlot& slot,
+                                  uint32_t song_h,
+                                  uint32_t artist_h,
+                                  bool on_air,
+                                  bool force_ov,
+                                  bool preduck_el) noexcept
+    {
+        const uint32_t s = slot.seq.load(std::memory_order_relaxed);
+        slot.seq.store(s + 1u, std::memory_order_release);
+        std::atomic_thread_fence(std::memory_order_release);
+        slot.song_hash.store(song_h, std::memory_order_relaxed);
+        slot.artist_hash.store(artist_h, std::memory_order_relaxed);
+        slot.on_air_custom.store(on_air ? 1u : 0u, std::memory_order_relaxed);
+        slot.force_override.store(force_ov ? 1u : 0u, std::memory_order_relaxed);
+        slot.preduck_eligible.store(preduck_el ? 1u : 0u, std::memory_order_relaxed);
+        slot.seq.store(s + 2u, std::memory_order_release);
+    }
 
     struct ControlState {
         uint8_t     toggle                = 0u;

@@ -1,21 +1,21 @@
-<#
+﻿<#
 .SYNOPSIS
     Safe, SHA-256-verified installer and updater for this GTA VI (1.0.2.1) VISE mod pack.
 
 .DESCRIPTION
     Modular pick-and-choose installer and updater for GTA VI (1.0.2.1) VISE immersion & QoL mods.
     Pick individual mods with -Mods or -Interactive (numbered checklist), or install all of them.
-    Verifies SHA-256 hashes before copying, refuses to run while vodka.exe is open (unless
-    -AllowRunning), creates a timestamped backup of any replaced files, preserves existing .ini
-    config files by default (unless -ForceConfigs), preserves disabled mods in disabled\, and
-    never touches saves, shader cache, custom radio music, vodka.exe, or personal Modmee files.
+    Verifies SHA-256 hashes before copying, refuses to run while tequila.exe or vodka.exe is open
+    (unless -AllowRunning), creates a timestamped backup of any replaced files, preserves existing
+    .ini config files by default (unless -ForceConfigs), preserves disabled mods in disabled\, and
+    never touches saves, shader cache, custom radio music, runner binaries, or personal Modmee files.
 
 .EXAMPLE
-    .\Install-Or-Update.ps1 -InstallRoot "C:\Games\GTA6-Vodka" -Interactive
+    .\Install-Or-Update.ps1 -InstallRoot "C:\Games\GTA6-Tequila" -Interactive
 .EXAMPLE
-    .\Install-Or-Update.ps1 -InstallRoot "C:\Games\GTA6-Vodka" -DryRun
+    .\Install-Or-Update.ps1 -InstallRoot "C:\Games\GTA6-Tequila" -DryRun
 .EXAMPLE
-    .\Install-Or-Update.ps1 -InstallRoot "C:\Games\GTA6-Vodka" -Mods custom_radio,fair_cops,world_seating
+    .\Install-Or-Update.ps1 -InstallRoot "C:\Games\GTA6-Tequila" -Mods custom_radio,fair_cops,world_seating
 #>
 [CmdletBinding()]
 param(
@@ -41,10 +41,11 @@ if (-not (Test-Path -LiteralPath $manifestPath)) {
 
 $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
 
-# 1. Verify target install looks like a real VODKA + VISE install
+# 1. Verify target install looks like a real Tequila or VODKA + VISE install
+$tequilaExe = Join-Path $InstallRoot 'bin\tequila.exe'
 $vodkaExe = Join-Path $InstallRoot 'bin\vodka.exe'
-if (-not (Test-Path -LiteralPath $vodkaExe)) {
-    throw "bin\vodka.exe not found under InstallRoot '$InstallRoot'. Pass the folder containing bin\vodka.exe."
+if ((-not (Test-Path -LiteralPath $tequilaExe)) -and (-not (Test-Path -LiteralPath $vodkaExe))) {
+    throw "Neither bin\tequila.exe nor bin\vodka.exe found under InstallRoot '$InstallRoot'. Pass the folder containing bin\tequila.exe or bin\vodka.exe."
 }
 
 $viseCore = Join-Path $InstallRoot 'bin\vise_core.dll'
@@ -54,9 +55,9 @@ if (-not (Test-Path -LiteralPath $viseCore)) {
 
 # 2. Refuse to modify files while the game is running
 if (-not $AllowRunning) {
-    $running = Get-Process -Name 'vodka' -ErrorAction SilentlyContinue
-    if ($running) {
-        throw "vodka.exe is currently running (PID $($running[0].Id)). Close the game before installing or updating mods."
+    $running = @(Get-Process -Name 'tequila', 'vodka' -ErrorAction SilentlyContinue)
+    if ($running.Count -gt 0) {
+        throw "$($running[0].ProcessName).exe is currently running (PID $($running[0].Id)). Close the game before installing or updating mods."
     }
 }
 
@@ -217,11 +218,23 @@ if ($needsPromptHub) {
 if (($selectedIds -contains 'gym_showers') -and -not ($selectedIds -contains 'shower_cam_unlock')) {
     Write-Host "[TIP] gym_showers works great with shower_cam_unlock (360-degree camera in gym showers)." -ForegroundColor DarkCyan
 }
+if (($selectedIds -contains 'motel_sleep') -and -not ($selectedIds -contains 'sleep_rest_bridge')) {
+    Write-Host "[TIP] Add sleep_rest_bridge alongside motel_sleep for true upstream Story Vitals tiredness reset & Well-Rested wake-up buff for both protagonists." -ForegroundColor DarkCyan
+}
+if (($selectedIds -contains 'sleep_rest_bridge') -and -not ($selectedIds -contains 'motel_sleep')) {
+    Write-Host "[TIP] sleep_rest_bridge is the Story Vitals bridge for motel_sleep — install motel_sleep as well to unlock motels, campers, couches, and car naps." -ForegroundColor DarkCyan
+}
 if (($selectedIds -contains 'motel_sleep') -and -not ($selectedIds -contains 'world_seating')) {
     Write-Host "[TIP] motel_sleep works standalone; add world_seating if you also want 8h naps on benches and chairs." -ForegroundColor DarkCyan
 }
 if (($selectedIds -contains 'fair_cops') -and -not ($selectedIds -contains 'innocent_bystander')) {
     Write-Host "[TIP] fair_cops pairs well with innocent_bystander (stops unfair blame on you while cops go after NPC aggressors)." -ForegroundColor DarkCyan
+}
+if (($selectedIds -contains 'good_samaritans') -and -not ($selectedIds -contains 'innocent_bystander')) {
+    Write-Host "[TIP] good_samaritans pairs well with innocent_bystander (shares pre-hit self-defense state so defending yourself stays clean)." -ForegroundColor DarkCyan
+}
+if (($selectedIds -contains 'criminal_profile_rework') -and -not ($selectedIds -contains 'innocent_bystander')) {
+    Write-Host "[TIP] criminal_profile_rework pairs well with innocent_bystander (suppresses profile penalties during verified self-defense & Good Samaritan defense)." -ForegroundColor DarkCyan
 }
 
 if ($selectedIds -contains 'custom_radio') {

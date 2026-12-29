@@ -88,36 +88,63 @@ struct StationDef {
     const char* display_name;
     const char* internal_name;
     uint32_t    primary_hash;
-    uint32_t    secondary_hash; // Optional alias hash (e.g. Worldwide FM tracklist mode)
+    uint32_t    secondary_hash;      // Optional alias hash (e.g. Worldwide FM tracklist mode)
+    uint32_t    vanilla_track_count; // Exact audio.rpf music track count (0 = talk/unknown -> fallback)
 };
+
+inline constexpr uint32_t kDefaultVanillaTrackFallback = 35u;
 
 // All 24 GTA VI v1.0.2.1 radio stations, binary-verified against audio.rpf TYPE_STATION.
 inline constexpr std::array<StationDef, 24> kStations = {{
-    {"afrobank_fm",             "AfroBank FM",                "radio_afrobank_fm",          0xF3992334u, 0u},
-    {"back_country_radio",      "Back Country Radio",         "radio_back_country",         0xF2082835u, 0u},
-    {"circoloco_records_radio", "CircoLoco Records Radio",    "radio_circoloco",            0xE3D4F136u, 0u},
-    {"cocoteo_fm",              "Cocoteo FM",                 "radio_cocoteo_fm",           0xA9A65866u, 0u},
-    {"dirty_south_classics",    "Dirty South Classics",       "radio_dirty_south_classics", 0xCBC02B72u, 0u},
-    {"emotion_98_3",            "Emotion 98.3",               "radio_emotion",              0x6C585BECu, 0u},
-    {"flash_fm",                "Flash FM",                   "radio_flash_fm",             0x89290E4Eu, 0u},
-    {"gloriana_blues_radio",    "Gloriana Blues Radio",       "radio_gloriana_blues",       0xBD3EE99Fu, 0u},
-    {"honey_fm",                "Honey FM",                   "radio_honey_fm",             0xBD4F1E73u, 0u},
-    {"kaleidoscope_fm",         "Kaleidoscope FM",            "radio_kaleidoscope_fm",      0xEF31C3E4u, 0u},
-    {"leonida_jazz_radio",      "Leonida Jazz Radio",         "radio_leonida_jazz_radio",   0x0D1D1DEFu, 0u},
-    {"radio_la_ola",            "Radio La Ola",               "radio_la_ola",               0x1E46DD6Fu, 0u},
-    {"radio_on_u",              "Radio On-U",                 "radio_on_u",                 0x2D31AB60u, 0u},
-    {"stockyard_fm",            "Stockyard FM",               "radio_stockyard_fm",         0xCBECB4F9u, 0u},
-    {"symphony_fm",             "Symphony FM",                "radio_symphony_fm",          0x52D5C2C4u, 0u},
-    {"the_chamber",             "The Chamber 106.6",          "radio_the_chamber",          0x5869FB39u, 0u},
-    {"the_vault_radio",         "The Vault Radio",            "radio_the_vault",            0x914C61B6u, 0u},
-    {"the_wipe",                "The Wipe",                   "radio_the_wipe",             0xCBCA9AA8u, 0u},
-    {"thrillbilly_mud_club",    "Thrillbilly Mud Club",       "radio_mudclub",              0xFD094486u, 0u},
-    {"v_rock",                  "V-Rock",                     "radio_v_rock",               0xC93A6878u, 0u},
-    {"vice_city_fm",            "Vice City FM",               "radio_vice_city_fm",         0xF7AA5DA0u, 0u},
-    {"vcrr",                    "Vice City Rap Radio (VCRR)", "radio_vcrr",                 0xA7E557A1u, 0u},
-    {"wktt",                    "WKTT",                       "radio_wktt",                 0x8AA15692u, 0u},
-    {"worldwide_fm",            "Worldwide FM",               "radio_wwfm",                 0xACBC6409u, 0xD62AB46Eu},
+    {"afrobank_fm",             "AfroBank FM",                "radio_afrobank_fm",          0xF3992334u, 0u,          31u},
+    {"back_country_radio",      "Back Country Radio",         "radio_back_country",         0xF2082835u, 0u,          24u},
+    {"circoloco_records_radio", "CircoLoco Records Radio",    "radio_circoloco",            0xE3D4F136u, 0u,          27u},
+    {"cocoteo_fm",              "Cocoteo FM",                 "radio_cocoteo_fm",           0xA9A65866u, 0u,          30u},
+    {"dirty_south_classics",    "Dirty South Classics",       "radio_dirty_south_classics", 0xCBC02B72u, 0u,          39u},
+    {"emotion_98_3",            "Emotion 98.3",               "radio_emotion",              0x6C585BECu, 0u,          35u},
+    {"flash_fm",                "Flash FM",                   "radio_flash_fm",             0x89290E4Eu, 0u,          82u},
+    {"gloriana_blues_radio",    "Gloriana Blues Radio",       "radio_gloriana_blues",       0xBD3EE99Fu, 0u,          23u},
+    {"honey_fm",                "Honey FM",                   "radio_honey_fm",             0xBD4F1E73u, 0u,          56u},
+    {"kaleidoscope_fm",         "Kaleidoscope FM",            "radio_kaleidoscope_fm",      0xEF31C3E4u, 0u,          18u},
+    {"leonida_jazz_radio",      "Leonida Jazz Radio",         "radio_leonida_jazz_radio",   0x0D1D1DEFu, 0u,          36u},
+    {"radio_la_ola",            "Radio La Ola",               "radio_la_ola",               0x1E46DD6Fu, 0u,          25u},
+    {"radio_on_u",              "Radio On-U",                 "radio_on_u",                 0x2D31AB60u, 0u,          20u},
+    {"stockyard_fm",            "Stockyard FM",               "radio_stockyard_fm",         0xCBECB4F9u, 0u,          37u},
+    {"symphony_fm",             "Symphony FM",                "radio_symphony_fm",          0x52D5C2C4u, 0u,          15u},
+    {"the_chamber",             "The Chamber 106.6",          "radio_the_chamber",          0x5869FB39u, 0u,          22u},
+    {"the_vault_radio",         "The Vault Radio",            "radio_the_vault",            0x914C61B6u, 0u,          20u},
+    {"the_wipe",                "The Wipe",                   "radio_the_wipe",             0xCBCA9AA8u, 0u,           0u},
+    {"thrillbilly_mud_club",    "Thrillbilly Mud Club",       "radio_mudclub",              0xFD094486u, 0u,          18u},
+    {"v_rock",                  "V-Rock",                     "radio_v_rock",               0xC93A6878u, 0u,          69u},
+    {"vice_city_fm",            "Vice City FM",               "radio_vice_city_fm",         0xF7AA5DA0u, 0u,          72u},
+    {"vcrr",                    "Vice City Rap Radio (VCRR)", "radio_vcrr",                 0xA7E557A1u, 0u,          80u},
+    {"wktt",                    "WKTT",                       "radio_wktt",                 0x8AA15692u, 0u,           0u},
+    {"worldwide_fm",            "Worldwide FM",               "radio_wwfm",                 0xACBC6409u, 0xD62AB46Eu, 39u},
 }};
+
+inline constexpr uint64_t splitmix64(uint64_t z) noexcept
+{
+    z += 0x9E3779B97F4A7C15ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+
+// Equal per-song probability across vanilla + custom songs on a station:
+//   ini_vanilla_override > 0 -> explicit global override from CustomRadio.ini
+//   ini_vanilla_override <= 0 -> automatic per-station GTA VI vanilla music count (fallback 35)
+inline double compute_proportional_custom_prob(size_t healthy_custom_count,
+                                               uint32_t station_vanilla_count,
+                                               int ini_vanilla_override) noexcept
+{
+    if (healthy_custom_count == 0u) return 0.0;
+    const double v = static_cast<double>(
+        (ini_vanilla_override > 0)
+            ? static_cast<uint32_t>(ini_vanilla_override)
+            : (station_vanilla_count > 0u ? station_vanilla_count : kDefaultVanillaTrackFallback));
+    const double c = static_cast<double>(healthy_custom_count);
+    return c / (c + v);
+}
 
 struct StationAlias {
     const char* alias;

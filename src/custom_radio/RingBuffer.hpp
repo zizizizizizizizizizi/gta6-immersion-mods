@@ -139,6 +139,18 @@ public:
         return n;
     }
 
+    // Consumer-only (real-time audio thread): discards up to `frames` buffered frames in O(1).
+    uint32_t discard_frames(uint32_t frames) noexcept
+    {
+        if (frames == 0u) return 0u;
+        const uint32_t avail = available_read();
+        const uint32_t n = (frames < avail) ? frames : avail;
+        if (n == 0u) return 0u;
+        const uint32_t r = read_pos_.load(std::memory_order_relaxed);
+        read_pos_.store(r + n, std::memory_order_release);
+        return n;
+    }
+
 private:
     alignas(64) std::atomic<uint32_t> write_pos_{0u};
     alignas(64) std::atomic<uint32_t> read_pos_{0u};

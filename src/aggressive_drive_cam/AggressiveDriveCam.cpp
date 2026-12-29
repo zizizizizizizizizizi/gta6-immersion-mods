@@ -58,12 +58,13 @@
 namespace {
 
 constexpr const char* kPluginName    = "AggressiveDriveCam";
-constexpr const char* kPluginVersion = "1.6.0";
+constexpr const char* kPluginVersion = "1.7.0";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 // Verified GTA VI 1.0.2.1 (game_scarlett_master.exe) PE identity.
 constexpr uint32_t kExpectedCoffTimestamp = 0x6AF783D4u;
 constexpr uint64_t kExpectedImageSize     = 184995840ull; // 0x0B06D000
+constexpr uint64_t kMaxExpectedImageSize  = kExpectedImageSize + (16ull << 20); // allow native-PC appended sections (.pcdata/.pctext)
 
 // Verified hook RVAs (1.0.2.1 — inner callees of AutoCenterHelper::Update 0x00B69900;
 // zero overlap with VODKA v0.8.0's F8 callsite hook at 0x007C5EE1).
@@ -459,7 +460,7 @@ std::atomic<uint64_t> g_manual_look_skips{0u};
 std::atomic<uint64_t> g_drift_skips{0u};
 std::atomic<uint64_t> g_active_gas_turn_wakes{0u};
 
-// Diagnostic gate-skip telemetry (read only when DebugLog=1).
+// Diagnostic gate-skip telemetry (read only when DebugLog is enabled).
 std::atomic<uint64_t> g_diag_sup_calls{0u};
 std::atomic<uint64_t> g_diag_ori_calls{0u};
 std::atomic<uint64_t> g_diag_ori_not_elig{0u};
@@ -2113,23 +2114,42 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
     publish_drive_state(fwd_mps, effective_boost, g_smooth_gas, flags);
 }
 
-void rollback_registrations()
+bool unregister_hook_with_retry(const char* label, vise_handle_t& handle)
+{
+    if (!vise_handle_valid(handle)) {
+        return true;
+    }
+    vise_status_t st = VISE_OK;
+    for (int attempt = 0; attempt < 25; ++attempt) {
+        st = g_host.unregister_hook(handle);
+        if (st == VISE_OK || st == VISE_ERR_NOT_FOUND) {
+            handle = {};
+            return true;
+        }
+        if (st != VISE_ERR_UNAVAILABLE) {
+            break;
+        }
+        Sleep(1);
+    }
+    log_line(VISE_LOG_WARN, false,
+             "unregister_hook(%s #%u) still attached (%s) — keeping trampoline live for vanilla pass-through",
+             label, static_cast<unsigned>(handle.id), vise_status_name(st));
+    return false;
+}
+
+bool rollback_registrations()
 {
     g_shutting_down.store(true, std::memory_order_release);
     invalidate_drive_state(true);
 
     if (vise_handle_valid(g_tick_handle)) {
-        g_host.unregister_tick(g_tick_handle);
+        (void)g_host.unregister_tick(g_tick_handle);
         g_tick_handle = {};
     }
-    if (vise_handle_valid(g_hook_update_orientation)) {
-        g_host.unregister_hook(g_hook_update_orientation);
-        g_hook_update_orientation = {};
-    }
-    if (vise_handle_valid(g_hook_update_suppression)) {
-        g_host.unregister_hook(g_hook_update_suppression);
-        g_hook_update_suppression = {};
-    }
+
+    bool all_unregistered = true;
+    all_unregistered &= unregister_hook_with_retry("AutoCenterHelper::UpdateOrientation", g_hook_update_orientation);
+    all_unregistered &= unregister_hook_with_retry("AutoCenterHelper::UpdateSuppression", g_hook_update_suppression);
 
     // Brief grace period to close prologue-preemption window, then quiesce hooks & ticks.
     Sleep(2);
@@ -2141,7 +2161,9 @@ void rollback_registrations()
 
     const bool drained = (g_active_hook_calls.load(std::memory_order_acquire) == 0u &&
                           g_active_tick_calls.load(std::memory_order_acquire) == 0u);
-    if (drained) {
+    // Per vise.h:332, preserve g_orig_* trampolines whenever ANY hook failed to unregister so
+    // still-attached detours always forward cleanly to vanilla instead of dropping camera calls.
+    if (all_unregistered && drained) {
         g_orig_update_suppression.store(nullptr, std::memory_order_release);
         g_orig_update_orientation.store(nullptr, std::memory_order_release);
         std::atomic_ref<UpdateSuppressionFn>(g_orig_update_suppression_raw).store(nullptr, std::memory_order_release);
@@ -2174,6 +2196,7 @@ void rollback_registrations()
         g_last_genuine_look_ms = 0u;
         g_look_ramp_start_ms   = 0u;
     }
+    return all_unregistered && drained;
 }
 
 } // namespace
@@ -2218,7 +2241,8 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     }
 
     if (img.coff_timestamp != kExpectedCoffTimestamp ||
-        img.image_size != kExpectedImageSize ||
+        img.image_size < kExpectedImageSize ||
+        img.image_size > kMaxExpectedImageSize ||
         img.base_address == 0) {
         log_line(VISE_LOG_WARN, true,
                  "unsupported game build: ts=0x%08X size=%llu (expected ts=0x%08X size=%llu) — staying inert",
@@ -2332,10 +2356,7 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
         log_line(VISE_LOG_INFO, true, "shutdown: inert (no active hooks)");
     }
 
-    rollback_registrations();
-
-    if (g_active_hook_calls.load(std::memory_order_acquire) == 0u &&
-        g_active_tick_calls.load(std::memory_order_acquire) == 0u) {
+    if (rollback_registrations()) {
         g_host = vise::Host(nullptr);
     }
     close_log_file();

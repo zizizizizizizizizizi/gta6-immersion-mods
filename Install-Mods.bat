@@ -3,7 +3,7 @@ setlocal
 cd /d "%~dp0"
 set "ROOT=%~1"
 if "%ROOT%"=="" (
-    set /p "ROOT=Enter your GTA6-Vodka folder path (e.g. C:\Games\GTA6-Vodka): "
+    set /p "ROOT=Enter your GTA6-Tequila or GTA6-Vodka folder path (e.g. C:\Games\GTA6-Tequila): "
 )
 if exist ".git" (
     echo Pulling latest updates...

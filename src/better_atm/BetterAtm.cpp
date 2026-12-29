@@ -65,12 +65,13 @@
 namespace {
 
 constexpr const char* kPluginName    = "BetterAtm";
-constexpr const char* kPluginVersion = "3.2.0";
+constexpr const char* kPluginVersion = "3.3.0";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 // Verified GTA VI 1.0.2.1 (game_scarlett_master.exe) PE identity.
 constexpr uint32_t kExpectedCoffTimestamp = 0x6AF783D4u;
 constexpr uint64_t kExpectedImageSize     = 184995840ull; // 0x0B06D000
+constexpr uint64_t kMaxExpectedImageSize  = kExpectedImageSize + (16ull << 20); // allow native-PC appended sections (.pcdata/.pctext)
 
 // Verified hook & engine helper RVAs (1.0.2.1).
 constexpr uint64_t kRvaUiNotifyField         = 0x01517F10ull; // Hook 1: UIEVENTS::_EVENTS_UI_NOTIFY_FIELD_CHANGED
@@ -1000,11 +1001,19 @@ int64_t detect_vm_native_max(void* obj_start, uint64_t stepper_off,
             continue;
         if (val == caps.cash || val == caps.bank)
             continue;
-        // Prefer exact match with known dynamic room caps, or typical ATM cap multiples (e.g. $20,000)
+        // Prefer exact match with known dynamic room caps; otherwise only accept plausible
+        // large ATM per-transaction limit multiples (>= $5,000 and multiple of $5,000, e.g. $20,000)
+        // so small %100==0 ViewModel siblings (steps/presets/ms timers) can never mis-cap the stepper.
         if (val == caps.max_deposit || val == caps.max_withdraw) {
             return val;
         }
-        if ((val % 100) == 0 && (best_cap == 0 || val > best_cap)) {
+        if (val == caps.bank_cap || val == caps.wallet_cap ||
+            val == static_cast<int64_t>(g_cfg.min_step_dollars.load(std::memory_order_relaxed)) ||
+            val == static_cast<int64_t>(g_cfg.ramp_tier2_step.load(std::memory_order_relaxed)) ||
+            val == static_cast<int64_t>(g_cfg.ramp_tier3_step.load(std::memory_order_relaxed))) {
+            continue;
+        }
+        if (val >= 5000 && (val % 5000) == 0 && (best_cap == 0 || val > best_cap)) {
             best_cap = val;
         }
     }
@@ -1081,7 +1090,9 @@ void refresh_balances_main_thread()
     g_wallet_cap.store(caps.wallet_cap, std::memory_order_relaxed);
     const bool was_valid = g_balances_valid.exchange(true, std::memory_order_relaxed);
 
-    if (!was_valid || inv_changed) {
+    static void* s_last_logged_inv_ptr = nullptr;
+    if ((!was_valid || inv_changed) && (inv != s_last_logged_inv_ptr || g_cfg.debug_log.load(std::memory_order_relaxed))) {
+        s_last_logged_inv_ptr = inv;
         log_line(VISE_LOG_INFO, g_cfg.debug_log.load(std::memory_order_relaxed),
                  "player inventory resolved: inv=0x%p Cash=$%lld Bank=$%lld BankCap=$%lld WalletCap=$%lld",
                  inv,
@@ -1748,16 +1759,9 @@ bool rollback_registrations()
         reset_stepper_session_locked();
     }
 
+    // Per vise.h:332, g_orig_* trampolines remain callable for process lifetime; NEVER null them
+    // so any still-attached or late-entering detour always forwards cleanly to vanilla.
     if (drained) {
-        if (u_field)
-            std::atomic_ref<UiNotifyFieldFn>(g_orig_ui_notify_field).store(nullptr, std::memory_order_release);
-        if (u_move_item)
-            std::atomic_ref<InventoryMoveItemFn>(g_orig_move_item).store(nullptr, std::memory_order_release);
-        if (u_notify_obj)
-            std::atomic_ref<UiNotifyObjFn>(g_orig_ui_notify_obj).store(nullptr, std::memory_order_release);
-        if (u_field_hash)
-            std::atomic_ref<UiNotifyFieldHashFn>(g_orig_ui_notify_field_hash).store(nullptr, std::memory_order_release);
-
         if (all_unhooked && tick_detached) {
             g_last_inv_ptr         = nullptr;
             g_was_loading_prev     = false;
@@ -1843,7 +1847,8 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     }
 
     if (img.coff_timestamp != kExpectedCoffTimestamp ||
-        img.image_size != kExpectedImageSize ||
+        img.image_size < kExpectedImageSize ||
+        img.image_size > kMaxExpectedImageSize ||
         img.base_address == 0) {
         log_line(VISE_LOG_WARN, true,
                  "unsupported game build: ts=0x%08X size=%llu (expected ts=0x%08X size=%llu) — staying inert",

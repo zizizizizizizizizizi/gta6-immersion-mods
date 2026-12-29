@@ -1,13 +1,12 @@
 -- calm_drivers.luau
 -- Reduces ambient civilian driver road rage, aggressive driving, and bump/horn escalation
--- without touching cops, law vehicles, missions, hostile/gang peds, or active combat.
+-- without touching cops, law/EMS/fire vehicles, fleeing suspects, missions, hostile/gang peds, or active combat.
 -- Target: GTA VI 1.0.2.1 on VISE v0.5.2 (100% runtime-only, save-safe, no hotkeys, no overlay).
 --
 -- Verified 1.0.2.1 native ABI signatures (from VISE profiles/natives.1.0.2.1.json & binary RE):
 --   PLAYER::GET_PLAYER_INDEX                   ->i32
 --   PLAYER::IS_PLAYER_PLAYING                  i32->b
 --   PLAYER::PLAYER_PED_ID                      ->h
---   PLAYER::GET_PLAYER_WANTED_LEVEL            h->i32
 --   DLC::GET_IS_LOADING_SCREEN_ACTIVE          ->b
 --   STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS    ->b
 --   ANIMSCENE::_IS_CUTSCENE_PLAYING            ->b
@@ -33,17 +32,23 @@
 --   MISC::_GET_ENTITY_FROM_ITEM                i32->h
 --   VEHICLE::GET_DRIVER_OF_VEHICLE             h->h
 --   VEHICLE::_IS_LAW_ENFORCEMENT_VEHICLE       h->b
+--   VEHICLE::GET_VEHICLE_CLASS                 h->i32         (18 = Emergency: EMS/Fire/Police)
+--   VEHICLE::IS_VEHICLE_SIREN_ON               h->b
+--   LAW::_GET_LAW_FACTION_OF_PED               h->i32
 --   PED::_IS_PED_A_COP                         h->b
 --   PED::IS_PED_IN_ANY_VEHICLE                 h,b,b,b->b
 --   PED::GET_VEHICLE_PED_IS_USING              h,b->h
 --   PED::IS_PED_IN_COMBAT                      h,u64,u64->b   (ped, 0, 0 -> in combat with any target)
 --   PED::IS_PED_RESPONDING_TO_THREAT           h->b
+--   PED::IS_PED_FLEEING                        h->b
+--   PED::IS_PED_SHOOTING                       h->b
+--   PED::IS_PED_JACKING                        h->b
+--   TASK::IS_PED_CUFFED                        h->b
 --   PED::GET_RELATIONSHIP_BETWEEN_PEDS         h,h->i32       (4 = Dislike, 5 = Hate)
 --   PED::SET_DRIVER_AGGRESSIVENESS             h,f32->        (ped, [0.0..1.0]; CPedIntelligence+0x0B14)
 --   PED::_SET_MODIFIER_FOR_DRIVER_RECKLESSNESS h,f32->        (ped, [0.0..1.0]; clamps internally)
 --   PED::SET_DRIVER_RACING_MODIFIER            h,f32->        (ped, [0.0..1.0]; CPedIntelligence+0x0B1C)
 --   PED::SET_PED_ALERTNESS                     h,i32->        (ped, 0 = NotAlert)
---   EVENT::SUPPRESS_AGITATION_EVENTS_NEXT_FRAME ->            (1-frame agitation suppression while clean freeroam driving)
 
 -- ============================================================================
 -- Configuration (tune any knob below and hot-reload or restart)
@@ -52,7 +57,6 @@ local DRIVER_AGGRESSIVENESS = 0.15            -- [0.0 .. 1.0] Ambient civilian d
 local DRIVER_RECKLESSNESS = 0.15              -- [0.0 .. 1.0] Ambient civilian driver recklessness modifier
 local DRIVER_RACING_MODIFIER = 0.05           -- [0.0 .. 1.0] Ambient civilian racing/tailgating impulse
 local CALM_DRIVER_ALERTNESS = true            -- Lower unalerted civilian driver alertness to NotAlert (0)
-local SUPPRESS_AGITATION_WHILE_DRIVING = true -- Suppress minor bump/horn agitation events ONLY while driving clean in freeroam
 local SKIP_DURING_MISSION_INVENTORY = true    -- Step aside completely while mission inventory is active
 
 local SCAN_INTERVAL_SEC = 0.50                -- Seconds between nearby ambient vehicle scans
@@ -67,6 +71,7 @@ local ERROR_LOG_COOLDOWN_SEC = 10.0           -- Rate-limit native error logs so
 local VOL_SPHERE_HASH = 0xE63A0D71            -- joaat("volSphere")
 local ENTITY_TYPE_VEHICLE = 2                 -- ENTITY::_GET_ENTITY_ALL_IN_VOLUME vehicle bucket
 local POP_TYPE_MAX_AMBIENT = 5                -- <=5 random/ambient; >=6 permanent/mission/scripted
+local VEH_CLASS_EMERGENCY = 18                -- Emergency vehicles (Police, EMS/Ambulance, Fire Truck)
 local REL_DISLIKE = 4
 local REL_HATE = 5
 local NULL_U64 = "0x0000000000000000"
@@ -285,6 +290,11 @@ local function try_calm_driver(driver: string, player_ped: string): boolean
 		return false
 	end
 
+	local ok_fac, faction = safe_call("LAW::_GET_LAW_FACTION_OF_PED", "h->i32", driver)
+	if ok_fac and is_finite_number(faction) and math.floor(faction :: number) ~= 0 then
+		return false
+	end
+
 	local ok_combat, in_combat = safe_call("PED::IS_PED_IN_COMBAT", "h,u64,u64->b", driver, NULL_U64, NULL_U64)
 	if ok_combat and in_combat then
 		return false
@@ -292,6 +302,26 @@ local function try_calm_driver(driver: string, player_ped: string): boolean
 
 	local ok_threat, responding = safe_call("PED::IS_PED_RESPONDING_TO_THREAT", "h->b", driver)
 	if ok_threat and responding then
+		return false
+	end
+
+	local ok_flee, fleeing = safe_call("PED::IS_PED_FLEEING", "h->b", driver)
+	if ok_flee and fleeing then
+		return false
+	end
+
+	local ok_shoot, shooting = safe_call("PED::IS_PED_SHOOTING", "h->b", driver)
+	if ok_shoot and shooting then
+		return false
+	end
+
+	local ok_jack, jacking = safe_call("PED::IS_PED_JACKING", "h->b", driver)
+	if ok_jack and jacking then
+		return false
+	end
+
+	local ok_cuff, cuffed = safe_call("TASK::IS_PED_CUFFED", "h->b", driver)
+	if ok_cuff and cuffed then
 		return false
 	end
 
@@ -317,6 +347,22 @@ local function try_calm_driver(driver: string, player_ped: string): boolean
 	if ok_a then
 		calmed_drivers[driver] = true
 		calmed_driver_count += 1
+		return true
+	end
+	return false
+end
+
+local function is_emergency_or_law_vehicle(veh: string): boolean
+	local ok_law, is_law_veh = safe_call("VEHICLE::_IS_LAW_ENFORCEMENT_VEHICLE", "h->b", veh)
+	if ok_law and is_law_veh then
+		return true
+	end
+	local ok_cls, vclass = safe_call("VEHICLE::GET_VEHICLE_CLASS", "h->i32", veh)
+	if ok_cls and is_finite_number(vclass) and math.floor(vclass :: number) == VEH_CLASS_EMERGENCY then
+		return true
+	end
+	local ok_siren, siren_on = safe_call("VEHICLE::IS_VEHICLE_SIREN_ON", "h->b", veh)
+	if ok_siren and siren_on then
 		return true
 	end
 	return false
@@ -370,8 +416,7 @@ local function scan_nearby_drivers(player_ped: string, player_veh: string?)
 					if ok_ex and exists then
 						local ok_is_veh, is_veh = safe_call("ENTITY::IS_ENTITY_A_VEHICLE", "h->b", veh)
 						if ok_is_veh and is_veh and is_ambient_entity(veh) then
-							local ok_law, is_law_veh = safe_call("VEHICLE::_IS_LAW_ENFORCEMENT_VEHICLE", "h->b", veh)
-							if not (ok_law and is_law_veh) then
+							if not is_emergency_or_law_vehicle(veh) then
 								local ok_drv, driver = safe_call("VEHICLE::GET_DRIVER_OF_VEHICLE", "h->h", veh)
 								if ok_drv and try_calm_driver(driver, player_ped) then
 									calmed_this_scan += 1
@@ -389,7 +434,6 @@ end
 
 local function tick(dt: number)
 	local step_dt = if is_finite_number(dt) and dt > 0.0 then math.min(dt, 0.25) else (1.0 / 60.0)
-	elapsed_sec += step_dt
 
 	-- 1. Skip loading screens, player switches, cutscenes, and inactive gameplay states (fail-closed).
 	local ok_load, loading = safe_call("DLC::GET_IS_LOADING_SCREEN_ACTIVE", "->b")
@@ -397,6 +441,14 @@ local function tick(dt: number)
 		clear_transient_state()
 		return
 	end
+
+	-- Pause Menu / Photo Mode gate: freeze elapsed_sec and stop background scans while paused.
+	local ok_pf, pause_flags = safe_call("MISC::_GET_PAUSE_STATE_FLAGS", "->u32")
+	if ok_pf and is_finite_number(pause_flags) and math.floor(pause_flags :: number) ~= 0 then
+		return
+	end
+
+	elapsed_sec += step_dt
 
 	local ok_sw, switching = safe_call("STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS", "->b")
 	if ok_sw and switching then
@@ -455,24 +507,14 @@ local function tick(dt: number)
 		return
 	end
 
-	-- 4. Check whether player is driving in clean freeroam (for agitation damping & excluding player's vehicle).
+	-- 4. Resolve player's current vehicle so we never touch it (do NOT call global
+	--    EVENT::SUPPRESS_AGITATION_EVENTS_NEXT_FRAME, which mutes NPC road-rage for fair_cops).
 	local ok_in_veh, in_veh = safe_call("PED::IS_PED_IN_ANY_VEHICLE", "h,b,b,b->b", ped, false, false, false)
 	local player_veh: string? = nil
 	if ok_in_veh and in_veh then
 		local ok_pv, pv = safe_call("PED::GET_VEHICLE_PED_IS_USING", "h,b->h", ped, false)
 		if ok_pv and is_valid_handle(pv) then
 			player_veh = pv
-		end
-
-		if SUPPRESS_AGITATION_WHILE_DRIVING then
-			local ok_wl, wanted = safe_call("PLAYER::GET_PLAYER_WANTED_LEVEL", "h->i32", ped)
-			local is_clean_wanted = ok_wl and is_finite_number(wanted) and (wanted :: number) <= 0
-			if is_clean_wanted then
-				local ok_combat, in_combat = safe_call("PED::IS_PED_IN_COMBAT", "h,u64,u64->b", ped, NULL_U64, NULL_U64)
-				if not (ok_combat and in_combat) then
-					safe_call("EVENT::SUPPRESS_AGITATION_EVENTS_NEXT_FRAME", "->")
-				end
-			end
 		end
 	end
 
@@ -482,12 +524,11 @@ end
 
 vise.log(
 	string.format(
-		"[calm_drivers] loaded (aggr=%.2f, reck=%.2f, race=%.2f, alertness=%s, driving_agitation_damp=%s, radius=%.0fm, scan=%.2fs, mission_safe=%s)",
+		"[calm_drivers] loaded (aggr=%.2f, reck=%.2f, race=%.2f, alertness=%s, radius=%.0fm, scan=%.2fs, mission_safe=%s)",
 		DRIVER_AGGRESSIVENESS,
 		DRIVER_RECKLESSNESS,
 		DRIVER_RACING_MODIFIER,
 		tostring(CALM_DRIVER_ALERTNESS),
-		tostring(SUPPRESS_AGITATION_WHILE_DRIVING),
 		SCAN_RADIUS,
 		SCAN_INTERVAL_SEC,
 		tostring(SKIP_DURING_MISSION_INVENTORY)

@@ -1,0 +1,39 @@
+diff --git a/source/src/creator.inc b/source/src/creator.inc
+index ab8b1c0..337c389 100644
+--- a/source/src/creator.inc
++++ b/source/src/creator.inc
+@@ -11276,7 +11276,7 @@ void su_settings_rows(CcView& v)
+     }
+     if (all.empty())
+         cc_row(v, 4, "Nothing to set here in this build.");
+-    cc_row(v,4,"Ctrl+K find   F3 number   F6 slider step");
++    cc_row(v,4,"Ctrl+K find   Ctrl+N number   Ctrl+T slider step");
+ }
+ // a setting chosen: chip = which choice (-1: the next one, or do it)
+ void su_setting_press(int idx, int chip)
+@@ -14541,8 +14541,8 @@ void cc_slider_keys(CcView& v)
+     if(v.sel>=0&&v.sel<int(v.rows.size())&&v.rows[v.sel].kind==1&&!g_pe.on){
+         auto limits=finder_ui::bounds(v.rows[v.sel]);
+         if(limits.high>limits.low&&!(v.ui3&&v.keys.rfind("Pad:",0)==0))  // ui3: the pad's own help stays (its A held = back to start)
+-            v.keys=v.ui3?"F3 type a number   Del back to start   F6 step x"+std::to_string(finder_ui::stride)+"   Ctrl+K find   Ctrl+Z undo"
+-                        :"F3 number   F6 step x"+std::to_string(finder_ui::stride)+"   Ctrl+K find   Ctrl+Z undo";
++            v.keys=v.ui3?"Ctrl+N type a number   Del back to start   Ctrl+T step x"+std::to_string(finder_ui::stride)+"   Ctrl+K find   Ctrl+Z undo"
++                        :"Ctrl+N number   Ctrl+T step x"+std::to_string(finder_ui::stride)+"   Ctrl+K find   Ctrl+Z undo";
+     }
+ }
+ // ui3 (page 5, 12-19): the Esc / B prompt says what the back chain does next, in cc_tick's order (cc_publish; the page test)
+diff --git a/source/src/finder.inc b/source/src/finder.inc
+index 1fc9da1..3abf22e 100644
+--- a/source/src/finder.inc
++++ b/source/src/finder.inc
+@@ -283,8 +283,8 @@ bool input(const CcView& now,const std::vector<CcEv>& events,bool front,const Cc
+     static CcKey findKey,numberKey,stepKey,pasteKey;
+     Keys keys;
+     keys.find=cc_key('K',findKey,false)&&cc_ctrl('K');
+-    keys.number=cc_key(VK_F3,numberKey,false);
+-    keys.step=cc_key(VK_F6,stepKey,false);
++    keys.number=cc_key('N',numberKey,false)&&cc_ctrl('N');
++    keys.step=cc_key('T',stepKey,false)&&cc_ctrl('T');
+     keys.paste=cc_key('V',pasteKey,false)&&cc_ctrl('V');
+     if(box.active){
+         keys.ok=cc_key(VK_RETURN,enter,false)||pad.a;

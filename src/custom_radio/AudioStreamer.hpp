@@ -36,10 +36,11 @@ class MultiAudioStreamer {
     static_assert(MaxSlots >= 1u && MaxSlots <= 8u, "MaxSlots must be in [1, 8]");
 
 public:
-    static constexpr size_t   kSlotCount       = MaxSlots;
-    static constexpr uint32_t kPrebufferFrames = 3072u;  // 64 ms (12 mix blocks) fast cold-start prebuffer
-    static constexpr uint32_t kDecodeChunk     = 2048u;  // ~42.6 ms per decode step
-    static constexpr uint32_t kHighWaterFrames = 49152u; // 75% of 65536 (~1.02 s)
+    static constexpr size_t   kSlotCount            = MaxSlots;
+    static constexpr uint32_t kPrebufferFrames      = 3072u;  // 64 ms (12 mix blocks) fast cold-start prebuffer
+    static constexpr uint32_t kDecodeChunk          = 2048u;  // ~42.6 ms per decode step
+    static constexpr uint32_t kPriorityRefillFloor  = 16384u; // ~341 ms guaranteed priority buffer floor before world opens
+    static constexpr uint32_t kHighWaterFrames      = 49152u; // 75% of 65536 (~1.02 s)
 
     using LogCallback      = std::function<void(bool is_warn, const std::string& msg)>;
     using DurationCallback = std::function<void(uint64_t epoch, size_t bank_idx, size_t track_idx, uint64_t duration_ms)>;
@@ -75,13 +76,19 @@ public:
             ch.error_gen.store(0u, std::memory_order_release);
             ch.last_opened_duration_ms.store(0u, std::memory_order_release);
             ch.last_opened_duration_gen.store(0u, std::memory_order_release);
+            ch.seek_fallback_ms.store(0u, std::memory_order_release);
+            ch.seek_fallback_gen.store(0u, std::memory_order_release);
+            ch.pending_skip_frames.store(0u, std::memory_order_release);
+            ch.is_priority.store(false, std::memory_order_release);
             ch.audio_in_flight.store(0u, std::memory_order_release);
             ch.req_gen.store(0u, std::memory_order_release);
             ch.req_path.clear();
             ch.req_offset_ms = 0u;
+            ch.req_warm_from_gen = 0u;
             ch.banks[0].reset_when_quiescent();
             ch.banks[1].reset_when_quiescent();
         }
+        warm_seeks_in_place_.store(0u, std::memory_order_release);
 
         running_.store(true, std::memory_order_release);
         worker_ = std::thread(&MultiAudioStreamer::worker_main, this);
@@ -104,6 +111,9 @@ public:
                     (*channels_)[i].req_gen.fetch_add(1u, std::memory_order_acq_rel);
                     (*channels_)[i].req_path.clear();
                     (*channels_)[i].req_offset_ms = 0u;
+                    (*channels_)[i].req_warm_from_gen = 0u;
+                    (*channels_)[i].pending_skip_frames.store(0u, std::memory_order_release);
+                    (*channels_)[i].is_priority.store(false, std::memory_order_release);
                 }
             }
             active_probe_epoch_.fetch_add(1u, std::memory_order_acq_rel);
@@ -138,17 +148,64 @@ public:
         }
     }
 
-    void request_track(size_t slot_idx, const std::wstring& path, uint64_t gen, uint64_t start_offset_ms = 0u)
+    void request_track(size_t slot_idx,
+                       const std::wstring& path,
+                       uint64_t gen,
+                       uint64_t start_offset_ms = 0u,
+                       bool high_priority = false)
     {
         if (slot_idx >= MaxSlots || !running_.load(std::memory_order_acquire) || !channels_) return;
         {
             std::lock_guard<std::mutex> lock(req_mutex_);
             auto& ch = (*channels_)[slot_idx];
-            ch.req_path      = path;
-            ch.req_offset_ms = start_offset_ms;
+            ch.req_path          = path;
+            ch.req_offset_ms     = start_offset_ms;
+            ch.req_warm_from_gen = 0u;
+            ch.is_priority.store(high_priority, std::memory_order_release);
+            ch.pending_skip_frames.store(0u, std::memory_order_release);
             ch.req_gen.store(gen, std::memory_order_release);
         }
         req_cv_.notify_one();
+    }
+
+    // Seeks an ALREADY-OPEN decoder in place without closing/reopening the file or codec MFT.
+    // Falls back seamlessly to a normal open+seek if the decoder already closed (e.g. hit EOF).
+    void request_warm_seek(size_t slot_idx,
+                           const std::wstring& path,
+                           uint64_t from_gen,
+                           uint64_t new_gen,
+                           uint64_t seek_ms,
+                           bool high_priority = false)
+    {
+        if (slot_idx >= MaxSlots || !running_.load(std::memory_order_acquire) || !channels_) return;
+        {
+            std::lock_guard<std::mutex> lock(req_mutex_);
+            auto& ch = (*channels_)[slot_idx];
+            ch.req_path          = path;
+            ch.req_offset_ms     = seek_ms;
+            ch.req_warm_from_gen = from_gen;
+            ch.is_priority.store(high_priority, std::memory_order_release);
+            ch.pending_skip_frames.store(0u, std::memory_order_release);
+            ch.req_gen.store(new_gen, std::memory_order_release);
+        }
+        req_cv_.notify_one();
+    }
+
+    void set_slot_priority(size_t slot_idx, bool high_priority) noexcept
+    {
+        if (slot_idx >= MaxSlots || !channels_) return;
+        (*channels_)[slot_idx].is_priority.store(high_priority, std::memory_order_release);
+    }
+
+    // Queues an O(1) wait-free skip-ahead on the audio consumer thread for an already-buffered
+    // warm resume so playback jumps directly to live broadcast time with zero cold reopen and
+    // zero permanent clock lag.
+    void skip_buffered_frames(size_t slot_idx, uint64_t expected_gen, uint32_t frames) noexcept
+    {
+        if (slot_idx >= MaxSlots || !channels_ || expected_gen == 0u || frames == 0u) return;
+        auto& ch = (*channels_)[slot_idx];
+        if (ch.published_gen.load(std::memory_order_acquire) != expected_gen) return;
+        ch.pending_skip_frames.store(frames, std::memory_order_release);
     }
 
     void stop_playback(size_t slot_idx, uint64_t stop_gen)
@@ -158,7 +215,10 @@ public:
             std::lock_guard<std::mutex> lock(req_mutex_);
             auto& ch = (*channels_)[slot_idx];
             ch.req_path.clear();
-            ch.req_offset_ms = 0u;
+            ch.req_offset_ms     = 0u;
+            ch.req_warm_from_gen = 0u;
+            ch.is_priority.store(false, std::memory_order_release);
+            ch.pending_skip_frames.store(0u, std::memory_order_release);
             ch.req_gen.store(stop_gen, std::memory_order_release);
         }
         (*channels_)[slot_idx].published_gen.store(0u, std::memory_order_release);
@@ -206,6 +266,25 @@ public:
         return ch.last_opened_duration_ms.load(std::memory_order_acquire);
     }
 
+    // Consumes any seek-to-0 / distant-keyframe fallback notification for `expected_gen`.
+    bool consume_seek_fallback(size_t slot_idx, uint64_t expected_gen, uint64_t& out_actual_ms) noexcept
+    {
+        out_actual_ms = 0u;
+        if (slot_idx >= MaxSlots || !channels_ || expected_gen == 0u) return false;
+        auto& ch = (*channels_)[slot_idx];
+        uint64_t exp = expected_gen;
+        if (ch.seek_fallback_gen.compare_exchange_strong(exp, 0u, std::memory_order_acq_rel)) {
+            out_actual_ms = ch.seek_fallback_ms.load(std::memory_order_acquire);
+            return true;
+        }
+        return false;
+    }
+
+    uint64_t warm_seeks_in_place() const noexcept
+    {
+        return warm_seeks_in_place_.load(std::memory_order_acquire);
+    }
+
     uint32_t buffered_frames(size_t slot_idx, uint64_t expected_gen) const noexcept
     {
         if (slot_idx >= MaxSlots || !channels_ || expected_gen == 0u) return 0u;
@@ -240,6 +319,14 @@ public:
             const uint32_t bank_idx = ch.active_bank.load(std::memory_order_acquire) & 1u;
             auto& bank = ch.banks[bank_idx];
             if (bank.generation() == expected_gen) {
+                const uint32_t skip = ch.pending_skip_frames.exchange(0u, std::memory_order_acq_rel);
+                if (skip > 0u) {
+                    const uint32_t avail = bank.available_read();
+                    if (avail > frames) {
+                        const uint32_t max_skip = avail - frames;
+                        bank.discard_frames((skip < max_skip) ? skip : max_skip);
+                    }
+                }
                 got = bank.pop_planar(out_l, out_r, frames);
                 if (got < frames && bank.is_eof() && bank.available_read() == 0u) {
                     out_eof = true;
@@ -261,21 +348,28 @@ private:
         std::atomic<uint32_t> audio_in_flight{0u};
         std::atomic<uint64_t> last_opened_duration_ms{0u};
         std::atomic<uint64_t> last_opened_duration_gen{0u};
+        std::atomic<uint64_t> seek_fallback_ms{0u};
+        std::atomic<uint64_t> seek_fallback_gen{0u};
+        std::atomic<uint32_t> pending_skip_frames{0u};
+        std::atomic<bool>     is_priority{false};
         std::atomic<uint64_t> req_gen{0u};
         std::wstring          req_path;
-        uint64_t              req_offset_ms = 0u;
+        uint64_t              req_offset_ms     = 0u;
+        uint64_t              req_warm_from_gen = 0u;
     };
 
     struct WorkerSlotState {
         AudioDecoder dec;
-        uint64_t     handled_gen          = 0u;
-        uint64_t     active_gen           = 0u;
-        uint64_t     target_offset_ms     = 0u;
-        uint32_t     write_bank           = 0u;
-        bool         open                 = false;
-        bool         published            = false;
-        bool         sought               = false;
-        uint64_t     total_frames_decoded = 0u;
+        std::wstring opened_path;
+        uint64_t     handled_gen            = 0u;
+        uint64_t     active_gen             = 0u;
+        uint64_t     target_offset_ms       = 0u;
+        uint32_t     write_bank             = 0u;
+        bool         open                   = false;
+        bool         published              = false;
+        bool         sought                 = false;
+        bool         seek_fallback_reported = false;
+        uint64_t     total_frames_decoded   = 0u;
     };
 
     void emit_log(bool is_warn, const std::string& msg)
@@ -294,8 +388,10 @@ private:
                    ch.req_gen.load(std::memory_order_acquire) != target_gen;
         };
         if (should_abort()) {
-            ws.dec.close();
-            ws.open = false;
+            if (shutdown_req_.load(std::memory_order_acquire)) {
+                ws.dec.close();
+                ws.open = false;
+            }
             return false;
         }
 
@@ -306,9 +402,17 @@ private:
 
         const uint32_t got = ws.dec.read_frames_48k(decode_buf.data(), kDecodeChunk, should_abort);
         if (should_abort()) {
-            ws.dec.close();
-            ws.open = false;
+            if (shutdown_req_.load(std::memory_order_acquire)) {
+                ws.dec.close();
+                ws.open = false;
+            }
             return false;
+        }
+
+        if (ws.sought && !ws.seek_fallback_reported && ws.dec.seek_fell_back()) {
+            ws.seek_fallback_reported = true;
+            ch.seek_fallback_ms.store(ws.dec.actual_seek_start_ms(), std::memory_order_relaxed);
+            ch.seek_fallback_gen.store(target_gen, std::memory_order_release);
         }
 
         if (got == 0u) {
@@ -343,8 +447,10 @@ private:
             }
         }
         if (should_abort()) {
-            ws.dec.close();
-            ws.open = false;
+            if (shutdown_req_.load(std::memory_order_acquire)) {
+                ws.dec.close();
+                ws.open = false;
+            }
             return false;
         }
 
@@ -352,6 +458,131 @@ private:
             ch.active_bank.store(ws.write_bank, std::memory_order_release);
             ch.published_gen.store(target_gen, std::memory_order_release);
             ws.published = true;
+        }
+        return true;
+    }
+
+    bool process_slot_request(size_t i,
+                              MediaFoundationRuntime& mf,
+                              WorkerSlotState& ws,
+                              std::vector<float>& decode_buf)
+    {
+        auto& ch = (*channels_)[i];
+        if (ch.req_gen.load(std::memory_order_acquire) == ws.handled_gen) return false;
+
+        std::wstring path;
+        uint64_t target_gen    = 0u;
+        uint64_t target_offset = 0u;
+        uint64_t warm_from_gen = 0u;
+        {
+            std::lock_guard<std::mutex> lock(req_mutex_);
+            target_gen     = ch.req_gen.load(std::memory_order_acquire);
+            path           = ch.req_path;
+            target_offset  = ch.req_offset_ms;
+            warm_from_gen  = ch.req_warm_from_gen;
+            ws.handled_gen = target_gen;
+        }
+
+        auto should_abort = [&]() noexcept -> bool {
+            return shutdown_req_.load(std::memory_order_acquire) ||
+                   ch.req_gen.load(std::memory_order_acquire) != target_gen;
+        };
+
+        if (path.empty() || target_gen == 0u) {
+            ws.dec.close();
+            ws.opened_path.clear();
+            ws.open                   = false;
+            ws.published              = false;
+            ws.sought                 = false;
+            ws.seek_fallback_reported = false;
+            ws.active_gen             = 0u;
+            ws.target_offset_ms       = 0u;
+            ws.total_frames_decoded   = 0u;
+            ch.published_gen.store(0u, std::memory_order_release);
+            return true;
+        }
+
+        if (should_abort()) return true;
+
+        // Warm in-place seek fast path: reuse the already-open decoder without file/codec reopen!
+        bool reused_open_decoder = false;
+        if (warm_from_gen != 0u && ws.open && ws.active_gen == warm_from_gen && ws.opened_path == path) {
+            if (ws.dec.seek_ms(target_offset)) {
+                reused_open_decoder = true;
+                ws.sought                 = (target_offset > 0u);
+                ws.seek_fallback_reported = false;
+                ws.published              = false;
+                ws.total_frames_decoded   = 0u;
+                warm_seeks_in_place_.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }
+
+        if (!reused_open_decoder) {
+            ws.dec.close();
+            ws.opened_path.clear();
+            ws.open                   = false;
+            ws.published              = false;
+            ws.sought                 = false;
+            ws.seek_fallback_reported = false;
+            ws.active_gen             = 0u;
+            ws.target_offset_ms       = 0u;
+            ws.total_frames_decoded   = 0u;
+
+            std::string open_err;
+            if (!ws.dec.open(mf, path, open_err)) {
+                if (!should_abort()) {
+                    ch.error_gen.store(target_gen, std::memory_order_release);
+                    emit_log(true, "decoder open failed: " + open_err);
+                }
+                return true;
+            }
+            ws.opened_path = path;
+
+            const uint64_t opened_dur = ws.dec.duration_ms();
+            if (opened_dur > 0u) {
+                ch.last_opened_duration_ms.store(opened_dur, std::memory_order_relaxed);
+                ch.last_opened_duration_gen.store(target_gen, std::memory_order_release);
+            }
+
+            if (should_abort()) {
+                ws.dec.close();
+                ws.opened_path.clear();
+                return true;
+            }
+
+            if (target_offset > 0u) {
+                if (ws.dec.seek_ms(target_offset)) {
+                    ws.sought = true;
+                } else {
+                    ws.seek_fallback_reported = true;
+                    ch.seek_fallback_ms.store(0u, std::memory_order_relaxed);
+                    ch.seek_fallback_gen.store(target_gen, std::memory_order_release);
+                    emit_log(false, "stream seek unavailable; starting track from 0ms");
+                }
+            }
+            if (should_abort()) {
+                ws.dec.close();
+                ws.opened_path.clear();
+                return true;
+            }
+        }
+
+        const uint32_t cur_bank  = ch.active_bank.load(std::memory_order_acquire) & 1u;
+        const uint32_t next_bank = 1u - cur_bank;
+        for (int w = 0; w < 50 && ch.audio_in_flight.load(std::memory_order_acquire) != 0u; ++w) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ch.pending_skip_frames.store(0u, std::memory_order_release);
+        ch.banks[next_bank].begin_generation(target_gen);
+
+        ws.active_gen       = target_gen;
+        ws.target_offset_ms = target_offset;
+        ws.write_bank       = next_bank;
+        ws.open             = true;
+
+        // Fast initial prebuffer: decode until published (>=3072 frames = 64 ms) or EOF.
+        while (ws.open && !ws.published && !should_abort()) {
+            if (!decode_one_step(ch, ws, decode_buf)) break;
         }
         return true;
     }
@@ -370,107 +601,72 @@ private:
         while (!shutdown_req_.load(std::memory_order_acquire)) {
             bool did_work = false;
 
-            // Pass A (highest priority): handle any new track/stop requests across all slots,
-            // open & seek immediately, and prebuffer 64 ms (3072 frames) before moving on.
+            // Pass A1 (strict highest priority): handle ALL pending player/priority slot requests FIRST!
             for (size_t i = 0; i < MaxSlots && !shutdown_req_.load(std::memory_order_acquire); ++i) {
-                auto& ch = (*channels_)[i];
-                auto& ws = wstate[i];
-                if (ch.req_gen.load(std::memory_order_acquire) == ws.handled_gen) continue;
-
-                std::wstring path;
-                uint64_t target_gen    = 0u;
-                uint64_t target_offset = 0u;
-                {
-                    std::lock_guard<std::mutex> lock(req_mutex_);
-                    target_gen    = ch.req_gen.load(std::memory_order_acquire);
-                    path          = ch.req_path;
-                    target_offset = ch.req_offset_ms;
-                    ws.handled_gen = target_gen;
-                }
-
-                ws.dec.close();
-                ws.open                 = false;
-                ws.published            = false;
-                ws.sought               = false;
-                ws.active_gen           = 0u;
-                ws.target_offset_ms     = 0u;
-                ws.total_frames_decoded = 0u;
-                did_work = true;
-
-                if (path.empty() || target_gen == 0u) {
-                    ch.published_gen.store(0u, std::memory_order_release);
-                    continue;
-                }
-
-                auto should_abort = [&]() noexcept -> bool {
-                    return shutdown_req_.load(std::memory_order_acquire) ||
-                           ch.req_gen.load(std::memory_order_acquire) != target_gen;
-                };
-                if (should_abort()) continue;
-
-                std::string open_err;
-                if (!ws.dec.open(mf, path, open_err)) {
-                    if (!should_abort()) {
-                        ch.error_gen.store(target_gen, std::memory_order_release);
-                        emit_log(true, "decoder open failed: " + open_err);
-                    }
-                    continue;
-                }
-
-                const uint64_t opened_dur = ws.dec.duration_ms();
-                if (opened_dur > 0u) {
-                    ch.last_opened_duration_ms.store(opened_dur, std::memory_order_relaxed);
-                    ch.last_opened_duration_gen.store(target_gen, std::memory_order_release);
-                }
-
-                if (should_abort()) {
-                    ws.dec.close();
-                    continue;
-                }
-
-                if (target_offset > 0u) {
-                    if (ws.dec.seek_ms(target_offset)) {
-                        ws.sought = true;
-                    } else {
-                        emit_log(false, "stream seek unavailable; starting track from 0ms");
-                    }
-                }
-                if (should_abort()) {
-                    ws.dec.close();
-                    continue;
-                }
-
-                const uint32_t cur_bank  = ch.active_bank.load(std::memory_order_acquire) & 1u;
-                const uint32_t next_bank = 1u - cur_bank;
-                for (int w = 0; w < 50 && ch.audio_in_flight.load(std::memory_order_acquire) != 0u; ++w) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                }
-                ch.banks[next_bank].begin_generation(target_gen);
-
-                ws.active_gen       = target_gen;
-                ws.target_offset_ms = target_offset;
-                ws.write_bank       = next_bank;
-                ws.open             = true;
-
-                // Fast initial prebuffer: decode until published (>=3072 frames = 64 ms) or EOF.
-                while (ws.open && !ws.published && !should_abort()) {
-                    if (!decode_one_step(ch, ws, decode_buf)) break;
-                }
-            }
-
-            // Pass B: round-robin steady-state refill across all open channels below high-water.
-            bool any_open = false;
-            for (size_t i = 0; i < MaxSlots && !shutdown_req_.load(std::memory_order_acquire); ++i) {
-                auto& ch = (*channels_)[i];
-                auto& ws = wstate[i];
-                if (!ws.open) continue;
-                any_open = true;
-                if (decode_one_step(ch, ws, decode_buf)) {
+                if (!(*channels_)[i].is_priority.load(std::memory_order_acquire)) continue;
+                if (process_slot_request(i, mf, wstate[i], decode_buf)) {
                     did_work = true;
                 }
             }
 
+            // Pass B1: ensure priority (player) slots have >= kPriorityRefillFloor (~341ms)
+            // buffered BEFORE any passing NPC world slot can block the worker on a cold open!
+            for (size_t i = 0; i < MaxSlots && !shutdown_req_.load(std::memory_order_acquire); ++i) {
+                auto& ch = (*channels_)[i];
+                auto& ws = wstate[i];
+                if (!ws.open || !ch.is_priority.load(std::memory_order_acquire)) continue;
+                while (ws.open && !shutdown_req_.load(std::memory_order_acquire) &&
+                       ch.banks[ws.write_bank].available_read() < kPriorityRefillFloor) {
+                    if (!decode_one_step(ch, ws, decode_buf)) break;
+                    did_work = true;
+                }
+            }
+
+            // Pass A2: service AT MOST ONE non-priority (world/NPC) request per outer iteration,
+            // then loop back immediately to Pass A1/B1 so player audio can NEVER be starved!
+            bool handled_world_req = false;
+            for (size_t i = 0; i < MaxSlots && !shutdown_req_.load(std::memory_order_acquire); ++i) {
+                if ((*channels_)[i].is_priority.load(std::memory_order_acquire)) continue;
+                if (process_slot_request(i, mf, wstate[i], decode_buf)) {
+                    did_work = true;
+                    handled_world_req = true;
+                    break;
+                }
+            }
+            if (handled_world_req) {
+                continue;
+            }
+
+            // Pass B2: steady-state refill (priority slots first, then non-priority world slots).
+            bool any_open = false;
+            for (int prio_pass = 0; prio_pass < 2 && !shutdown_req_.load(std::memory_order_acquire); ++prio_pass) {
+                const bool want_prio = (prio_pass == 0);
+                for (size_t i = 0; i < MaxSlots && !shutdown_req_.load(std::memory_order_acquire); ++i) {
+                    auto& ch = (*channels_)[i];
+                    auto& ws = wstate[i];
+                    if (!ws.open) continue;
+                    if (ch.is_priority.load(std::memory_order_acquire) != want_prio) continue;
+                    any_open = true;
+                    if (decode_one_step(ch, ws, decode_buf)) {
+                        did_work = true;
+                    }
+                }
+            }
+
             if (did_work) {
+                continue;
+            }
+
+            // If any slot received a new request (e.g. warm seek) while Pass B ran,
+            // loop back to Pass A immediately before running a Pass C duration probe!
+            bool any_pending_req = false;
+            for (size_t i = 0; i < MaxSlots; ++i) {
+                if ((*channels_)[i].req_gen.load(std::memory_order_acquire) != wstate[i].handled_gen) {
+                    any_pending_req = true;
+                    break;
+                }
+            }
+            if (any_pending_req) {
                 continue;
             }
 
@@ -528,6 +724,7 @@ private:
     std::atomic<bool>             running_{false};
     std::atomic<bool>             shutdown_req_{false};
     std::atomic<uint64_t>         active_probe_epoch_{0u};
+    std::atomic<uint64_t>         warm_seeks_in_place_{0u};
     std::vector<DurationProbeJob> probe_jobs_;
     DurationCallback              probe_cb_;
     std::mutex                    req_mutex_;

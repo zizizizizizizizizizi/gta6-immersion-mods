@@ -134,9 +134,10 @@ public:
         any_armed_.store(false, std::memory_order_release);
     }
 
-    void arm(uint16_t sound_id, uint32_t station_hash, uint32_t mix_frame, bool has_mix_frame) noexcept
+    // Returns true if a new sound_id entry was armed (or station_hash changed); false if already armed.
+    bool arm(uint16_t sound_id, uint32_t station_hash, uint32_t mix_frame, bool has_mix_frame) noexcept
     {
-        if (sound_id == 0xFFFFu || station_hash == 0u) return;
+        if (sound_id == 0xFFFFu || station_hash == 0u) return false;
 
         // First check if already armed for this sound_id -> refresh station_hash only (keep original
         // armed_frame so fail-closed timeout stays strictly bounded!).
@@ -144,9 +145,9 @@ public:
         for (size_t i = 0; i < kCapacity; ++i) {
             const uint16_t cur = entries_[i].sound_id.load(std::memory_order_acquire);
             if (cur == sound_id) {
-                entries_[i].station_hash.store(station_hash, std::memory_order_release);
+                const uint32_t prev_hash = entries_[i].station_hash.exchange(station_hash, std::memory_order_acq_rel);
                 any_armed_.store(true, std::memory_order_release);
-                return;
+                return prev_hash != station_hash;
             }
             if (cur == 0xFFFFu && free_idx == kCapacity) {
                 free_idx = i;
@@ -161,6 +162,7 @@ public:
         entries_[free_idx].has_frame.store(has_mix_frame ? 1u : 0u, std::memory_order_relaxed);
         entries_[free_idx].sound_id.store(sound_id, std::memory_order_release);
         any_armed_.store(true, std::memory_order_release);
+        return true;
     }
 
     void disarm_sound_id(uint16_t sound_id) noexcept
@@ -200,12 +202,15 @@ public:
         return any_armed_.load(std::memory_order_acquire);
     }
 
-    // Wait-free real-time audio thread check. Auto-expires entries older than `max_ticks`.
-    bool should_preduck(uint16_t sound_id,
-                        uint32_t mix_frame,
-                        bool has_mix_frame,
-                        uint32_t max_ticks = kDefaultMaxTicks) noexcept
+    // Wait-free real-time audio thread check. Auto-expires entries older than `max_ticks` and
+    // returns the armed station_hash so callers can cross-check live preduck eligibility.
+    bool should_preduck_station(uint16_t sound_id,
+                                uint32_t mix_frame,
+                                bool has_mix_frame,
+                                uint32_t& out_station_hash,
+                                uint32_t max_ticks = kDefaultMaxTicks) noexcept
     {
+        out_station_hash = 0u;
         if (sound_id == 0xFFFFu || !any_armed_.load(std::memory_order_acquire)) {
             return false;
         }
@@ -229,10 +234,21 @@ public:
                         return false;
                     }
                 }
+                out_station_hash = e.station_hash.load(std::memory_order_acquire);
                 return true;
             }
         }
         return false;
+    }
+
+    // Wait-free real-time audio thread check. Auto-expires entries older than `max_ticks`.
+    bool should_preduck(uint16_t sound_id,
+                        uint32_t mix_frame,
+                        bool has_mix_frame,
+                        uint32_t max_ticks = kDefaultMaxTicks) noexcept
+    {
+        uint32_t st_hash = 0u;
+        return should_preduck_station(sound_id, mix_frame, has_mix_frame, st_hash, max_ticks);
     }
 
 private:
@@ -324,9 +340,18 @@ public:
         // 1. Sticky primary audWavePlayer* arbitration:
         //    Only ONE wave player per station syncId may output custom PCM; any concurrent
         //    overlapping wave player (crossfade track, DJ talkover, secondary stem) is silenced.
+        //    Mono speech-bus wave players (num_ch < 2) are NEVER promoted over a stereo music
+        //    wave player (primary_num_ch_ >= 2) on vanilla song->DJ transitions.
         bool promoted = false;
         if (wp_ptr != 0u) {
             if (primary_wp_ == 0u || sound_id != last_sid_) {
+                if (cur_gen == last_gen_ && primary_num_ch_ >= 2u && num_ch < 2u) {
+                    for (uint32_t i = 0u; i < kMixerFrameSize; ++i) {
+                        ch0[i] = 0.0f;
+                        if (ch1) ch1[i] = 0.0f;
+                    }
+                    return ActiveWaveOutcome::SecondaryMuted;
+                }
                 primary_wp_          = wp_ptr;
                 primary_num_ch_      = num_ch;
                 primary_last_frame_  = mix_frame;
@@ -339,9 +364,10 @@ public:
                 } else {
                     primary_alive = (++fallback_miss_count_ < 4u);
                 }
-                const bool upgrade_mono_to_stereo = primary_alive && (primary_num_ch_ < 2u) && (num_ch >= 2u);
+                const bool upgrade_mono_to_stereo   = primary_alive && (primary_num_ch_ < 2u) && (num_ch >= 2u);
+                const bool downgrade_stereo_to_mono = (primary_num_ch_ >= 2u) && (num_ch < 2u);
 
-                if (primary_alive && !upgrade_mono_to_stereo) {
+                if ((primary_alive && !upgrade_mono_to_stereo) || downgrade_stereo_to_mono) {
                     for (uint32_t i = 0u; i < kMixerFrameSize; ++i) {
                         ch0[i] = 0.0f;
                         if (ch1) ch1[i] = 0.0f;

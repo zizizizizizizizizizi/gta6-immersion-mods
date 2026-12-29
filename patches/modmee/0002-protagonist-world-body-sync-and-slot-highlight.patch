@@ -1,8 +1,8 @@
 diff --git a/source/src/creator.inc b/source/src/creator.inc
-index 8cde2b1..fb751d5 100644
+index 8e92362..4da3328 100644
 --- a/source/src/creator.inc
 +++ b/source/src/creator.inc
-@@ -4316,6 +4316,9 @@ void cc_start_name(int n)
+@@ -4902,6 +4902,9 @@ void cc_start_name(int n)
              return;
          }
  }
@@ -12,7 +12,7 @@ index 8cde2b1..fb751d5 100644
  void cc_slot_new(int want = 0)  // want: ui3's "Save here" on an empty place of the strip (taken meanwhile: the first free one)
  {
      if (lc_unconfirmed()) { g_cc_note="Wait for the selected look before saving."; return; }
-@@ -4344,6 +4347,7 @@ void cc_slot_new(int want = 0)  // want: ui3's "Save here" on an empty place of
+@@ -4931,6 +4934,7 @@ void cc_slot_new(int want = 0)  // want: ui3's "Save here" on an empty place of
          g_cc_note="Character "+std::to_string(n)+" saved locally. Backup failed. Check modmee_saved/recovery.";
          return;
      }
@@ -20,48 +20,52 @@ index 8cde2b1..fb751d5 100644
      if (cc_ui3_on())  // ui3: the strip's words (Saved looks N/8, Look N)
          g_cc_note = "Saved as Look " + std::to_string(n) + (n <= SU_STRIP_N ? " in Saved looks. Its MORE renames it." : ", past the 8 of Saved looks (All saved looks).");
      else
-@@ -4395,6 +4399,7 @@ void cc_slot_replace(int n)
+@@ -4984,6 +4988,7 @@ void cc_slot_replace(int n)
      }
      cc_slots_scan();
      sharing::backup(f, g_cc_who);
 +    cc_active_slot_of(g_cc_who) = n;
      g_cc_note = su_look_title(custom, n) + " now holds this look (the one before is in modmee_saved\\removed).";
+     street_note();
      logf("creator: character %d replaced with the look now (the one before kept in modmee_saved\\removed)", n);
-     tb_after_slot_save(n);
-@@ -4421,6 +4426,7 @@ void cc_slot_load(int n)
-     if (cc_mark(-1)) full_snapshot(g_cc_undo.back());
+@@ -5030,6 +5035,9 @@ void cc_slot_load(int n)
      std::string look;
      cc_apply_profile(document, &look);
-+    cc_active_slot_of(g_cc_who) = n;
+     cc_slot_cuts();
++    const bool trying_on = g_cfg.look_click && cc_ui3_on() && g_cc.page == P_WHO;
++    if (!trying_on)
++        cc_active_slot_of(g_cc_who) = n;
      if (auto* controls = f5_controls(sk_model_of(player_ptr())))
          controls->manual.clear();  // choosing a different slot ends the old manual overrides
      g_cc_retry_all = true;
-@@ -4429,6 +4435,15 @@ void cc_slot_load(int n)
+@@ -5038,6 +5046,17 @@ void cc_slot_load(int n)
          gn_put(c);
  #endif
      cc_slot_wardrobe(n);
-+    cc_save();  // persist immediately so the played/world character file reflects the loaded slot right away
-+    if ((g_cc_who == PERSCHAR_LUCIA || g_cc_who == PERSCHAR_JASON) && g_cc_who != g_who_played) {
-+        g_wself_pending_save[g_cc_who == PERSCHAR_JASON ? 1 : 0] = true;
-+        if (g_subj.on && g_subj.who == g_cc_who) {
-+            // Force a fresh calm shape settle before snapshotting the newly loaded slot to modmee_world_<who>.txt
-+            g_subj.shaped = false;
-+            g_subj.calm_since = 0;
++    if (!trying_on) {
++        cc_save();  // persist immediately so the played/world character file reflects the loaded slot right away
++        if ((g_cc_who == PERSCHAR_LUCIA || g_cc_who == PERSCHAR_JASON) && g_cc_who != g_who_played) {
++            g_wself_pending_save[g_cc_who == PERSCHAR_JASON ? 1 : 0] = true;
++            if (g_subj.on && g_subj.who == g_cc_who) {
++                // Force a fresh calm shape settle before snapshotting the newly loaded slot to modmee_world_<who>.txt
++                g_subj.shaped = false;
++                g_subj.calm_since = 0;
++            }
 +        }
 +    }
      // the person the character sits on: asked for when it is not the one worn now
      std::string head;
      if (const auto tab = look.find('\t'); tab != std::string::npos) {
-@@ -4478,6 +4493,8 @@ void cc_slot_del(int n)
-     ec.clear();
+@@ -5092,6 +5111,8 @@ void cc_slot_del(int n)
      std::filesystem::rename(f, bin / (std::wstring(stamp) + f.filename().wstring()), ec);
      if (!ec) {
+         slotsave::removed(n);
 +        if (cc_active_slot_of(g_cc_who) == n)
 +            cc_active_slot_of(g_cc_who) = 0;
          g_cc_note = (cc_ui3_on() && g_cc.page == P_WHO ? "Look " : "Character ") + std::to_string(n) + " removed (a copy is kept in modmee_saved\\removed).";
          logf("creator: saved character %d moved to modmee_saved\\removed", n);
      } else {
-@@ -5938,6 +5955,7 @@ struct WorldSelf {
+@@ -6718,6 +6739,7 @@ struct WorldSelf {
      std::vector<std::pair<uint32_t, float>> ctl;
      std::vector<Item> items;  // the pieces the editor's copy wore
      int gen = 0;
@@ -69,7 +73,7 @@ index 8cde2b1..fb751d5 100644
      bool loaded = false;
  } g_wself[2];
  // A whole-look selection is independent of any F5 mirror. Only a verified
-@@ -6068,13 +6086,21 @@ void wself_snapshot(uint32_t who, uintptr_t doll, vise::NativeHandle dh, bool to
+@@ -6874,13 +6896,21 @@ void wself_snapshot(uint32_t who, uintptr_t doll, vise::NativeHandle dh, bool to
  {
      if ((who != PERSCHAR_LUCIA && who != PERSCHAR_JASON) || !doll)
          return;
@@ -92,7 +96,7 @@ index 8cde2b1..fb751d5 100644
          // The body as it is read must be the one that is held on it: a control the game has put back to its own value
          // since the last shape pass (a change of clothes does that) is not the character's - nothing of this body is
          // taken then; the next reading, or the record kept before, stands.
-@@ -6098,10 +6124,15 @@ void wself_snapshot(uint32_t who, uintptr_t doll, vise::NativeHandle dh, bool to
+@@ -6904,10 +6934,15 @@ void wself_snapshot(uint32_t who, uintptr_t doll, vise::NativeHandle dh, bool to
          return;
      WorldSelf& w = wself_of(who);
      if (own_body) {
@@ -110,7 +114,7 @@ index 8cde2b1..fb751d5 100644
          float pm[16], held = 0;
          // nopoll N1b: the size held on the editor's copy (frame_set), not its live slot - the game's own size shows there
          // for part of a tick when it copies it back, and went into the world copy's record (taller/shorter for a moment)
-@@ -6582,6 +6613,44 @@ bool wself_hollow(WorldHollow& hf, uint32_t other, uintptr_t p, vise::NativeHand
+@@ -7388,6 +7423,44 @@ bool wself_hollow(WorldHollow& hf, uint32_t other, uintptr_t p, vise::NativeHand
      }
      return false;
  }
@@ -155,7 +159,7 @@ index 8cde2b1..fb751d5 100644
  void wself_tick()
  {
      static double next = 0, live = 0;
-@@ -6603,12 +6672,22 @@ void wself_tick()
+@@ -7409,12 +7482,22 @@ void wself_tick()
      const auto me = real_player_ped();
      if (!me.valid() || !mine)
          return;
@@ -182,7 +186,7 @@ index 8cde2b1..fb751d5 100644
      struct Seen {
          uint64_t lo = 0, hi = 0;
          uint32_t owner = 0;
-@@ -6630,6 +6709,8 @@ void wself_tick()
+@@ -7436,6 +7519,8 @@ void wself_tick()
          uint64_t actor = 0;
          double sample_at = 0;
          modmee::SettledControls rest;
@@ -191,7 +195,7 @@ index 8cde2b1..fb751d5 100644
      };
      static std::unordered_map<uintptr_t, Seen> seen;
      if (seen.size() > 64) {
-@@ -6759,7 +6840,7 @@ void wself_tick()
+@@ -7565,7 +7650,7 @@ void wself_tick()
              // down.
              if (wself_hollow(sn.hf,other,p,h,m,cut,edge,editing,sn.load,sn.actor,coll_valid(sn.pending),w.gen))
                  continue;
@@ -200,7 +204,7 @@ index 8cde2b1..fb751d5 100644
                  sn.gap={};
                  if (coll_valid(sn.pending)) coll_release(sn.pending);
                  sn.pending = 0xffffffff;
-@@ -6922,14 +7003,23 @@ void wself_tick()
+@@ -7728,14 +7813,23 @@ void wself_tick()
                  }
                  if (!coll_valid(sn.pending)) gap={};
              }
@@ -226,17 +230,17 @@ index 8cde2b1..fb751d5 100644
                  const auto it = std::find_if(cur.begin(), cur.end(), [&](const auto& c) { return c.first == id; });
                  if (it == cur.end())
                      continue;
-@@ -12179,7 +12269,8 @@ void cc_build(CcView& v)
+@@ -13642,7 +13736,8 @@ void cc_build(CcView& v)
              }
              std::string title = s.custom.empty() ? "Character " + std::to_string(s.n) + " - " + s.label : s.custom;
              if (naming) title = g_slot_edit.name.empty() ? "Type a name..." : g_slot_edit.name + (g_slot_edit.replace ? "" : "|");
--            cc_row(v, 6, title, A_SLOT, s.n, naming ? "Editing" : saved_part::labels[cc_options().part]);
+-            cc_row(v, 6, title, A_SLOT, s.n, slotsave::busy(s.n) ? "Saving..." : naming ? "Editing" : saved_part::labels[cc_options().part]);
 +            const bool active = !naming && cc_active_slot_of(g_cc_who) == s.n;
-+            cc_row(v, 6, title, A_SLOT, s.n, naming ? "Editing" : active ? "on now" : saved_part::labels[cc_options().part], active);
++            cc_row(v, 6, title, A_SLOT, s.n, slotsave::busy(s.n) ? "Saving..." : naming ? "Editing" : active ? "on now" : saved_part::labels[cc_options().part], active);
              v.rows.back().transaction=g_cc_who;
              v.rows.back().shareable = true;
              v.rows.back().naming = naming;
-@@ -13439,6 +13530,7 @@ void cc_toggle()
+@@ -15082,6 +15177,7 @@ void cc_toggle()
  void cc_reset_all()
  {
      cc_mark(-2);
@@ -244,7 +248,7 @@ index 8cde2b1..fb751d5 100644
      cc_snap_put(cc_snap_base(), true);
      g_cc_note = "Everything is back at the base look (Undo brings it back).";
      logf("creator: reset to the base look");
-@@ -13465,6 +13557,7 @@ void cc_original()
+@@ -15111,6 +15207,7 @@ void cc_original()
      const int look = cc_look_now();
      const size_t sliders = g_cc_over.size(), kinds = g_wear.kinds.size();
      cc_head_pick_end();
@@ -252,7 +256,7 @@ index 8cde2b1..fb751d5 100644
      if (who == PERSCHAR_LUCIA)  // the other person's head is Lucia's only (head_model): Jason's row leaves it alone
          cc_head_off();
      su_undo_wd_put({}, who, g_wear_cross);
-@@ -13516,6 +13609,7 @@ void cc_reset_body()
+@@ -15162,6 +15259,7 @@ void cc_reset_body()
  {
      cc_mark(-4);
      g_regions={};
@@ -260,16 +264,7 @@ index 8cde2b1..fb751d5 100644
      // what a click on it took away is in the log (12-10: a character's 33 sliders and skin tone were gone and nothing said why)
      const size_t had = g_cc_over.size();
      const float size_was = g_cc_size;
-@@ -14610,6 +14704,8 @@ void cc_press_do(const CcRow& r, int chip)
-             if (!cc_saved_ready() || !sharing::beforeLoad()) break;
-             g_cc_undo_key = 0;  // (cc_slot_load makes its step with key -1 at this g_now: that tells a load from a refusal)
-             cc_load_part(r.arg);
-+            if (cc_active_slot_of(g_cc_who) == r.arg && g_subj.on && g_subj.who == g_subj.real_who)
-+                g_wd_changed_in_subj = true;
-             if (g_cc_undo_key == -1 && g_cc_undo_at == g_now && !g_cc_undo.empty()) {  // (its undo step: Esc / B or UNDO goes back to before it)
-                 g_cc_undo.back().what = title;
-                 g_ui3_try = {r.arg, g_cc_who, g_cc_undo.size(), title, P_WHO};
-@@ -14626,6 +14722,8 @@ void cc_press_do(const CcRow& r, int chip)
+@@ -16398,6 +16496,8 @@ void cc_press_do(const CcRow& r, int chip)
          }
          if (!cc_saved_ready() || !sharing::beforeLoad()) break;
          cc_load_part(r.arg);
@@ -278,21 +273,59 @@ index 8cde2b1..fb751d5 100644
          break;
      case A_RESET_ALL:
          cc_reset_all();
+diff --git a/source/src/look_click.inc b/source/src/look_click.inc
+index b02732a..1748278 100644
+--- a/source/src/look_click.inc
++++ b/source/src/look_click.inc
+@@ -72,6 +72,15 @@ void press(int n)
+     g_ui3_slot_more = 0;
+     if (trying() && g_ui3_try.n == n) {  // again, or KEEP
+         g_ui3_try = {};
++        cc_active_slot_of(g_cc_who) = n;
++        cc_save();
++        if ((g_cc_who == PERSCHAR_LUCIA || g_cc_who == PERSCHAR_JASON) && g_cc_who != g_who_played) {
++            g_wself_pending_save[g_cc_who == PERSCHAR_JASON ? 1 : 0] = true;
++            if (g_subj.on && g_subj.who == g_cc_who) {
++                g_subj.shaped = false;
++                g_subj.calm_since = 0;
++            }
++        }
+         g_cc_note = "Kept: " + name + ".";
+         logf("ui3: saved character %d kept", n);
+         return;
+@@ -88,6 +97,8 @@ void press(int n)
+         }
+         g_cc_undo_key = 0;  // (cc_slot_load makes its step with key -1 at this g_now: that tells a load from a refusal)
+         cc_load_part(n);
++        if (g_subj.on && g_subj.who == g_subj.real_who)
++            g_wd_changed_in_subj = true;
+         on = g_cc_undo_key == -1 && g_cc_undo_at == g_now && !g_cc_undo.empty();
+         if (on) {
+             if (first)
+@@ -109,6 +120,8 @@ void press(int n)
+ void new_visit()
+ {
+     if (g_cfg.look_click && trying()) {
++        cc_active_slot_of(g_ui3_try.who) = g_ui3_try.n;
++        cc_save();
+         logf("ui3: saved character %d stays on - F5 was closed while it was tried on", g_ui3_try.n);
+         g_ui3_try = {};
+     }
 diff --git a/source/src/ui1.inc b/source/src/ui1.inc
-index 6664af4..bb5b00f 100644
+index 296f06a..4cca381 100644
 --- a/source/src/ui1.inc
 +++ b/source/src/ui1.inc
-@@ -160,7 +160,8 @@ void su_slot_strip(CcView& v, const std::string& who)
+@@ -176,7 +176,8 @@ void su_slot_strip(CcView& v, const std::string& who)
      for (int n = 1; n <= SU_STRIP_N; ++n) {
          if (const CcSlot* s = at[n]) {
              const bool trying = g_ui3_try.n == n && g_ui3_try.page == P_WHO;
--            cc_row(v, 8, su_look_title(s->custom, s->n), A_SLOT, n, trying ? "trying on" : who + " - " + s->label, g_ui3_slot_more == n);
+-            cc_row(v, 8, su_look_title(s->custom, s->n), A_SLOT, n, trying ? "trying on" : slotsave::busy(n) ? "Saving..." : who + " - " + s->label, g_ui3_slot_more == n);
 +            const bool active = !trying && cc_active_slot_of(g_cc_who) == n;
-+            cc_row(v, 8, su_look_title(s->custom, s->n), A_SLOT, n, trying ? "trying on" : active ? "on now" : who + " - " + s->label, g_ui3_slot_more == n);
++            cc_row(v, 8, su_look_title(s->custom, s->n), A_SLOT, n, trying ? "trying on" : slotsave::busy(n) ? "Saving..." : active ? "on now" : who + " - " + s->label, g_ui3_slot_more == n);
              v.rows.back().pic = 3;
              v.rows.back().sub = s->label;
          } else {
-@@ -250,7 +251,8 @@ void su_who_build(CcView& v)
+@@ -268,7 +269,8 @@ void su_who_build(CcView& v)
                      snprintf(b, sizeof b, "%s - %s, %d slider%s, %d piece%s", who.c_str(), s.label.c_str(), s.changes, s.changes == 1 ? "" : "s", s.picks, s.picks == 1 ? "" : "s");
                  else
                      snprintf(b, sizeof b, "%s - %s", who.c_str(), s.label.c_str());
