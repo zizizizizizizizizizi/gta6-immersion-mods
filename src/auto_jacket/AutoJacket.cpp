@@ -1,4 +1,4 @@
-// AutoJacket.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (Wishlist #20, v1.4.0)
+// AutoJacket.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (Wishlist #20, v1.4.2)
 //
 // Automatically re-equips the player's exact jacket (mesh + color/palette + open/closed state)
 // ONCE after body armor breaks/depletes or is unequipped — strictly fail-closed, one-shot,
@@ -66,7 +66,7 @@
 namespace {
 
 constexpr const char* kPluginName    = "AutoJacket";
-constexpr const char* kPluginVersion = "1.4.0";
+constexpr const char* kPluginVersion = "1.4.2";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 // Verified GTA VI 1.0.2.1 (game_scarlett_master.exe) PE identity.
@@ -284,6 +284,9 @@ uint64_t                g_last_summary_ms       = 0u;
 uint64_t                g_last_sum_total        = 0u;
 bool                    g_toggle_was_down       = false;
 bool                    g_was_loading_prev      = false;
+bool                    g_loading_reset_done    = false;
+uint64_t                g_loading_settle_until_ms = 0u;
+constexpr uint64_t      kPostLoadingSettleMs    = 500u; // stay off Story Mode load-handoff frame & fade-in
 
 // Telemetry counters.
 std::atomic<uint64_t> g_armed_count{0u};
@@ -1021,20 +1024,38 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
         }
     }
 
+    // Post-loading settle window: stay completely off the Story Mode load-handoff frame
+    // and fade-in transition with zero cold gameplay natives while remaining fail-closed.
+    if (g_loading_settle_until_ms != 0u && now < g_loading_settle_until_ms) {
+        g_play_clock.reset_wall_anchor(now);
+        return;
+    }
+
     // Hard save-reload / session transition hygiene (Rule 4): clear ALL slots on loading screen (fail-closed).
-    const bool loading =
+    // Combine both loading-screen checks BEFORE arming the settle window (short-circuit keeps
+    // kNatIsInitLoadingActive cold while loading is true and prevents settle-gate ping-pong).
+    const bool any_loading =
         invoke_bool_0(kNatIsLoadingScreenActive, true) ||
         invoke_bool_0(kNatIsInitLoadingActive, true);
-    if (loading) {
+    if (any_loading) {
         g_play_clock.reset_wall_anchor(now);
-        if (!g_was_loading_prev) {
-            g_was_loading_prev = true;
+        g_was_loading_prev = true;
+        g_loading_settle_until_ms = 0u;
+        if (!g_loading_reset_done) {
             // Do not call outfit release natives during unloading screens; discard handles safely.
             reset_all_slots("loading_screen", false);
+            g_loading_reset_done = true;
         }
         return;
     }
-    g_was_loading_prev = false;
+    if (g_was_loading_prev) {
+        g_was_loading_prev = false;
+        g_loading_settle_until_ms = now + kPostLoadingSettleMs;
+        g_play_clock.reset_wall_anchor(now);
+        return;
+    }
+    g_loading_settle_until_ms = 0u;
+    g_loading_reset_done = false;
 
     ensure_armor_conflict_slots_loaded();
 
@@ -1417,6 +1438,10 @@ void rollback_registrations()
 
     if (g_tick_in_flight.load(std::memory_order_acquire) == 0u) {
         reset_all_slots("shutdown", false);
+        g_was_loading_prev        = false;
+        g_loading_reset_done      = false;
+        g_loading_settle_until_ms = 0u;
+        g_last_tick_poll_ms       = 0u;
         g_armor_conflict_slots.clear();
         g_conflict_table_loaded  = false;
         g_initial_clothing_log   = false;

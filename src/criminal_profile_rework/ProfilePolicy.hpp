@@ -232,6 +232,14 @@ inline bool parse_bystander_state_json(std::string_view json, uint64_t now_ms, B
         }
     };
 
+    bool ib_enabled = true;
+    if (parse_bool_field("enabled", ib_enabled) && !ib_enabled) {
+        // InnocentBystander explicitly toggled OFF: clear cached snapshot so CPR immediately
+        // falls back to standalone read-only damager tracking instead of reading stale flags.
+        out = {};
+        return true;
+    }
+
     bool cv = false, ho = false;
     if (!parse_bool_field("clean_victim", cv) || !parse_bool_field("hard_offense", ho)) {
         return false;

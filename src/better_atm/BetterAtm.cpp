@@ -1,4 +1,4 @@
-// BetterAtm.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (v3.2.0)
+// BetterAtm.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (v3.3.1)
 //
 // Pure native ATM stepper fix (ZERO overlay window, ZERO DX12 swapchain hooks, ZERO GDI/UI):
 //   1. Authoritative ATM Screen Detection:
@@ -65,7 +65,7 @@
 namespace {
 
 constexpr const char* kPluginName    = "BetterAtm";
-constexpr const char* kPluginVersion = "3.3.0";
+constexpr const char* kPluginVersion = "3.3.1";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 // Verified GTA VI 1.0.2.1 (game_scarlett_master.exe) PE identity.
@@ -226,6 +226,7 @@ GetSlotDefFn        g_get_slot_def              = nullptr;
 GetItemMaxCountFn   g_get_item_max_count        = nullptr;
 HudScreenVisibleFn  g_hud_screen_visible        = nullptr;
 XInputGetStateFn    g_xinput_get_state          = nullptr;
+HMODULE             g_xinput_mod                = nullptr;
 
 std::atomic<uint64_t> g_image_base{0u};
 std::atomic<uint64_t> g_image_size{0u};
@@ -582,6 +583,7 @@ void resolve_xinput()
             HMODULE h = LoadLibraryW(full.c_str());
             if (h) {
                 if (FARPROC p = GetProcAddress(h, "XInputGetState")) {
+                    g_xinput_mod = h;
                     std::atomic_ref<XInputGetStateFn>(g_xinput_get_state).store(
                         reinterpret_cast<XInputGetStateFn>(p), std::memory_order_release);
                     return;
@@ -989,6 +991,26 @@ int64_t detect_vm_native_max(void* obj_start, uint64_t stepper_off,
     if (!obj_start || upper_bal <= 0)
         return 0;
 
+    // Count occurrences of live Cash / Bank balances among non-stepper siblings so a single
+    // balance display field NEVER mis-caps the opposite tab (e.g. Cash balance capping Withdraw),
+    // while a genuine duplicate max-amount sibling (e.g. max_deposit == cash alongside the Cash
+    // display, or >=3 hits when cash == bank) is still recognized accurately.
+    int cash_hits = 0;
+    int bank_hits = 0;
+    for (const auto& sf : int_siblings) {
+        if (sf.field_offset == stepper_off)
+            continue;
+        const void* ptr = static_cast<const uint8_t*>(obj_start) + 8u + sf.field_offset;
+        int64_t val = 0;
+        if (!read_typed_int(ptr, sf.field_type_enum, val))
+            continue;
+        if (caps.cash > 0 && val == caps.cash)
+            ++cash_hits;
+        if (caps.bank > 0 && val == caps.bank)
+            ++bank_hits;
+    }
+    const int dup_threshold = (caps.cash == caps.bank) ? 3 : 2;
+
     int64_t best_cap = 0;
     for (const auto& sf : int_siblings) {
         if (sf.field_offset == stepper_off)
@@ -999,8 +1021,18 @@ int64_t detect_vm_native_max(void* obj_start, uint64_t stepper_off,
             continue;
         if (val < 100 || val > upper_bal)
             continue;
-        if (val == caps.cash || val == caps.bank)
+        const bool is_balance_val = (val == caps.cash || val == caps.bank);
+        if (is_balance_val) {
+            const bool has_dup_cap =
+                (val == caps.cash && cash_hits >= dup_threshold) ||
+                (val == caps.bank && bank_hits >= dup_threshold);
+            if (!has_dup_cap)
+                continue;
+            if (val == caps.max_deposit || val == caps.max_withdraw) {
+                return val;
+            }
             continue;
+        }
         // Prefer exact match with known dynamic room caps; otherwise only accept plausible
         // large ATM per-transaction limit multiples (>= $5,000 and multiple of $5,000, e.g. $20,000)
         // so small %100==0 ViewModel siblings (steps/presets/ms timers) can never mis-cap the stepper.
@@ -1426,8 +1458,15 @@ void __fastcall detour_move_item(void* inv, uint32_t* out_tx_id, const MoveItemR
         }
 
         if (g_session.active && g_session.desired_amount > 0 && dir_cap > 0) {
-            if (g_session.backing_mode == BackingMode::SeparateBacking &&
-                local_req.quantity == g_session.last_raw) {
+            // Also sync when backing_mode is still Unknown (single-tap confirm, e.g. 1 Right tap
+            // $0 -> $500 before a 2nd tap classifies BackingMode): if the script submits last_raw
+            // ($1) rather than desired_amount ($500), rewrite to desired_amount clamped to dir_cap.
+            const bool sync_separate =
+                (g_session.backing_mode == BackingMode::SeparateBacking ||
+                 g_session.backing_mode == BackingMode::Unknown) &&
+                local_req.quantity == g_session.last_raw &&
+                g_session.last_raw != g_session.desired_amount;
+            if (sync_separate) {
                 local_req.quantity = std::clamp<int64_t>(g_session.desired_amount, 1, dir_cap);
                 modified = (local_req.quantity != orig_qty);
             } else if (local_req.quantity > dir_cap) {
@@ -1773,6 +1812,10 @@ bool rollback_registrations()
             std::atomic_ref<GetItemMaxCountFn>(g_get_item_max_count).store(nullptr, std::memory_order_release);
             std::atomic_ref<HudScreenVisibleFn>(g_hud_screen_visible).store(nullptr, std::memory_order_release);
             std::atomic_ref<XInputGetStateFn>(g_xinput_get_state).store(nullptr, std::memory_order_release);
+            if (g_xinput_mod) {
+                FreeLibrary(g_xinput_mod);
+                g_xinput_mod = nullptr;
+            }
             g_image_base.store(0u, std::memory_order_release);
             g_image_size.store(0u, std::memory_order_release);
         }

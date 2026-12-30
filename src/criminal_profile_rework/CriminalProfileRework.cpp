@@ -1,4 +1,4 @@
-// CriminalProfileRework.cpp — First-party Realistic Police-Knowledge Criminal Profile Rework v2.0.0
+// CriminalProfileRework.cpp — First-party Realistic Police-Knowledge Criminal Profile Rework v2.0.2
 // VISE ABI 1.6+ plugin for GTA VI 1.0.2.1.
 //
 // Core invariant:
@@ -59,7 +59,7 @@ namespace {
 using namespace criminal_profile_rework;
 
 constexpr const char* kPluginName    = "CriminalProfileRework";
-constexpr const char* kPluginVersion = "2.0.0";
+constexpr const char* kPluginVersion = "2.0.2";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 // Verified GTA VI 1.0.2.1 (game_scarlett_master.exe) PE identity + Tequila Native tolerance.
@@ -114,6 +114,8 @@ constexpr std::array<uint8_t, 12> kSigGetActiveStoryChar = {
 
 // Verified 1.0.2.1 native hashes (profiles/natives.1.0.2.1.json & binary ABI verified).
 constexpr uint64_t kNatIsLoadingScreenActive    = 0x6F9A64F38E2B40A7ull; // ()->b
+constexpr uint64_t kNatIsInitLoadingActive      = 0x24BA3073F323F757ull; // ()->b
+constexpr uint64_t kNatGetPauseStateFlags       = 0x720E1FEEB8C2F549ull; // MISC::_GET_PAUSE_STATE_FLAGS ()->u8
 constexpr uint64_t kNatIsCutscenePlaying        = 0x5729033625EDA6F2ull; // ANIMSCENE::_IS_CUTSCENE_PLAYING ()->b
 constexpr uint64_t kNatIsPlayerSwitchInProgress = 0xAD6886E212DF34E0ull; // ()->b
 constexpr uint64_t kNatGetPlayerIndex           = 0x26A8372BB81C7A4Full; // ()->i32
@@ -182,7 +184,12 @@ constexpr int32_t  kEntityTypePed               = 1;
 constexpr int32_t  kArmedLethalMask             = 6;           // firearm (4) | projectile (2)
 constexpr int32_t  kArmedAnyMask                = 7;           // melee (1) | projectile (2) | firearm (4)
 constexpr float    kContextScanRadiusM          = 45.0f;
+constexpr uint64_t kActiveTickIntervalMs        = 33u;         // ~30 Hz active gameplay observer cadence
+constexpr uint64_t kLoadingTickIntervalMs       = 50u;         // ~20 Hz polling while loading/settling
+constexpr uint64_t kPostLoadingSettleMs         = 500u;        // stay off Story Mode load-handoff frame & fade-in
+constexpr uint64_t kInitialScanStaggerMs        = 500u;        // stagger first nearby-ped scan past initial post-settle warmup
 constexpr uint64_t kPedScanIntervalMs           = 125u;        // ~8 Hz bounded nearby-ped scan
+constexpr uint32_t kPedInspectBatchSize         = 8u;          // <= 8 peds/tick (~96 warm natives max, zero hitch)
 constexpr uint64_t kAttackerMemoryMs            = 15000u;
 constexpr uint64_t kAccidentWindowMs            = 10000u;
 constexpr uint64_t kCollisionRecencyMs          = 500u;
@@ -438,11 +445,23 @@ uint64_t           g_last_summary_ms         = 0u;
 uint64_t           g_last_sum_total          = 0u;
 bool               g_toggle_was_down         = false;
 bool               g_dumped_temp_config      = false;
+bool               g_was_loading             = false;
+bool               g_loading_reset_done      = false;
+uint64_t           g_loading_settle_until_ms = 0u;
+bool               g_need_initial_scan_stagger = true;
+
+enum class PedScanStage : uint8_t {
+    Query = 0,
+    Inspect = 1,
+};
 
 vise::NativeHandle g_tracked_ped{};
 vise::NativeHandle g_tracked_veh{};
 int32_t            g_scan_volume             = -1;
 int32_t            g_scan_itemset            = 0;
+PedScanStage       g_scan_stage              = PedScanStage::Query;
+int32_t            g_scan_itemset_limit      = 0;
+int32_t            g_scan_cursor             = 0;
 
 std::array<AttackerEntry, 8>  g_attackers{};
 uint32_t                      g_attacker_next = 0u;
@@ -450,6 +469,10 @@ std::array<TargetContext, kMaxTrackedTargets> g_cached_targets{};
 uint32_t                      g_cached_target_count = 0u;
 bool                          g_cached_nearby_cop   = false;
 bool                          g_cached_nearby_civ   = false;
+std::array<TargetContext, kMaxTrackedTargets> g_staging_targets{};
+uint32_t                      g_staging_target_count = 0u;
+bool                          g_staging_nearby_cop   = false;
+bool                          g_staging_nearby_civ   = false;
 
 std::array<ScoreSample, 8>    g_score_ring{};
 uint32_t                      g_score_ring_next = 0u;
@@ -1258,7 +1281,7 @@ void set_temperament_value(uint32_t char_key, float new_val)
     (void)g_host.invoke_native(kNatSetTemperamentValue, nc);
 }
 
-// ---- Live TemperamentConfig ([g_StoryCharMgr+0x140]) Reader & Diagnostic Table Dump -----------
+// ---- Live TemperamentConfig ([g_StoryCharMgr+0x140]) Reader & DebugLog=1 Table Dump -----------
 // Uses zero-syscall SEH POD reads ONLY (zero VirtualQuery!).
 
 bool read_temperament_config_and_optional_dump(bool log_full_table)
@@ -1469,23 +1492,43 @@ bool ensure_scan_resources(const vise::Vec3& pos)
     return true;
 }
 
+void abort_pending_ped_scan(bool allow_natives)
+{
+    if (allow_natives && g_scan_stage == PedScanStage::Inspect &&
+        g_scan_itemset != 0 && g_scan_itemset != -1 &&
+        invoke_bool_i32(kNatIsItemsetValid, g_scan_itemset, false)) {
+        vise::NativeCall nc{};
+        nc.push_i32(g_scan_itemset);
+        (void)g_host.invoke_native(kNatClearItemset, nc);
+    }
+    g_scan_stage           = PedScanStage::Query;
+    g_scan_itemset_limit   = 0;
+    g_scan_cursor          = 0;
+    g_staging_target_count = 0u;
+    g_staging_nearby_cop   = false;
+    g_staging_nearby_civ   = false;
+}
+
 void reset_observer_state(bool allow_natives)
 {
     clear_escrow_queue();
+    abort_pending_ped_scan(allow_natives);
     if (allow_natives) {
         destroy_scan_resources();
     } else {
         g_scan_volume  = -1;
         g_scan_itemset = 0;
     }
-    g_tracked_ped         = {};
-    g_tracked_veh         = {};
-    g_tracked_is_driver   = false;
+    g_tracked_ped               = {};
+    g_tracked_veh               = {};
+    g_tracked_is_driver         = false;
     g_attackers.fill({});
-    g_attacker_next       = 0u;
-    g_cached_target_count = 0u;
-    g_cached_nearby_cop   = false;
-    g_cached_nearby_civ   = false;
+    g_attacker_next             = 0u;
+    g_cached_target_count       = 0u;
+    g_cached_nearby_cop         = false;
+    g_cached_nearby_civ         = false;
+    g_next_ped_scan_ms          = 0u;
+    g_need_initial_scan_stagger = true;
     g_score_ring.fill({});
     g_score_ring_next     = 0u;
     g_last_score_sample_ms = 0u;
@@ -1684,102 +1727,153 @@ void add_unique_target(std::array<TargetContext, kMaxTrackedTargets>& dst,
     }
 }
 
-void refresh_nearby_targets(const vise::NativeHandle& player_ped,
-                            const vise::NativeHandle& player_driven_veh,
-                            int32_t player_idx,
-                            uint64_t now_ms)
+void commit_staging_targets() noexcept
 {
-    g_cached_target_count = 0u;
-    g_cached_nearby_cop   = false;
-    g_cached_nearby_civ   = false;
+    g_cached_targets      = g_staging_targets;
+    g_cached_target_count = g_staging_target_count;
+    g_cached_nearby_cop   = g_staging_nearby_cop;
+    g_cached_nearby_civ   = g_staging_nearby_civ;
+}
 
-    auto note_witness_presence = [](const TargetContext& tc) noexcept {
+void step_nearby_target_scan(const vise::NativeHandle& player_ped,
+                             const vise::NativeHandle& player_driven_veh,
+                             int32_t player_idx,
+                             uint64_t now_ms)
+{
+    auto note_staging_witness_presence = [](const TargetContext& tc) noexcept {
         if (tc.is_dead_or_dying || !tc.is_human) return;
         if (tc.is_cop) {
-            g_cached_nearby_cop = true;
+            g_staging_nearby_cop = true;
         } else if (!tc.is_ib_aggressor && !tc.is_active_threat && !tc.is_recent_attacker) {
-            g_cached_nearby_civ = true;
+            g_staging_nearby_civ = true;
         }
     };
 
-    // 1. Always inspect current aimed/targeted entity first.
-    for (const uint64_t aim_nat : {kNatGetFreeAimingEntity, kNatGetPlayerTargetEntity}) {
-        vise::NativeHandle aimed{};
-        vise::NativeCall nc{};
-        nc.push_i32(player_idx);
-        nc.push_u64(reinterpret_cast<uint64_t>(&aimed));
-        if (g_host.invoke_native(aim_nat, nc) == VISE_OK && nc.return_bool() &&
-            handle_is_valid(aimed) && !handles_equal(aimed, player_ped) &&
-            invoke_bool_h(kNatDoesEntityExist, aimed, false) &&
-            invoke_bool_h(kNatIsEntityAPed, aimed, false)) {
-            const TargetContext tc = inspect_ped_target(aimed, player_ped, player_driven_veh, now_ms);
-            note_witness_presence(tc);
-            add_unique_target(g_cached_targets, g_cached_target_count, tc);
+    if (g_scan_stage == PedScanStage::Query) {
+        g_staging_target_count = 0u;
+        g_staging_nearby_cop   = false;
+        g_staging_nearby_civ   = false;
+        g_scan_itemset_limit   = 0;
+        g_scan_cursor          = 0;
+
+        // 1. Always inspect current aimed/targeted entity first.
+        for (const uint64_t aim_nat : {kNatGetFreeAimingEntity, kNatGetPlayerTargetEntity}) {
+            vise::NativeHandle aimed{};
+            vise::NativeCall nc{};
+            nc.push_i32(player_idx);
+            nc.push_u64(reinterpret_cast<uint64_t>(&aimed));
+            if (g_host.invoke_native(aim_nat, nc) == VISE_OK && nc.return_bool() &&
+                handle_is_valid(aimed) && !handles_equal(aimed, player_ped) &&
+                invoke_bool_h(kNatDoesEntityExist, aimed, false) &&
+                invoke_bool_h(kNatIsEntityAPed, aimed, false)) {
+                const TargetContext tc = inspect_ped_target(aimed, player_ped, player_driven_veh, now_ms);
+                note_staging_witness_presence(tc);
+                add_unique_target(g_staging_targets, g_staging_target_count, tc);
+            }
         }
-    }
 
-    // 2. Bounded 8 Hz volSphere + ITEMSET scan of nearby peds (<=32).
-    vise::Vec3 pos{};
-    if (!get_entity_coords(player_ped, pos)) return;
-    if (!ensure_scan_resources(pos)) return;
+        // 2. Bounded volSphere + ITEMSET query (<=32), micro-batched across ticks in Stage 2.
+        vise::Vec3 pos{};
+        if (!get_entity_coords(player_ped, pos) || !ensure_scan_resources(pos)) {
+            commit_staging_targets();
+            g_next_ped_scan_ms = now_ms + kPedScanIntervalMs;
+            return;
+        }
 
-    if (!invoke_bool_i32(kNatIsItemsetValid, g_scan_itemset, false) ||
-        !invoke_bool_i32(kNatDoesVolumeExist, g_scan_volume, false)) {
-        destroy_scan_resources();
+        if (!invoke_bool_i32(kNatIsItemsetValid, g_scan_itemset, false) ||
+            !invoke_bool_i32(kNatDoesVolumeExist, g_scan_volume, false)) {
+            destroy_scan_resources();
+            commit_staging_targets();
+            g_next_ped_scan_ms = now_ms + kPedScanIntervalMs;
+            return;
+        }
+
+        {
+            vise::NativeCall nc{};
+            nc.push_i32(g_scan_itemset);
+            (void)g_host.invoke_native(kNatClearItemset, nc);
+        }
+
+        int32_t found = 0;
+        {
+            vise::NativeCall nc{};
+            nc.push_i32(g_scan_volume);
+            nc.push_i32(g_scan_itemset);
+            nc.push_i32(kEntityTypePed);
+            if (g_host.invoke_native(kNatGetEntityAllInVolume, nc) == VISE_OK) {
+                found = nc.return_i32();
+            }
+        }
+
+        if (found > 0) {
+            int32_t total = found;
+            vise::NativeCall nc_sz{};
+            nc_sz.push_i32(g_scan_itemset);
+            if (g_host.invoke_native(kNatGetItemsetSize, nc_sz) == VISE_OK) {
+                total = nc_sz.return_i32();
+            }
+            g_scan_itemset_limit = std::min<int32_t>(std::max<int32_t>(0, total), static_cast<int32_t>(kMaxTrackedTargets));
+        }
+
+        if (g_scan_itemset_limit > 0 && g_staging_target_count < kMaxTrackedTargets) {
+            g_scan_stage = PedScanStage::Inspect;
+            return;
+        }
+
+        if (invoke_bool_i32(kNatIsItemsetValid, g_scan_itemset, false)) {
+            vise::NativeCall nc{};
+            nc.push_i32(g_scan_itemset);
+            (void)g_host.invoke_native(kNatClearItemset, nc);
+        }
+        commit_staging_targets();
+        g_next_ped_scan_ms = now_ms + kPedScanIntervalMs;
         return;
     }
 
-    {
-        vise::NativeCall nc{};
-        nc.push_i32(g_scan_itemset);
-        (void)g_host.invoke_native(kNatClearItemset, nc);
+    // Stage 2: Micro-batched ped inspection (<= kPedInspectBatchSize peds per tick, zero hitch).
+    if (g_scan_itemset == 0 || g_scan_itemset == -1 ||
+        !invoke_bool_i32(kNatIsItemsetValid, g_scan_itemset, false)) {
+        abort_pending_ped_scan(false);
+        g_next_ped_scan_ms = now_ms + kPedScanIntervalMs;
+        return;
     }
 
-    int32_t found = 0;
-    {
-        vise::NativeCall nc{};
-        nc.push_i32(g_scan_volume);
-        nc.push_i32(g_scan_itemset);
-        nc.push_i32(kEntityTypePed);
-        if (g_host.invoke_native(kNatGetEntityAllInVolume, nc) == VISE_OK) {
-            found = nc.return_i32();
-        }
+    for (uint32_t batch = 0u;
+         batch < kPedInspectBatchSize &&
+         g_scan_cursor < g_scan_itemset_limit &&
+         g_staging_target_count < kMaxTrackedTargets;
+         ++batch, ++g_scan_cursor) {
+        vise::NativeCall nc_it{};
+        nc_it.push_i32(g_scan_cursor);
+        nc_it.push_i32(g_scan_itemset);
+        if (g_host.invoke_native(kNatGetIndexedItemInItemset, nc_it) != VISE_OK) continue;
+        const int32_t item = nc_it.return_i32();
+        if (item == 0) continue;
+
+        vise::NativeCall nc_ent{};
+        nc_ent.push_i32(item);
+        if (g_host.invoke_native(kNatGetEntityFromItem, nc_ent) != VISE_OK) continue;
+        const vise::NativeHandle ped = nc_ent.return_handle();
+        if (!handle_is_valid(ped) || handles_equal(ped, player_ped)) continue;
+        if (!invoke_bool_h(kNatDoesEntityExist, ped, false)) continue;
+        if (invoke_bool_h(kNatIsPedAPlayer, ped, false)) continue;
+
+        const TargetContext tc = inspect_ped_target(ped, player_ped, player_driven_veh, now_ms);
+        note_staging_witness_presence(tc);
+        add_unique_target(g_staging_targets, g_staging_target_count, tc);
     }
 
-    if (found > 0) {
-        int32_t total = found;
-        vise::NativeCall nc_sz{};
-        nc_sz.push_i32(g_scan_itemset);
-        if (g_host.invoke_native(kNatGetItemsetSize, nc_sz) == VISE_OK) {
-            total = nc_sz.return_i32();
+    if (g_scan_cursor >= g_scan_itemset_limit || g_staging_target_count >= kMaxTrackedTargets) {
+        if (invoke_bool_i32(kNatIsItemsetValid, g_scan_itemset, false)) {
+            vise::NativeCall nc{};
+            nc.push_i32(g_scan_itemset);
+            (void)g_host.invoke_native(kNatClearItemset, nc);
         }
-        const int32_t limit = std::min<int32_t>(std::max<int32_t>(0, total), static_cast<int32_t>(kMaxTrackedTargets));
-        for (int32_t i = 0; i < limit && g_cached_target_count < kMaxTrackedTargets; ++i) {
-            vise::NativeCall nc_it{};
-            nc_it.push_i32(i);
-            nc_it.push_i32(g_scan_itemset);
-            if (g_host.invoke_native(kNatGetIndexedItemInItemset, nc_it) != VISE_OK) continue;
-            const int32_t item = nc_it.return_i32();
-            if (item == 0) continue;
-
-            vise::NativeCall nc_ent{};
-            nc_ent.push_i32(item);
-            if (g_host.invoke_native(kNatGetEntityFromItem, nc_ent) != VISE_OK) continue;
-            const vise::NativeHandle ped = nc_ent.return_handle();
-            if (!handle_is_valid(ped) || handles_equal(ped, player_ped)) continue;
-            if (!invoke_bool_h(kNatDoesEntityExist, ped, false)) continue;
-            if (invoke_bool_h(kNatIsPedAPlayer, ped, false)) continue;
-
-            const TargetContext tc = inspect_ped_target(ped, player_ped, player_driven_veh, now_ms);
-            note_witness_presence(tc);
-            add_unique_target(g_cached_targets, g_cached_target_count, tc);
-        }
-    }
-
-    if (invoke_bool_i32(kNatIsItemsetValid, g_scan_itemset, false)) {
-        vise::NativeCall nc{};
-        nc.push_i32(g_scan_itemset);
-        (void)g_host.invoke_native(kNatClearItemset, nc);
+        commit_staging_targets();
+        g_scan_stage         = PedScanStage::Query;
+        g_scan_itemset_limit = 0;
+        g_scan_cursor        = 0;
+        g_next_ped_scan_ms   = now_ms + kPedScanIntervalMs;
     }
 }
 
@@ -2230,16 +2324,11 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
     g_script_thread_id.store(GetCurrentThreadId(), std::memory_order_release);
 
     const uint64_t wall_ms = GetTickCount64();
-    if ((wall_ms - g_last_tick_ms) < 33u) return;
+    const bool in_load_or_settle =
+        g_was_loading || (g_loading_settle_until_ms != 0u && wall_ms < g_loading_settle_until_ms);
+    const uint64_t poll_interval_ms = in_load_or_settle ? kLoadingTickIntervalMs : kActiveTickIntervalMs;
+    if (g_last_tick_ms != 0u && wall_ms >= g_last_tick_ms && (wall_ms - g_last_tick_ms) < poll_interval_ms) return;
     g_last_tick_ms = wall_ms;
-
-    // Advance active-gameplay clock clamped <= 250ms so Pause Menu / OS sleep never jumps timers!
-    if (g_last_wall_tick_ms != 0u && wall_ms > g_last_wall_tick_ms) {
-        const uint64_t delta_ms = std::min<uint64_t>(wall_ms - g_last_wall_tick_ms, 250u);
-        g_play_time_ms.fetch_add(delta_ms, std::memory_order_acq_rel);
-    }
-    g_last_wall_tick_ms = wall_ms;
-    const uint64_t now_ms = current_play_time_ms();
 
     // Optional foreground-gated toggle hotkey (NONE by default).
     const int toggle_vk = g_cfg.toggle_vk.load(std::memory_order_relaxed);
@@ -2258,6 +2347,7 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
     }
 
     if (!g_cfg.enabled.load(std::memory_order_relaxed)) {
+        g_last_wall_tick_ms = wall_ms;
         clear_escrow_queue();
         publish_not_ready_snapshot();
         return;
@@ -2306,17 +2396,66 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
         }
     }
 
+    // Post-loading settle window: stay completely off the Story Mode load-handoff frame
+    // and fade-in transition with zero native calls while remaining fail-closed vanilla.
+    if (g_loading_settle_until_ms != 0u && wall_ms < g_loading_settle_until_ms) {
+        g_last_wall_tick_ms = wall_ms;
+        return;
+    }
+
     // Rule 4: save-reload, loading, cutscene, and protagonist-switch hygiene.
-    const bool loading   = invoke_bool_0(kNatIsLoadingScreenActive, true);
+    // Combine both loading-screen checks BEFORE arming the settle window (short-circuit keeps
+    // kNatIsInitLoadingActive cold while kNatIsLoadingScreenActive is true and eliminates
+    // settle-gate ping-pong when init-loading outlasts the primary loading screen).
+    const bool any_loading =
+        invoke_bool_0(kNatIsLoadingScreenActive, true) ||
+        invoke_bool_0(kNatIsInitLoadingActive, true);
+    if (any_loading) {
+        g_was_loading = true;
+        g_loading_settle_until_ms = 0u;
+        g_last_wall_tick_ms = wall_ms;
+        if (!g_loading_reset_done) {
+            reset_observer_state(false);
+            publish_not_ready_snapshot();
+            g_loading_reset_done = true;
+        }
+        return;
+    }
+
+    if (g_was_loading) {
+        g_was_loading = false;
+        g_loading_settle_until_ms = wall_ms + kPostLoadingSettleMs;
+        g_last_wall_tick_ms = wall_ms;
+        return;
+    }
+    g_loading_settle_until_ms = 0u;
+    g_loading_reset_done = false;
+
+    // Freeze active-gameplay clock, escrow deadlines, clean-record recovery, and spatial scans
+    // while Pause Menu / Map / Photo Mode is active (VISE v1.2.2 ticks during Pause).
+    if (invoke_i32_0(kNatGetPauseStateFlags, 1) != 0) {
+        g_last_wall_tick_ms = wall_ms;
+        return;
+    }
+
     const bool cutscene  = invoke_bool_0(kNatIsCutscenePlaying, true);
     const bool switching = invoke_bool_0(kNatIsPlayerSwitchInProgress, true);
     const int32_t pidx   = invoke_i32_0(kNatGetPlayerIndex, -1);
-    const bool playing   = (!loading && !switching && pidx >= 0 && invoke_bool_i32(kNatIsPlayerPlaying, pidx, false));
+    const bool playing   = (!switching && pidx >= 0 && invoke_bool_i32(kNatIsPlayerPlaying, pidx, false));
     if (!playing) {
+        g_last_wall_tick_ms = wall_ms;
         reset_observer_state(true);
         publish_not_ready_snapshot();
         return;
     }
+
+    // Advance active-gameplay clock clamped <= 250ms so Pause Menu / OS sleep never jumps timers!
+    if (g_last_wall_tick_ms != 0u && wall_ms > g_last_wall_tick_ms) {
+        const uint64_t delta_ms = std::min<uint64_t>(wall_ms - g_last_wall_tick_ms, 250u);
+        g_play_time_ms.fetch_add(delta_ms, std::memory_order_acq_rel);
+    }
+    g_last_wall_tick_ms = wall_ms;
+    const uint64_t now_ms = current_play_time_ms();
 
     const vise::NativeHandle ped = invoke_handle_0(kNatPlayerPedId);
     if (!handle_is_valid(ped) || !invoke_bool_h(kNatDoesEntityExist, ped, false)) {
@@ -2330,7 +2469,7 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
     }
     g_tracked_ped = ped;
 
-    // One-time read of live TemperamentConfig thresholds (and full table dump if DebugLog is enabled).
+    // One-time read of live TemperamentConfig thresholds (and full table dump if DebugLog=1).
     if (!g_hardened_ceiling_read || (!g_dumped_temp_config && g_cfg.debug_log.load(std::memory_order_relaxed))) {
         const bool do_dump = g_cfg.debug_log.load(std::memory_order_relaxed) && !g_dumped_temp_config;
         if (read_temperament_config_and_optional_dump(do_dump) && do_dump) {
@@ -2440,14 +2579,18 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
         g_recent_accident_bumps.store(0u, std::memory_order_release);
     }
 
-    // Refresh nearby ped/target contexts at ~8 Hz (only when active in freeroam or opted in for missions).
+    // Micro-batched nearby ped/target contexts (<= kPedInspectBatchSize peds/tick, staggered past initial load).
     const vise::NativeHandle driven_veh = is_driver ? g_tracked_veh : vise::NativeHandle{};
     if (!paused_by_story) {
-        if (now_ms >= g_next_ped_scan_ms) {
-            g_next_ped_scan_ms = now_ms + kPedScanIntervalMs;
-            refresh_nearby_targets(ped, driven_veh, pidx, now_ms);
+        if (g_need_initial_scan_stagger) {
+            g_need_initial_scan_stagger = false;
+            g_next_ped_scan_ms = now_ms + kInitialScanStaggerMs;
+        }
+        if (g_scan_stage == PedScanStage::Inspect || now_ms >= g_next_ped_scan_ms) {
+            step_nearby_target_scan(ped, driven_veh, pidx, now_ms);
         }
     } else {
+        abort_pending_ped_scan(true);
         g_cached_target_count = 0u;
         g_cached_nearby_cop   = false;
         g_cached_nearby_civ   = false;
@@ -2689,6 +2832,11 @@ bool rollback_registrations()
 
     if (all_unregistered && drained) {
         reset_observer_state(false);
+        g_last_tick_ms            = 0u;
+        g_last_wall_tick_ms       = 0u;
+        g_was_loading             = false;
+        g_loading_reset_done      = false;
+        g_loading_settle_until_ms = 0u;
         g_nat_is_mission_active.store(0u, std::memory_order_release);
         g_script_thread_id.store(0u, std::memory_order_release);
         std::atomic_ref<GetActiveStoryCharFn>(g_fn_get_active_char).store(nullptr, std::memory_order_release);

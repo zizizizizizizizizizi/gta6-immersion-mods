@@ -1,4 +1,4 @@
-// SnappyMenus.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (v2.6.0)
+// SnappyMenus.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (v2.6.1)
 //
 // Makes Pause menu open & item/tile reveal, Pause -> Map transition, tab switches,
 // and gun-mod/weapon/clothing shop category & submenu switches genuinely instant (1-2 frames),
@@ -56,7 +56,7 @@
 namespace {
 
 constexpr const char* kPluginName    = "SnappyMenus";
-constexpr const char* kPluginVersion = "2.6.0";
+constexpr const char* kPluginVersion = "2.6.1";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 // Verified GTA VI 1.0.2.1 (game_scarlett_master.exe) PE identity.
@@ -338,6 +338,23 @@ struct TweenTrackEntry {
 };
 std::mutex                                     g_tween_mutex;
 std::array<TweenTrackEntry, kTweenTrackSlots>  g_tween_table{};
+
+// Anti-strobe burst tracker for ScaleformOrSM_Advance (resets cleanly on menu open/close,
+// screen-mask switch, or any fresh CoreUI tween burst; drops idle looping Scaleform movies
+// back to 1.0x vanilla rate instead of running 7 extra sub-steps every idle frame).
+constexpr size_t kScaleformTrackSlots = 64u;
+struct ScaleformTrackEntry {
+    void*    obj        = nullptr;
+    uint64_t last_frame = 0u;
+    uint32_t streak     = 0u;
+    uint64_t epoch      = 0u;
+};
+std::mutex                                         g_scaleform_mutex;
+std::array<ScaleformTrackEntry, kScaleformTrackSlots> g_scaleform_table{};
+std::atomic<uint64_t>                              g_scaleform_burst_epoch{1u};
+std::atomic<uint32_t>                              g_last_menu_screen_mask{0u};
+std::atomic<bool>                                  g_was_menu_active{false};
+std::atomic<uint64_t>                              g_skipped_loop_scaleform{0u};
 
 // Ring buffer tracking already-shortened (prompt, startMs) hold initiations.
 constexpr size_t kHoldTrackSize = 16u;
@@ -1092,43 +1109,68 @@ bool is_game_paused_live()
 // Safe non-destructive menu screens where short PromptHoldTick holds (<= MaxSafeHoldMs) may be shortened.
 // Intentionally excludes saveload_menu (0xB16658E1) so save overwrite/delete holds stay 100% vanilla
 // even while parent pause_menu (0x01C46AD2) remains visible underneath.
-// Pause sub-screens are strictly gated on live pause state so background freeroam UI never triggers.
+// Pause, Map, and all Pause sub-screens are strictly gated on live pause state so cached/closed
+// HUD screens can NEVER keep SnappyMenus active during unpaused freeroam gameplay.
 bool is_menu_or_shop_visible()
 {
     if (is_hud_screen_visible(kHashSaveLoadMenu)) {
         return false;
     }
-    if (is_hud_screen_visible(kHashPauseMenu) ||
-        is_hud_screen_visible(kHashMapScreen) ||
-        is_hud_screen_visible(kHashShopMenu)) {
+    if (is_hud_screen_visible(kHashShopMenu)) {
         return true;
     }
     if (!is_game_paused_live()) {
         return false;
     }
-    return is_hud_screen_visible(kHashSettingsMenu) ||
+    return is_hud_screen_visible(kHashPauseMenu) ||
+           is_hud_screen_visible(kHashMapScreen) ||
+           is_hud_screen_visible(kHashSettingsMenu) ||
            is_hud_screen_visible(kHashProgress) ||
            is_hud_screen_visible(kHashHelpMenu) ||
            is_hud_screen_visible(kHashBrief) ||
            is_hud_screen_visible(kHashSocialMenu);
 }
 
+// Compute a compact bitmask of currently active menu/shop screens so switching between Pause,
+// Map, Settings, Progress, etc. refreshes the Scaleform transition burst cleanly.
+uint32_t compute_active_menu_screen_mask()
+{
+    uint32_t mask = 0u;
+    if (is_hud_screen_visible(kHashShopMenu)) {
+        mask |= (1u << 0u);
+    }
+    if (!is_game_paused_live()) {
+        return mask;
+    }
+    if (is_hud_screen_active_or_transitioning(kHashPauseMenu)) mask |= (1u << 1u);
+    if (is_hud_screen_active_or_transitioning(kHashMapScreen)) mask |= (1u << 2u);
+    if (is_hud_screen_visible(kHashSettingsMenu))              mask |= (1u << 3u);
+    if (is_hud_screen_visible(kHashProgress))                  mask |= (1u << 4u);
+    if (is_hud_screen_visible(kHashHelpMenu))                  mask |= (1u << 5u);
+    if (is_hud_screen_visible(kHashBrief))                     mask |= (1u << 6u);
+    if (is_hud_screen_visible(kHashSocialMenu))                mask |= (1u << 7u);
+    if (is_hud_screen_visible(kHashSaveLoadMenu))              mask |= (1u << 8u);
+    if (is_hud_screen_visible(kHashLobbyMenu))                 mask |= (1u << 9u);
+    if (is_hud_screen_visible(kHashSocialClubFeed))            mask |= (1u << 10u);
+    if (is_hud_screen_visible(kHashTaskLog))                   mask |= (1u << 11u);
+    return mask;
+}
+
 // All verified safe menu/map/shop/Pause sub-screens.
-// Top-level Pause, Map, and Shop screens require active non-hidden state (flags1C verified).
-// Pause sub-screens additionally require active live game pause so cached or background HUD
-// widgets (task_log, brief, help_menu, etc.) can NEVER accelerate freeroam UI or gameplay
-// minigames (bank safe keypad, hacking, lockpicking, terminals).
+// Live-world shop_menu requires strict state == 2 visible (never lingering state == 3 closing/cached).
+// Pause, Map, and all Pause sub-screens additionally require active live game pause so cached
+// or background HUD screens can NEVER fire during unpaused freeroam or gameplay minigames.
 bool is_menu_screen_active()
 {
-    if (is_hud_screen_active_or_transitioning(kHashPauseMenu) ||
-        is_hud_screen_active_or_transitioning(kHashMapScreen) ||
-        is_hud_screen_active_or_transitioning(kHashShopMenu)) {
+    if (is_hud_screen_visible(kHashShopMenu)) {
         return true;
     }
     if (!is_game_paused_live()) {
         return false;
     }
-    return is_hud_screen_visible(kHashSettingsMenu) ||
+    return is_hud_screen_active_or_transitioning(kHashPauseMenu) ||
+           is_hud_screen_active_or_transitioning(kHashMapScreen) ||
+           is_hud_screen_visible(kHashSettingsMenu) ||
            is_hud_screen_visible(kHashProgress) ||
            is_hud_screen_visible(kHashHelpMenu) ||
            is_hud_screen_visible(kHashBrief) ||
@@ -1141,15 +1183,16 @@ bool is_menu_screen_active()
 
 bool is_shop_menu_active()
 {
-    return is_hud_screen_active_or_transitioning(kHashShopMenu);
+    return is_hud_screen_visible(kHashShopMenu);
 }
 
-// True while the Map screen (0x8646B488) is opening/loading or closing (state >= 2, NOT yet
-// settled at state == 2 visible). During Pause -> Map handoff, accelerating Pause exit or
-// unloaded-Map reveals tears away Pause before Map tiles/camera render, flashing the raw 3D world.
+// True while the Map screen (0x8646B488) is opening/loading or closing during live pause
+// (state >= 2, NOT yet settled at state == 2 visible). Gating on is_game_paused_live() prevents
+// a cached closed Map screen from ever blocking live-world shop_menu after exiting Map.
 bool is_map_transitioning()
 {
-    return is_hud_screen_active_or_transitioning(kHashMapScreen) &&
+    return is_game_paused_live() &&
+           is_hud_screen_active_or_transitioning(kHashMapScreen) &&
            !is_hud_screen_visible(kHashMapScreen);
 }
 
@@ -1170,10 +1213,16 @@ void clear_transient_caches()
         g_tween_table = {};
     }
     {
+        std::lock_guard<std::mutex> lock(g_scaleform_mutex);
+        g_scaleform_table = {};
+    }
+    {
         std::lock_guard<std::mutex> lock(g_hold_mutex);
         g_hold_ring = {};
         g_hold_next = 0u;
     }
+    g_last_menu_screen_mask.store(0u, std::memory_order_relaxed);
+    g_scaleform_burst_epoch.fetch_add(1u, std::memory_order_relaxed);
 }
 
 // ---- Script-tick observer (cutscene, Photo Mode, loading/fade, ATM coordination) --------------
@@ -1330,18 +1379,31 @@ void __fastcall detour_retained_ui_advance(void* mgr, float dt_sec, uint8_t a3, 
     // Strictly menu-only AND strictly bucket a3 == 2 (frontend/menu documents; binary-verified
     // in 0x0526AD70: a3 == 1 is gameplay HUD bucket [0..[rbx+0x1414]) and must NEVER be scaled
     // even while a live-world menu like shop_menu is open).
-    if (a3 == 2u &&
-        g_cfg.enabled.load(std::memory_order_relaxed) &&
-        dt_sec > 0.0f && std::isfinite(dt_sec) &&
-        !is_hard_excluded() &&
-        !is_atm_ui_active_fast() &&
-        !is_map_transitioning() &&
-        is_menu_screen_active()) {
-        const float scale  = g_cfg.ui_anim_scale.load(std::memory_order_relaxed);
-        const float max_dt = g_cfg.max_ui_dt_sec.load(std::memory_order_relaxed);
-        if (scale > 1.0f && dt_sec < max_dt) {
-            dt_sec = std::min(dt_sec * scale, max_dt);
-            g_scaled_ui_frames.fetch_add(1u, std::memory_order_relaxed);
+    if (a3 == 2u) {
+        const uint32_t screen_mask = compute_active_menu_screen_mask();
+        const bool menu_active = (screen_mask != 0u);
+        const bool was_menu = g_was_menu_active.exchange(menu_active, std::memory_order_relaxed);
+        if (!menu_active && was_menu) {
+            clear_transient_caches();
+        } else if (menu_active) {
+            const uint32_t prev_mask = g_last_menu_screen_mask.exchange(screen_mask, std::memory_order_relaxed);
+            if (prev_mask != screen_mask) {
+                g_scaleform_burst_epoch.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }
+
+        if (menu_active &&
+            g_cfg.enabled.load(std::memory_order_relaxed) &&
+            dt_sec > 0.0f && std::isfinite(dt_sec) &&
+            !is_hard_excluded() &&
+            !is_atm_ui_active_fast() &&
+            !is_map_transitioning()) {
+            const float scale  = g_cfg.ui_anim_scale.load(std::memory_order_relaxed);
+            const float max_dt = g_cfg.max_ui_dt_sec.load(std::memory_order_relaxed);
+            if (scale > 1.0f && dt_sec < max_dt) {
+                dt_sec = std::min(dt_sec * scale, max_dt);
+                g_scaled_ui_frames.fetch_add(1u, std::memory_order_relaxed);
+            }
         }
     }
 
@@ -1435,12 +1497,14 @@ bool allow_tween_speedup(void* tween_inst)
         oldest->tween_inst = tween_inst;
         oldest->last_frame = frame;
         oldest->streak     = 1u;
+        g_scaleform_burst_epoch.fetch_add(1u, std::memory_order_relaxed);
         return true;
     }
 
     if (frame > match->last_frame + 6u) {
         // Tween was idle and restarted -> fresh transition!
         match->streak = 1u;
+        g_scaleform_burst_epoch.fetch_add(1u, std::memory_order_relaxed);
     } else if (frame > match->last_frame) {
         if (match->streak < 100000u)
             ++match->streak;
@@ -1496,6 +1560,50 @@ struct ScaleformSubstepGuard {
     ~ScaleformSubstepGuard() { flag = false; }
 };
 
+bool allow_scaleform_speedup(void* obj)
+{
+    const uint64_t frame = g_ui_frame_counter.load(std::memory_order_relaxed);
+    const uint64_t epoch = g_scaleform_burst_epoch.load(std::memory_order_relaxed);
+    const uint32_t max_streak = std::max<uint32_t>(
+        g_cfg.loop_tween_max_frames.load(std::memory_order_relaxed) * 2u, 24u);
+
+    std::lock_guard<std::mutex> lock(g_scaleform_mutex);
+    ScaleformTrackEntry* match  = nullptr;
+    ScaleformTrackEntry* oldest = &g_scaleform_table[0];
+    for (auto& e : g_scaleform_table) {
+        if (e.obj == obj) {
+            match = &e;
+            break;
+        }
+        if (e.obj == nullptr || e.last_frame < oldest->last_frame) {
+            oldest = &e;
+        }
+    }
+
+    if (!match) {
+        oldest->obj        = obj;
+        oldest->last_frame = frame;
+        oldest->streak     = 1u;
+        oldest->epoch      = epoch;
+        return true;
+    }
+
+    if (match->epoch != epoch || frame > match->last_frame + 6u) {
+        match->streak = 1u;
+        match->epoch  = epoch;
+    } else if (frame > match->last_frame) {
+        if (match->streak < 100000u)
+            ++match->streak;
+    }
+    match->last_frame = frame;
+
+    if (match->streak > max_streak) {
+        g_skipped_loop_scaleform.fetch_add(1u, std::memory_order_relaxed);
+        return false;
+    }
+    return true;
+}
+
 void __fastcall detour_scaleform_advance(void* obj, float dt_sec, uint8_t capture_display)
 {
     ActiveHookScope hook_scope;
@@ -1516,7 +1624,8 @@ void __fastcall detour_scaleform_advance(void* obj, float dt_sec, uint8_t captur
         !is_hard_excluded() &&
         !is_atm_ui_active_fast() &&
         !is_map_transitioning() &&
-        is_menu_screen_active()) {
+        is_menu_screen_active() &&
+        allow_scaleform_speedup(obj)) {
         const uint32_t steps = g_cfg.scaleform_fast_forward_steps.load(std::memory_order_relaxed);
         if (steps > 1u) {
             // 0x00590C90 clamps dt_sec via vminss to exact 1.0f / movieFPS. Passing step_dt >= 1.0f

@@ -1,4 +1,4 @@
--- gym_showers.luau -- Working interactive gym & club showers for GTA VI (1.0.2.1) v3.4.0
+-- gym_showers.luau -- Working interactive gym & club showers for GTA VI (1.0.2.1) v3.5.1
 -- Runtime-only VISE Luau mod (no save-file writes, no new hotkeys — uses PromptHub).
 --
 -- Features (v3.4.0 — exact vanilla safehouse shower Focus restore & temporary Focus buff + strict calibrated stalls):
@@ -44,7 +44,7 @@ local PERSCHAR_LUCIA = 0xD058819F
 local SHOWER_OUTFIT_HASH = 0xA714BF1A -- verified GTA VI 1.0.2.1 vanilla safehouse shower outfit (Modmee dressgate-compatible)
 
 -- Prompt / spatial / wall-snap tuning (verified against live screenshots & all_spots.jsonl)
-local SCAN_INTERVAL_SEC = 0.35
+local SCAN_INTERVAL_SEC = 0.37
 local SCAN_RADIUS_M = 4.5
 local MAX_SCAN_ITEMS = 64
 local PROMPT_RANGE_M = 0.95 -- tightly anchored to the wall knob/valve (inside stall only)
@@ -140,7 +140,7 @@ local OUTDOOR_BEACH_SHOWER_PROPS: { [string]: { floor_offset_z: number, label: s
 }
 
 -- Verified indoor shower stall centers (open interior space) & inward plumbing-wall normals
--- derived from visually verified live stall geometry across all 5 interiors.
+-- derived from all_spots.jsonl, vise_spot_logger.log, and visually verified live stall geometry across all 5 interiors.
 -- GTA heading convention: 0 deg = +Y (North), 90 deg = -X (West), 180 deg = -Y (South), 270 deg = +X (East).
 -- Inward normal from GTA heading: (wall_nx, wall_ny) = (-sin(hdg), cos(hdg)).
 type KnownShowerSpot = {
@@ -289,6 +289,7 @@ local ped_hidden_sec = 0.0
 local ped_hidden_latched = false
 local prompt_handle: any = nil
 local prompt_was_active = false
+local prompt_cooldown_rem = 0.0
 
 local function log_info(msg: string)
 	vise.log(LOG_PREFIX .. msg)
@@ -1613,6 +1614,7 @@ local function register_prompt_once()
 			return active or (not restore_pending and current_candidate ~= nil and (current_candidate :: ShowerCandidate).dist_2d <= PROMPT_RANGE_M)
 		end,
 		on_press = function()
+			prompt_cooldown_rem = 0.65
 			if active then
 				stop_shower("prompt_off", true, false, false)
 				return
@@ -1652,7 +1654,7 @@ end
 
 local function tick_prompt_hub(step_dt: number)
 	local want_prompt = active or (not restore_pending and current_candidate ~= nil)
-	if want_prompt or prompt_was_active or prompt_handle ~= nil then
+	if want_prompt or prompt_was_active or prompt_cooldown_rem > 0.0 then
 		if want_prompt then
 			register_prompt_once()
 		end
@@ -1672,6 +1674,9 @@ local function tick_prompt_hub(step_dt: number)
 			PromptHub.tick(step_dt)
 		end
 		prompt_was_active = want_prompt
+		if prompt_cooldown_rem > 0.0 then
+			prompt_cooldown_rem = math.max(0.0, prompt_cooldown_rem - step_dt)
+		end
 	end
 end
 
@@ -1684,15 +1689,18 @@ local function tick(dt: number)
 	local ok_load, loading = safe_call("DLC::GET_IS_LOADING_SCREEN_ACTIVE", "->b")
 	if not ok_load or loading == true then
 		reset_tracking("loading", false, false)
-		tick_prompt_hub(step_dt)
+		-- Skip all PromptHub natives during loading; leaving prompt_was_active intact
+		-- ensures one clean PromptHub teardown on the first post-loading gameplay tick.
 		return
 	end
 
 	-- Pause Menu / Photo Mode gate: freeze elapsed_sec, timeouts, PTFX/audio reasserts, and keep prompt hidden.
 	local ok_pf, pause_flags = safe_call("MISC::_GET_PAUSE_STATE_FLAGS", "->u32")
 	if ok_pf and is_finite_number(pause_flags) and math.floor(pause_flags :: number) ~= 0 then
-		if prompt_handle ~= nil then
+		if prompt_was_active and prompt_handle ~= nil then
 			prompt_handle:set_enabled(false)
+			PromptHub.tick(0.0)
+			prompt_was_active = false
 		end
 		return
 	end
@@ -1924,7 +1932,7 @@ local function tick(dt: number)
 	tick_prompt_hub(step_dt)
 end
 
-log_info("loaded v3.4.0 (vanilla Focus restore & temporary Focus buff + verified KNOWN_SHOWER_SPOTS across 5 interiors + beach shower pole only, zero locker prop guessing + downward radians PTFX + real S_APPLY_OUTFIT undress/re-dress + upright standing wash + FP/fade-safe)")
+log_info("loaded v3.5.1 (vanilla Focus restore & temporary Focus buff + verified KNOWN_SHOWER_SPOTS across 5 interiors + beach shower pole only, zero locker prop guessing + downward radians PTFX + real S_APPLY_OUTFIT undress/re-dress + upright standing wash + FP/fade-safe)")
 
 vise.on_tick(function(dt: number)
 	local ok, err = pcall(tick, dt)
@@ -1935,9 +1943,12 @@ vise.on_tick(function(dt: number)
 end)
 
 vise.on_unload(function(reason: string)
-	pcall(PromptHub.unregister, "gym_showers:use")
+	if reason ~= "shutdown" then
+		pcall(PromptHub.unregister, "gym_showers:use")
+	end
 	prompt_handle = nil
 	prompt_was_active = false
+	prompt_cooldown_rem = 0.0
 	reset_tracking("unload:" .. tostring(reason), reason ~= "shutdown", true)
 	log_info("unloaded (reason=" .. tostring(reason) .. ")")
 end)

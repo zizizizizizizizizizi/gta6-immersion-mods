@@ -24,7 +24,7 @@ local LOG_PREFIX = "[unlock_bathrooms] "
 local VOL_SPHERE_HASH = 0xE63A0D71 -- joaat("volSphere")
 local ENTITY_TYPE_OBJECT = 3 -- verified GTA VI ENTITY::_GET_ENTITY_ALL_IN_VOLUME object filter
 
-local SCAN_INTERVAL_SEC = 0.40
+local SCAN_INTERVAL_SEC = 0.41
 local SCAN_RADIUS_M = 12.0
 local CLUTTER_RADIUS_M = 8.0
 local MAX_SCAN_ITEMS = 96

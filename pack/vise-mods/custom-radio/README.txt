@@ -1,7 +1,7 @@
-GTA VI Custom Radio (CustomRadio.asi v1.1.0)
+GTA VI Custom Radio (CustomRadio.asi v3.3.1)
 ============================================
 
-How to add your own songs (survives VODKA bin\ upgrades!):
+How to add your own songs (survives Tequila / VODKA bin\ upgrades!):
   1. Drop any .mp3, .wav, .flac, .m4a, .aac, or .wma file (plus .ogg/.opus when
      Windows Web Media Extensions is installed) into any station folder under
      stations\<station_name>\.
@@ -22,9 +22,9 @@ How to add your own songs (survives VODKA bin\ upgrades!):
      plays 100% custom tracks on CustomStationHost (default: the_vault_radio in
      bin\plugins\CustomRadio.ini).
 
-Vice City classic song shortlist (40 era-matched recommendations across
+Vice City classic song shortlist (92 era-matched recommendations across
 Vice City FM, V-Rock, The Chamber, Emotion 98.3, Flash FM, and more):
-  See docs\vice-city-missing-songs.md in the gta6-mods repository.
+  See CUSTOM-RADIO-RECOMMENDED-SONGS.md in the gta6-immersion-mods repository.
 
 Settings: bin\plugins\CustomRadio.ini (MixMode, CustomTrackChance, MasterGainDb,
 FadeMs, optional ReloadKey / NextTrackKey / ToggleKey).

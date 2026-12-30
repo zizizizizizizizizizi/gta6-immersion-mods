@@ -113,6 +113,7 @@ local STICK_DEADZONE = 0.10
 local EASE_IN_MS = 220
 local EASE_OUT_MS = 250
 local REASSERT_INTERVAL_SEC = 0.10
+local OUTDOOR_OUTFIT_POLL_INTERVAL_SEC = 0.15
 local EXTERNAL_SHOWER_TTL_SEC = 2.0
 local PED_HIDDEN_GRACE_SEC = 0.75
 local ERROR_LOG_COOLDOWN_SEC = 10.0
@@ -125,6 +126,10 @@ local NULL_U64 = "0x0000000000000000"
 local elapsed_sec = 0.0
 local next_error_log_sec = 0.0
 local next_reassert_sec = 0.0
+local next_outdoor_outfit_check_sec = 0.0
+local outdoor_poll_ped: string? = nil
+local cached_outdoor_who = 0
+local cached_outdoor_outfit_hash = 0
 
 local tracked_ped: string? = nil
 local last_wetness = 0.0
@@ -581,6 +586,12 @@ local function reset_state(reason: string?, allow_natives: boolean)
 	tracked_ped = nil
 	last_wetness = 0.0
 	last_outfit_hash = 0
+	if reason ~= "outdoors" then
+		next_outdoor_outfit_check_sec = 0.0
+		outdoor_poll_ped = nil
+		cached_outdoor_who = 0
+		cached_outdoor_outfit_hash = 0
+	end
 	if reason ~= "ped_hidden" then
 		ped_hidden_sec = 0.0
 		ped_hidden_latched = false
@@ -832,6 +843,45 @@ local function tick(dt: number)
 		return
 	end
 
+	-- Early vehicle exit: driving never triggers shower orbit, so skip 12+ per-frame natives.
+	local ok_veh, in_veh = safe_call("PED::IS_PED_IN_ANY_VEHICLE", "h,b,b,b->b", ped, false, false, false)
+	if not ok_veh or in_veh then
+		reset_state("vehicle", true)
+		return
+	end
+
+	-- Expire stale external gym_showers:state heartbeats after EXTERNAL_SHOWER_TTL_SEC.
+	if external_gym_shower_active and elapsed_sec >= external_gym_shower_expires_sec then
+		external_gym_shower_active = false
+		external_gym_shower_expires_sec = 0.0
+	end
+
+	-- Early outdoor idle fast-path: outdoors without an active orbit or gym shower, throttle
+	-- outfit-hash polling to 0.15s and skip visibility/mission/combat/water/conversation natives.
+	local ok_int, interior_raw = safe_call("INTERIOR::GET_INTERIOR_FROM_ENTITY", "h->i32", ped)
+	local interior_id = if ok_int and is_finite_number(interior_raw) then math.floor(interior_raw :: number) else 0
+
+	local pre_queried_outfit = false
+	local who = 0
+	local outfit_hash = 0
+	if not auto_active and not manual_active and interior_id == 0 and not external_gym_shower_active then
+		if outdoor_poll_ped ~= ped or elapsed_sec >= next_outdoor_outfit_check_sec then
+			outdoor_poll_ped = ped
+			cached_outdoor_who, cached_outdoor_outfit_hash = query_active_outfit_hash(player_idx)
+			next_outdoor_outfit_check_sec = elapsed_sec + OUTDOOR_OUTFIT_POLL_INTERVAL_SEC
+		end
+		who = cached_outdoor_who
+		outfit_hash = cached_outdoor_outfit_hash
+		pre_queried_outfit = true
+		if outfit_hash ~= SHOWER_OUTFIT_HASH then
+			reset_state("outdoors", true)
+			return
+		end
+	else
+		outdoor_poll_ped = nil
+		next_outdoor_outfit_check_sec = 0.0
+	end
+
 	-- First-person camera, close-orbit wall pullback (<0.70m), & transient camera-close/outfit-swap fades
 	-- can briefly clear IS_ENTITY_VISIBLE. Exempt FP & close active orbit completely, and require continuous
 	-- non-FP invisibility >= PED_HIDDEN_GRACE_SEC before releasing ONCE and latching hidden (no sawtooth loop).
@@ -881,12 +931,6 @@ local function tick(dt: number)
 		return
 	end
 
-	local ok_veh, in_veh = safe_call("PED::IS_PED_IN_ANY_VEHICLE", "h,b,b,b->b", ped, false, false, false)
-	if not ok_veh or in_veh then
-		reset_state("vehicle", true)
-		return
-	end
-
 	local ok_combat, in_combat = safe_call("PED::IS_PED_IN_COMBAT", "h,u64,u64->b", ped, NULL_U64, NULL_U64)
 	if not ok_combat or in_combat then
 		reset_state("combat", true)
@@ -918,18 +962,11 @@ local function tick(dt: number)
 		return
 	end
 
-	-- Expire stale external gym_showers:state heartbeats after EXTERNAL_SHOWER_TTL_SEC.
-	if external_gym_shower_active and elapsed_sec >= external_gym_shower_expires_sec then
-		external_gym_shower_active = false
-		external_gym_shower_expires_sec = 0.0
-	end
-
 	-- 2. Query 1.0.2.1 shower outfit slot + interior/wetness/camera telemetry.
-	local who, outfit_hash = query_active_outfit_hash(player_idx)
+	if not pre_queried_outfit then
+		who, outfit_hash = query_active_outfit_hash(player_idx)
+	end
 	local in_shower_outfit = (outfit_hash == SHOWER_OUTFIT_HASH)
-
-	local ok_int, interior_raw = safe_call("INTERIOR::GET_INTERIOR_FROM_ENTITY", "h->i32", ped)
-	local interior_id = if ok_int and is_finite_number(interior_raw) then math.floor(interior_raw :: number) else 0
 
 	-- When NOT in the confirmed shower outfit slot (or gym_showers active), require being indoors and out of scripted conversations.
 	local ok_conv, in_conv = safe_call("AUDIO::_IS_ANY_SCRIPTED_CONVERSATION_PLAYING", "b->b", false)

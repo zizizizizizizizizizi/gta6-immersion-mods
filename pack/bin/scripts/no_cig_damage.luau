@@ -569,6 +569,15 @@ local function tick(dt: number)
 		return
 	end
 
+	-- 3b. Early vehicle exit when in-vehicle refunds are disabled (skips all smoking + hazard natives while driving).
+	if not ALLOW_IN_VEHICLE then
+		local ok_veh, in_veh = safe_call("PED::IS_PED_IN_ANY_VEHICLE", "h,b,b,b->b", ped, false, false, false)
+		if not ok_veh or in_veh then
+			reset_tracking()
+			return
+		end
+	end
+
 	-- 4. Read current health.
 	local ok_hp, raw_hp = safe_call("ENTITY::GET_ENTITY_HEALTH", "h->i32", ped)
 	if not ok_hp or not is_finite_number(raw_hp) then
@@ -594,9 +603,20 @@ local function tick(dt: number)
 		return
 	end
 
-	local hazard_or_combat = is_in_hazard_or_combat(ped)
 	local prev_hp = last_hp :: number
 	local drop = prev_hp - cur_hp
+	local grace_active_now = elapsed_sec <= context_grace_until_sec
+
+	-- Fast path: when idle (no smoking context, no active grace window, no refundable drop),
+	-- skip the 11 combat/hazard native queries completely.
+	if not ctx.active and not grace_active_now and (drop <= 0 or drop > MAX_TICK_DAMAGE_REFUND) then
+		session_refunded_hp = 0
+		was_in_smoking_context = false
+		last_hp = cur_hp
+		return
+	end
+
+	local hazard_or_combat = is_in_hazard_or_combat(ped)
 
 	-- Track smoking-session transitions and grace window.
 	-- Never call CLEAR_ENTITY_LAST_DAMAGE_ENTITY on entry: wiping engine damage history breaks

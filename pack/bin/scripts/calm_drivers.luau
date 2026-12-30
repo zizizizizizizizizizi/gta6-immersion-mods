@@ -16,7 +16,7 @@
 --   ENTITY::IS_ENTITY_A_PED                    h->b
 --   ENTITY::IS_ENTITY_DEAD                     h->b
 --   ENTITY::IS_ENTITY_A_MISSION_ENTITY         h->b
---   ENTITY::GET_ENTITY_POPULATION_TYPE         h->i32         (<=5 ambient/random; >=6 permanent/mission/scripted)
+--   ENTITY::GET_ENTITY_POPULATION_TYPE         h->i32         (<=6 ambient/random; >=7 mission/scripted — 1.0.2.1 LUT 0x06536C64)
 --   ENTITY::GET_ENTITY_COORDS                  h,b->v3
 --   ENTITY::_GET_ENTITY_ALL_IN_VOLUME          i32,i32,i32->i32  (volume, itemSet, entityType: 1=ped, 2=veh, 3=obj)
 --   VOLUME::_CREATE_VOLUME_BY_HASH             u32,v3,v3,v3->i32 (0xE63A0D71 = joaat("volSphere"))
@@ -59,9 +59,10 @@ local DRIVER_RACING_MODIFIER = 0.05           -- [0.0 .. 1.0] Ambient civilian r
 local CALM_DRIVER_ALERTNESS = true            -- Lower unalerted civilian driver alertness to NotAlert (0)
 local SKIP_DURING_MISSION_INVENTORY = true    -- Step aside completely while mission inventory is active
 
-local SCAN_INTERVAL_SEC = 0.50                -- Seconds between nearby ambient vehicle scans
+local SCAN_INTERVAL_SEC = 0.53                -- Seconds between nearby ambient vehicle scans (prime-staggered vs fair_cops 0.25s)
 local SCAN_RADIUS = 75.0                      -- Sphere volume size around player for scanning ambient vehicles
-local MAX_VEHICLES_PER_SCAN = 24              -- Max vehicles inspected per scan (bounded per-tick work)
+local MAX_VEHICLES_PER_SCAN = 24              -- Max occupied vehicles inspected per scan (bounded per-tick work)
+local MAX_VEH_ITEMS_PER_SCAN = 160            -- Scan past empty parked cars (spatial query returns parked cars first)
 local MAX_NEW_DRIVERS_PER_SCAN = 12           -- Max newly calmed drivers per scan
 local MAX_TRACKED_DRIVERS = 160               -- Cap tracked driver handles to bound memory
 
@@ -70,7 +71,7 @@ local ERROR_LOG_COOLDOWN_SEC = 10.0           -- Rate-limit native error logs so
 -- Verified 1.0.2.1 constants
 local VOL_SPHERE_HASH = 0xE63A0D71            -- joaat("volSphere")
 local ENTITY_TYPE_VEHICLE = 2                 -- ENTITY::_GET_ENTITY_ALL_IN_VOLUME vehicle bucket
-local POP_TYPE_MAX_AMBIENT = 5                -- <=5 random/ambient; >=6 permanent/mission/scripted
+local POP_TYPE_MAX_AMBIENT = 6                -- Binary-verified 1.0.2.1 (0x03C2FD10 LUT 0x06536C64): <=6 ambient/random; >=7 mission/scripted
 local VEH_CLASS_EMERGENCY = 18                -- Emergency vehicles (Police, EMS/Ambulance, Fire Truck)
 local REL_DISLIKE = 4
 local REL_HATE = 5
@@ -400,25 +401,33 @@ local function scan_nearby_drivers(player_ped: string, player_veh: string?)
 	local ok_fill, found = safe_call("ENTITY::_GET_ENTITY_ALL_IN_VOLUME", "i32,i32,i32->i32", vol, itemset, ENTITY_TYPE_VEHICLE)
 	if ok_fill and is_finite_number(found) and (found :: number) > 0 then
 		local ok_sz, sz = safe_call("ITEMSETS::GET_ITEMSET_SIZE", "i32->i32", itemset)
-		local total = if ok_sz and is_finite_number(sz) then (sz :: number) else (found :: number)
-		local limit = math.min(total, MAX_VEHICLES_PER_SCAN)
+		local total = if ok_sz and is_finite_number(sz) then math.floor(sz :: number) else math.floor(found :: number)
+		local raw_limit = math.min(total, MAX_VEH_ITEMS_PER_SCAN)
+		local inspected_occupied = 0
 		local calmed_this_scan = 0
 
-		for i = 0, limit - 1 do
-			if calmed_this_scan >= MAX_NEW_DRIVERS_PER_SCAN or calmed_driver_count >= MAX_TRACKED_DRIVERS then
+		for i = 0, raw_limit - 1 do
+			if
+				inspected_occupied >= MAX_VEHICLES_PER_SCAN
+				or calmed_this_scan >= MAX_NEW_DRIVERS_PER_SCAN
+				or calmed_driver_count >= MAX_TRACKED_DRIVERS
+			then
 				break
 			end
 			local ok_item, item = safe_call("ITEMSETS::GET_INDEXED_ITEM_IN_ITEMSET", "i32,i32->i32", i, itemset)
 			if ok_item and is_finite_number(item) and (item :: number) ~= 0 then
-				local ok_ent, veh = safe_call("MISC::_GET_ENTITY_FROM_ITEM", "i32->h", item :: number)
+				local ok_ent, veh = safe_call("MISC::_GET_ENTITY_FROM_ITEM", "i32->h", math.floor(item :: number))
 				if ok_ent and is_valid_handle(veh) and veh ~= player_veh then
-					local ok_ex, exists = safe_call("ENTITY::DOES_ENTITY_EXIST", "h->b", veh)
-					if ok_ex and exists then
-						local ok_is_veh, is_veh = safe_call("ENTITY::IS_ENTITY_A_VEHICLE", "h->b", veh)
-						if ok_is_veh and is_veh and is_ambient_entity(veh) then
-							if not is_emergency_or_law_vehicle(veh) then
-								local ok_drv, driver = safe_call("VEHICLE::GET_DRIVER_OF_VEHICLE", "h->h", veh)
-								if ok_drv and try_calm_driver(driver, player_ped) then
+					local ok_is_veh, is_veh = safe_call("ENTITY::IS_ENTITY_A_VEHICLE", "h->b", veh)
+					if ok_is_veh and is_veh then
+						-- Spatial query returns parked empty cars first; skip empty/already-calmed cars
+						-- cheaply so occupied driving vehicles at higher indices are never starved out.
+						local ok_drv, driver = safe_call("VEHICLE::GET_DRIVER_OF_VEHICLE", "h->h", veh)
+						if ok_drv and is_valid_handle(driver) and driver ~= player_ped and not calmed_drivers[driver] then
+							inspected_occupied += 1
+							local ok_ex, exists = safe_call("ENTITY::DOES_ENTITY_EXIST", "h->b", veh)
+							if ok_ex and exists and is_ambient_entity(veh) and not is_emergency_or_law_vehicle(veh) then
+								if try_calm_driver(driver, player_ped) then
 									calmed_this_scan += 1
 								end
 							end

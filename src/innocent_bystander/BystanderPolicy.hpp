@@ -1,6 +1,6 @@
 #pragma once
 
-// BystanderPolicy.hpp — Pure C++20 lock-free state & decision policy for InnocentBystander v1.7.0.
+// BystanderPolicy.hpp — Pure C++20 lock-free state & decision policy for InnocentBystander v1.8.0.
 // Zero Windows/VISE runtime dependencies so it compiles both inside InnocentBystander.asi and in
 // standalone C++20 unit tests verifying all Good Samaritan, self-defense, pre-hit threat,
 // player-provocation, and vanilla boundaries.
@@ -57,6 +57,109 @@ struct ActiveGameplayClock {
 [[nodiscard]] inline constexpr bool should_treat_target_as_weapon_aim(bool player_is_armed) noexcept
 {
     return player_is_armed;
+}
+
+// Pass 3 vehicle vandalism guard (v1.8.0): prevents false hard_offense taint when an NPC vehicle
+// runs over the on-foot player (ragdolling body dents the car -> HasBeenDamagedRecently(vh, player_ped)),
+// slams into the on-foot player's stationary unoccupied parked car (GTA VI credits last-driver
+// player_ped as damager of the NPC vehicle), or slams into a stationary/slow occupied player car.
+[[nodiscard]] inline constexpr bool should_taint_ped_vehicle_vandalism(
+    bool player_in_veh,
+    bool can_ram,
+    bool player_ragdolling,
+    bool veh_or_drv_hit_player,
+    bool player_recent_weapon_offense,
+    bool npc_hit_stationary_parked_player_veh = false) noexcept
+{
+    if (veh_or_drv_hit_player)
+        return false;
+    if (!player_in_veh) {
+        if (player_recent_weapon_offense)
+            return true;
+        if (npc_hit_stationary_parked_player_veh)
+            return false;
+        return !player_ragdolling;
+    }
+    return can_ram || player_recent_weapon_offense;
+}
+
+// On-foot reciprocal vehicle collision guard (v1.8.0):
+// GTA VI stamps player_ped into an NPC driver's DamageHistory both when the NPC car runs over
+// the player on foot (ragdoll body impacting hood/windshield) AND when the NPC car slams into
+// the player's unoccupied stationary parked car (owner/last-driver attribution). Returns true
+// ONLY when the on-foot player has NO recent weapon/melee combat action and the NPC is inside
+// a vehicle that either struck the player or collided with the player's stationary parked car.
+[[nodiscard]] inline constexpr bool is_onfoot_reciprocal_vehicle_collision(
+    bool  player_in_veh,
+    bool  player_recent_combat_action,
+    bool  npc_in_other_veh,
+    bool  npc_veh_or_drv_hit_player,
+    bool  npc_hit_stationary_parked_player_veh,
+    bool  direct_parked_car_attr = false,
+    float npc_peak_speed = 0.0f,
+    float min_parked_hit_speed_mps = 2.0f) noexcept
+{
+    if (player_in_veh || player_recent_combat_action || !npc_in_other_veh)
+        return false;
+    if (npc_veh_or_drv_hit_player)
+        return true;
+    if (!npc_hit_stationary_parked_player_veh)
+        return false;
+    return direct_parked_car_attr || (npc_peak_speed >= min_parked_hit_speed_mps);
+}
+
+// Clamp player_veh damage lookback to the time since the player entered the vehicle so damage
+// caused while the car was unoccupied (e.g. an NPC slamming the player's parked car into another
+// vehicle before the player gets back in) never blames the player as a hard offense.
+[[nodiscard]] inline constexpr int32_t compute_vehicle_damage_window_ms(
+    uint64_t now_ms,
+    uint64_t veh_entered_ms,
+    int32_t  max_window_ms) noexcept
+{
+    if (max_window_ms <= 0 || veh_entered_ms == 0u || now_ms <= veh_entered_ms)
+        return 0;
+    const uint64_t elapsed = now_ms - veh_entered_ms;
+    const uint64_t cap     = static_cast<uint64_t>(max_window_ms);
+    return static_cast<int32_t>((elapsed < cap) ? elapsed : cap);
+}
+
+// Symmetric vehicle-vs-vehicle collision fault policy (v1.8.0):
+// GTA VI marks BOTH vehicles (and seated drivers) as damaged by each other in a two-car collision,
+// and under damage-scaling mods (e.g. ToughCar.asi) the NPC/driver can record damage from player_veh
+// up to ~1s BEFORE player_veh records reciprocal DamageHistory. When an ambient NPC car rams a
+// stationary OR moving player car cleanly without player weapon aggression, this identifies NPC fault
+// so InnocentBystander never falsely taints 45s hard_offense / 30s player_provoked while keeping
+// player-at-fault rams and drive-by shooting 100% vanilla.
+[[nodiscard]] inline constexpr bool is_npc_at_fault_in_vehicle_collision(
+    bool  mutual_hit_player_veh,
+    bool  player_recent_weapon_offense,
+    float player_peak_speed,
+    float npc_peak_speed,
+    float player_approach_dot,
+    float npc_approach_dot,
+    float parked_max_speed_mps = 2.0f,
+    bool  physical_veh_contact = false) noexcept
+{
+    if ((!mutual_hit_player_veh && !physical_veh_contact) || player_recent_weapon_offense)
+        return false;
+    const bool player_rammed_npc =
+        (player_peak_speed > (npc_peak_speed + 2.0f)) && (player_approach_dot > 0.55f);
+    if (player_rammed_npc)
+        return false;
+    const bool player_crept_into_npc =
+        (player_peak_speed >= 0.5f) && (player_approach_dot > 0.55f) && (player_peak_speed >= npc_peak_speed);
+    if (player_crept_into_npc)
+        return false;
+    if (player_peak_speed < parked_max_speed_mps) {
+        if (player_peak_speed < 0.5f && mutual_hit_player_veh &&
+            (npc_peak_speed >= 0.5f || npc_approach_dot > 0.35f)) {
+            return true;
+        }
+        return (npc_peak_speed >= 2.5f) && (npc_approach_dot > 0.35f);
+    }
+    return (npc_peak_speed >= 4.0f) &&
+           (((npc_peak_speed >= (player_peak_speed + 1.5f)) && (npc_approach_dot > 0.35f)) ||
+            ((npc_approach_dot > 0.55f) && (player_approach_dot < 0.25f)));
 }
 
 struct EntityTimeSlot {
@@ -199,6 +302,10 @@ struct PolicyState {
     std::atomic<bool>     in_cutscene{false};
     std::atomic<int32_t>  wanted_level{0};
     std::atomic<uint64_t> last_offense_ms{0u};
+    // Pure player combat/weapon timestamp (shooting, melee, armed hostile aim ONLY).
+    // Kept separate from last_offense_ms / last_hard_offense_ms so vehicle collisions never
+    // self-pollute vehicle-fault or on-foot reciprocal-collision checks.
+    std::atomic<uint64_t> last_combat_action_ms{0u};
     // Hard-offense taint (aiming at cop, damaging cop/innocent civilian, carjacking, trespassing,
     // reckless high-speed collision): immediately revokes Good Samaritan & bystander protection
     // for the offense grace window so cop/civilian hits and unrelated crimes stay 100% vanilla.
@@ -217,13 +324,10 @@ struct PolicyState {
     // being treated as unprovoked pre-hit aggressors.
     AtomicEntityWindow<kProvokedRingSize> player_provoked{};
 
-    void reset() noexcept
+    void clear_transient_combat() noexcept
     {
-        initialized.store(false, std::memory_order_release);
-        in_mission.store(false, std::memory_order_relaxed);
-        in_cutscene.store(false, std::memory_order_relaxed);
-        wanted_level.store(0, std::memory_order_relaxed);
         last_offense_ms.store(0u, std::memory_order_relaxed);
+        last_combat_action_ms.store(0u, std::memory_order_relaxed);
         last_hard_offense_ms.store(0u, std::memory_order_relaxed);
         aiming_at_cop.store(false, std::memory_order_relaxed);
         aiming_at_innocent.store(false, std::memory_order_relaxed);
@@ -231,6 +335,15 @@ struct PolicyState {
         attackers.clear();
         active_threats.clear();
         player_provoked.clear();
+    }
+
+    void reset() noexcept
+    {
+        initialized.store(false, std::memory_order_release);
+        in_mission.store(false, std::memory_order_relaxed);
+        in_cutscene.store(false, std::memory_order_relaxed);
+        wanted_level.store(0, std::memory_order_relaxed);
+        clear_transient_combat();
     }
 
     void record_hard_offense(uint64_t now_ms) noexcept

@@ -1,4 +1,4 @@
-// CustomRadio.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (Wishlist #23, v3.3.0)
+// CustomRadio.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (Wishlist #23, v3.3.1)
 //
 // Seamless, real-time-safe multi-station custom radio song injector for GTA VI (1.0.2.1):
 //   - Drop audio files (.mp3, .wav, .flac, .m4a, .aac, .wma, .ogg, .opus) into per-station
@@ -87,7 +87,7 @@ namespace {
 using namespace custom_radio;
 
 constexpr const char* kPluginName    = "CustomRadio";
-constexpr const char* kPluginVersion = "3.3.0";
+constexpr const char* kPluginVersion = "3.3.1";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 // Verified GTA VI 1.0.2.1 (game_scarlett_master.exe) PE identity.
@@ -503,6 +503,10 @@ uint64_t g_last_key_poll_ms          = 0u;
 bool     g_toggle_was_down           = false;
 bool     g_reload_was_down           = false;
 bool     g_next_was_down             = false;
+bool     g_was_loading               = false;
+bool     g_loading_reset_done        = false;
+uint64_t g_loading_settle_until_ms   = 0u;
+constexpr uint64_t kPostLoadingSettleMs = 500u;
 PlaylistSelector g_mix_rng{0xA5A5F0F012345678ull};
 
 std::mutex g_log_mutex;
@@ -2412,9 +2416,11 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
         return;
     }
 
-    // ~60 Hz (16 ms) while any stream is active/warm or in vehicle; ~30 Hz (33 ms) on foot so
-    // passing NPC cars, boomboxes, and world speakers attach immediately.
-    const uint64_t poll_interval_ms = (has_any_allocated_slot() || g_last_player_veh.valid()) ? 16u : 33u;
+    // ~60 Hz (16 ms) while any stream is active/warm or in vehicle; ~30 Hz (33 ms) on foot;
+    // 50 ms while a loading screen is active to stay negligible on transition frames.
+    const uint64_t poll_interval_ms = g_was_loading
+        ? 50u
+        : ((has_any_allocated_slot() || g_last_player_veh.valid()) ? 16u : 33u);
     if ((now_ms - g_last_poll_ms) < poll_interval_ms) return;
     g_last_poll_ms = now_ms;
 
@@ -2473,18 +2479,34 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
     drain_probed_durations();
 
     // Rule 4: save-reload, loading screen, protagonist-switch, and cutscene hygiene.
-    if (invoke_bool_0(kNatIsLoadingScreenActive, true)) {
-        g_audio_suppressed.store(true, std::memory_order_release);
-        g_was_audio_suppressed = true;
-        g_last_player_veh      = {};
-        g_attached_outside_veh = false;
-        g_player_station_hash  = 0u;
-        g_last_clock_wall_ms   = 0u;
-        stop_all_stream_slots(true);
-        clear_all_hud_labels(true);
-        reset_all_station_clocks();
+    if (g_loading_settle_until_ms != 0u && now_ms < g_loading_settle_until_ms) {
         return;
     }
+
+    if (invoke_bool_0(kNatIsLoadingScreenActive, true)) {
+        if (!g_loading_reset_done) {
+            g_audio_suppressed.store(true, std::memory_order_release);
+            g_was_audio_suppressed = true;
+            g_last_player_veh      = {};
+            g_attached_outside_veh = false;
+            g_player_station_hash  = 0u;
+            g_last_clock_wall_ms   = 0u;
+            stop_all_stream_slots(true);
+            clear_all_hud_labels(true);
+            reset_all_station_clocks();
+            g_loading_reset_done = true;
+        }
+        g_was_loading             = true;
+        g_loading_settle_until_ms = 0u;
+        return;
+    }
+    if (g_was_loading) {
+        g_was_loading             = false;
+        g_loading_settle_until_ms = now_ms + kPostLoadingSettleMs;
+        return;
+    }
+    g_loading_settle_until_ms = 0u;
+    g_loading_reset_done      = false;
 
     if (invoke_bool_0(kNatIsCutscenePlaying, false)) {
         // Keep broadcast clocks & pre-published HUD labels warm across cutscenes/vignettes so
@@ -3198,6 +3220,10 @@ bool rollback_registrations()
         g_last_player_veh      = {};
         g_attached_outside_veh = false;
         g_player_station_hash  = 0u;
+        g_last_poll_ms         = 0u;
+        g_was_loading          = false;
+        g_loading_reset_done   = false;
+        g_loading_settle_until_ms = 0u;
         for (auto& p : g_pacers) p.reset_all();
     }
     return all_unregistered && drained;

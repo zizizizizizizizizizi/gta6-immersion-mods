@@ -1,7 +1,7 @@
--- motel_sleep.luau -- Complete Rest & Motel Overhaul (v3.1.0, Native Pause Menu Car Nap / Camper Bed + Proven Smooth Fade + Upstream Vitals Bridge)
+-- motel_sleep.luau -- Complete Rest & Motel Overhaul (v3.2.1, Native Pause Menu Car Nap / Camper Bed + Proven Smooth Fade + Upstream Vitals Bridge)
 -- Runtime-only VISE Luau mod (100% runtime-only, zero save writes, zero in-car hotkeys, zero automatic car hints).
 --
--- Features (v3.1.0):
+-- Features (v3.2.0):
 -- 1. True Upstream Vitals / Tiredness Reset + Both-Protagonist Sync (via SleepRestBridge.asi):
 --    - Emits `sleep_rest_bridge:apply_rest` after advancing the clock during the pitch-black rest hold so
 --      SleepRestBridge.asi invokes GTA VI's real upstream Story Vitals `OnSlept()` for the active
@@ -25,7 +25,7 @@
 --      and explicit Confirm / Cancel. Cancel does nothing; Confirm runs the full smooth fade-to-black.
 --    - Car Nap stays capped at 2 consecutive naps (resets on any motel, bed, couch, camper, or vanilla sleep).
 --    - Camper Bed (Journey, Moocher, Trotter, Voyager) offers unlimited full bed rest + Well-Rested buff.
--- 3. Indoor / Garage Couch & Sofa Rest + Safehouse/Motel Lodging + 26 Deduplicated Pause Map Blips.
+-- 3. Indoor / Garage Couch & Sofa Rest + 33 Bed Props + Safehouse/Motel Lodging + 28 Pause-Map-Only Blips.
 
 local PromptHub = require("prompt_hub")
 local ok_ui_kit, UI_KIT = pcall(require, "ui_kit")
@@ -55,7 +55,8 @@ local DOOR_REQ_UNLOCK_VAL = 0x00080000
 local FADE_TOKEN = 0x4D534C50 -- "MSLP" request token for _INITIATE/_REVOKE_SCREEN_FADE_OUT
 local FADE_LAYER = 21 -- 0x15: binary-verified GTA VI 1.0.2.1 full-screen fade layer (Motels.asi & rvcamp.asi)
 local PAUSE_MENU_BLUR_HASH = 0xF4089660 -- joaat("HUD_PauseMenu") used by ui_kit_game pause blur
-local BLIP_STYLE_SAFEHOUSE = 0xFA79D23F -- Verified GTA VI 1.0.2.1 Pause Map visible + zero distant minimap clutter
+local BLIP_STYLE_SAFEHOUSE = 0xFA79D23F -- Verified GTA VI 1.0.2.1 Pause Map visible style parent
+local BLIP_MODIFIER_PAUSE_MAP_ONLY = 0xB170E8AF -- joaat("BLIP_MODIFIER_PAUSE_MAP_ONLY"): Pause Map only, hidden on minimap & vehicle hold-Down look mode
 local BLIP_AMBIENT_BED = 0xB70DBA22 -- Verified GTA VI 1.0.2.1 native bed blip sprite (fallback)
 local COLOR_WHITE = 0x41DD2EAF -- Verified GTA VI 1.0.2.1 HUD white color hash (fallback)
 local NULL_U64 = "0x0000000000000000"
@@ -123,7 +124,7 @@ local LEONIDA_MOTELS_OWNED_IDS: { [string]: boolean } = {
 local MAP_BLIP_DEDUP_RADIUS_M = 30.0
 local BLIP_REMOVE_MAX_RETRIES = 60
 
-local LODGING_SCAN_INTERVAL_SEC = 0.50
+local LODGING_SCAN_INTERVAL_SEC = 0.47
 local MOTEL_DOOR_SCAN_INTERVAL_SEC = 0.50
 local LODGING_PROMPT_RANGE_M = 3.20
 local COUCH_PROMPT_RANGE_M = 2.20
@@ -209,13 +210,13 @@ local LODGING_SPOTS: { LodgingSpot } = {
 	{ id = "starlet_motel_a", name = "Starlet Motel", kind = "motel", fee = MOTEL_FEE_DOLLARS, x = -5366.10, y = 3489.60, z = 67.00, radius = LODGING_ZONE_RADIUS_M },
 	{ id = "starlet_motel_b", name = "Starlet Motel East", kind = "motel", fee = MOTEL_FEE_DOLLARS, x = -5325.60, y = 3443.10, z = 67.00, radius = LODGING_ZONE_RADIUS_M },
 	{ id = "la_cascara_motel", name = "La Cascara Motel", kind = "motel", fee = MOTEL_FEE_DOLLARS, x = -6851.00, y = 3949.60, z = 5.70, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "manatee_motel", name = "Manatee Motel", kind = "motel", fee = MOTEL_FEE_DOLLARS, x = -3027.90, y = -4114.10, z = 2.90, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "manatee_motel", name = "Manatee Motel", kind = "motel", fee = MOTEL_FEE_DOLLARS, x = -3040.63, y = -4126.83, z = 1.61, radius = LODGING_ZONE_RADIUS_M },
 	{ id = "big_day_motel", name = "Big Day Motel", kind = "motel", fee = MOTEL_FEE_DOLLARS, x = -2806.30, y = 4514.10, z = 24.30, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "grayson_motel", name = "Grayson Motel", kind = "motel", fee = MOTEL_FEE_DOLLARS, x = -4238.50, y = 7337.80, z = 51.90, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "grayson_motel", name = "Grayson Motel", kind = "motel", fee = MOTEL_FEE_DOLLARS, x = -4256.88, y = 7319.42, z = 47.78, radius = LODGING_ZONE_RADIUS_M },
 	{ id = "plaza_island_motel", name = "Plaza Island Motel", kind = "motel", fee = MOTEL_FEE_DOLLARS, x = -5151.70, y = -3125.20, z = 3.90, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "sky_veranda_motel", name = "Sky Veranda Motel", kind = "motel", fee = MOTEL_FEE_DOLLARS, x = -4951.90, y = -3525.60, z = 4.40, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "sky_veranda_motel", name = "Sky Veranda Motel", kind = "motel", fee = MOTEL_FEE_DOLLARS, x = -4936.35, y = -3541.15, z = 2.05, radius = LODGING_ZONE_RADIUS_M },
 	{ id = "sunlite_motel", name = "Sunlite Motel", kind = "motel", fee = MOTEL_FEE_DOLLARS, x = 1914.70, y = 415.50, z = 7.70, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "sunrise_motel", name = "Sunrise Motel", kind = "motel", fee = MOTEL_FEE_DOLLARS, x = -947.40, y = -930.30, z = 3.20, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "sunrise_motel", name = "Sunrise Motel", kind = "motel", fee = MOTEL_FEE_DOLLARS, x = -937.50, y = -920.40, z = 2.12, radius = LODGING_ZONE_RADIUS_M },
 	{ id = "velvet_palm_motel", name = "Velvet Palm Motel", kind = "motel", fee = MOTEL_FEE_DOLLARS, x = -1139.60, y = -971.80, z = 2.40, radius = LODGING_ZONE_RADIUS_M },
 	{ id = "break_inn", name = "Break Inn", kind = "inn", fee = MOTEL_FEE_DOLLARS, x = -460.00, y = 323.40, z = 3.10, radius = LODGING_ZONE_RADIUS_M },
 	{ id = "easy_inn", name = "Easy Inn", kind = "inn", fee = MOTEL_FEE_DOLLARS, x = -6105.10, y = 4371.60, z = 17.00, radius = LODGING_ZONE_RADIUS_M },
@@ -223,18 +224,18 @@ local LODGING_SPOTS: { LodgingSpot } = {
 	{ id = "albany_hotel", name = "Albany Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1928.70, y = 1820.90, z = 7.50, radius = LODGING_ZONE_RADIUS_M },
 	{ id = "annabelle_hotel", name = "Annabelle Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1772.40, y = -201.40, z = 8.70, radius = LODGING_ZONE_RADIUS_M },
 	{ id = "banner_hotel", name = "Banner Hotel & Spa", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = -734.60, y = -461.90, z = 3.70, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "boardwalk_hotel", name = "Boardwalk Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1915.80, y = 574.80, z = 3.50, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "charleston_hotel", name = "Charleston Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1951.60, y = 862.10, z = 5.00, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "high_tide_hotel", name = "High Tide Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1928.20, y = 1866.80, z = 7.20, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "hotel_sapphire", name = "Hotel Sapphire", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1673.00, y = 1812.00, z = 6.50, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "boardwalk_hotel", name = "Boardwalk Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1890.35, y = 549.35, z = 2.00, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "charleston_hotel", name = "Charleston Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1951.60, y = 844.10, z = 2.67, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "high_tide_hotel", name = "High Tide Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1915.47, y = 1854.07, z = 5.03, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "hotel_sapphire", name = "Hotel Sapphire", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1673.00, y = 1786.00, z = 2.09, radius = LODGING_ZONE_RADIUS_M },
 	{ id = "kowaachobee_hotel", name = "Kowaachobee Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = -4059.40, y = 740.80, z = 3.60, radius = LODGING_ZONE_RADIUS_M },
 	{ id = "rico_huxley_hotels", name = "Rico Huxley Hotels", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = -569.30, y = -608.80, z = 3.10, radius = LODGING_ZONE_RADIUS_M },
 	{ id = "high_life_hotel", name = "The High Life Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1963.60, y = -270.40, z = 8.10, radius = LODGING_ZONE_RADIUS_M },
 	{ id = "kimberley_hotel", name = "The Kimberley Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1925.60, y = 968.90, z = 6.10, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "y_hotel", name = "Y Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1960.40, y = 1571.30, z = 4.50, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "y_hotel", name = "Y Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1960.40, y = 1517.30, z = 3.45, radius = LODGING_ZONE_RADIUS_M },
 	{ id = "sumerian_hotel", name = "The Sumerian Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = -262.40, y = 833.10, z = 4.70, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "tequesta_tides_hotel", name = "Tequesta Tides Hotel & Spa", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = -520.00, y = -798.60, z = 4.30, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "doigt_dor_hotel", name = "Doigt d'Or", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1941.60, y = 1154.50, z = 5.30, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "tequesta_tides_hotel", name = "Tequesta Tides Hotel & Spa", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = -550.00, y = -798.60, z = 2.41, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "doigt_dor_hotel", name = "Doigt d'Or", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1916.15, y = 1129.05, z = 3.90, radius = LODGING_ZONE_RADIUS_M },
 	{ id = "emerald_hotel", name = "The Emerald Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1731.90, y = 1059.00, z = 5.00, radius = LODGING_ZONE_RADIUS_M },
 	-- Mount Kalaga Retreat & Lakeside Cabins (1 consolidated map blip at Angler's Retreat; all 5 sleepable)
 	{ id = "anglers_retreat", name = "Angler's Retreat", kind = "inn", fee = MOTEL_FEE_DOLLARS, x = -1957.90, y = 7046.20, z = 45.30, radius = LODGING_ZONE_RADIUS_M },
@@ -242,6 +243,16 @@ local LODGING_SPOTS: { LodgingSpot } = {
 	{ id = "evergreen_cabin", name = "Evergreen Cabin", kind = "inn", fee = MOTEL_FEE_DOLLARS, x = -1880.70, y = 7020.80, z = 54.80, radius = LODGING_ZONE_RADIUS_M, map_blip = false },
 	{ id = "forest_fern_cabin", name = "Forest Fern Cabin", kind = "inn", fee = MOTEL_FEE_DOLLARS, x = -1926.40, y = 6998.90, z = 57.10, radius = LODGING_ZONE_RADIUS_M, map_blip = false },
 	{ id = "lake_view_cabin", name = "Lake View Cabin", kind = "inn", fee = MOTEL_FEE_DOLLARS, x = -2019.20, y = 7045.90, z = 41.80, radius = LODGING_ZONE_RADIUS_M, map_blip = false },
+}
+
+-- Pause-Map-only pins for the 4 Leonida Motels properties (paired with config/Motels.ini [Map] Icons=0
+-- so Motels.asi's radar-visible safehouse blips stay hidden in vehicle hold-Down look mode while
+-- Motels.asi retains 100% ownership of all 13 rentable rooms, wardrobes, doors, and prompts).
+local LEONIDA_MOTELS_MAP_PINS: { LodgingSpot } = {
+	{ id = "motels_pin_starlet", name = "Starlet Motel", kind = "motel", fee = MOTEL_FEE_DOLLARS, x = -5340.39, y = 3469.95, z = 66.55, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "motels_pin_sweetbay", name = "Sweetbay Inn", kind = "inn", fee = MOTEL_FEE_DOLLARS, x = -6813.41, y = 145.09, z = 13.27, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "motels_pin_easy_inn", name = "Easy Inn", kind = "inn", fee = MOTEL_FEE_DOLLARS, x = -6100.97, y = 4371.17, z = 15.37, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "motels_pin_big_day", name = "Big Day Motel", kind = "motel", fee = MOTEL_FEE_DOLLARS, x = -2782.93, y = 4535.18, z = 22.89, radius = LODGING_ZONE_RADIUS_M },
 }
 
 -- Verified GTA VI 1.0.2.1 motels with accessible room doors unlocked strictly at runtime
@@ -262,12 +273,44 @@ local CAMPER_VEHICLES: { [string]: string } = {
 	["0X2D3AD15FD56BCBC0"] = "Voyager", -- Voyager camper (class 11) -- vise-validate: model-hash
 }
 
--- Verified GTA VI 1.0.2.1 bed & mattress props (MM3-64 uppercase hashes).
+-- Verified GTA VI 1.0.2.1 bed & mattress props (33 curated MM3-64 uppercase hashes).
 local BED_PROPS: { [string]: string } = {
+	-- Existing core bed & mattress props (4)
 	["0XAFE2FDBE7932AEE1"] = "prop_am_bed_ky35_hse1b_01a", -- vise-validate: model-hash
 	["0XFA542A80AC73D13E"] = "prop_am_bed_queen_01a", -- vise-validate: model-hash
 	["0XA115D101AEFAF5EA"] = "prop_am_mattress_double_02a", -- vise-validate: model-hash
 	["0X5B6360AFA8343B03"] = "prop_am_rub_mattress_01a", -- vise-validate: model-hash
+	-- Standard Double / Queen / King / Twin / Hotel / Motel / Apartment beds (24)
+	["0X6009582D101FA7F2"] = "prop_am_bed_double_02a", -- vise-validate: model-hash
+	["0XB720E2F3AD405BA1"] = "prop_am_bed_double_02b", -- vise-validate: model-hash
+	["0XB5D87E29A2EF33E1"] = "prop_am_bed_double_04a", -- vise-validate: model-hash
+	["0X9B860B24A71C8C4E"] = "prop_am_bed_double_05a", -- vise-validate: model-hash
+	["0X7BF6DAB9B603A6C1"] = "prop_am_bed_double_ornate_01a", -- vise-validate: model-hash
+	["0X115DFD3A6A9C3A57"] = "prop_am_bed_double_ornate_01b", -- vise-validate: model-hash
+	["0X7466528906FCF17C"] = "prop_am_bed_double_ornate_01c", -- vise-validate: model-hash
+	["0X6E63A845CF409EA7"] = "prop_am_bed_double_int101_mot1_01a", -- vise-validate: model-hash
+	["0X67C74BFD49F91FF8"] = "prop_am_bed_double_int101_mot1_01b", -- vise-validate: model-hash
+	["0XD8B89E580A59022B"] = "prop_am_bed_double_int101_mot1_01c", -- vise-validate: model-hash
+	["0XD5B4D6E095C678F6"] = "prop_am_bed_double_ds08_apt_1_hotel_01a", -- vise-validate: model-hash
+	["0XBEF2890FA8973EC2"] = "prop_am_bed_double_nb15b_hotel_01a", -- vise-validate: model-hash
+	["0X9376FFBA93029FA8"] = "prop_am_bed_double_nm16_apt_1_01a", -- vise-validate: model-hash
+	["0X95758A55E86A7159"] = "prop_am_bed_double_nm16_apt_1_02a", -- vise-validate: model-hash
+	["0X47BA6C61FE955C57"] = "prop_am_bed_bk04_apt_1_01a", -- vise-validate: model-hash
+	["0X045B437F827C04EF"] = "prop_am_bed_queen_02a", -- vise-validate: model-hash
+	["0XE6879759A4A02B34"] = "prop_am_bed_queen_03a", -- vise-validate: model-hash
+	["0X24079E0B90CDE7B8"] = "prop_am_bed_queen_04a", -- vise-validate: model-hash
+	["0XCA5009836B65671A"] = "prop_am_bed_queen_nb13b_01a", -- vise-validate: model-hash
+	["0X8A5F57D568255655"] = "prop_am_furnset02_bed_queen_01a", -- vise-validate: model-hash
+	["0X5A361B9F16BACB30"] = "prop_am_bed_king_02a", -- vise-validate: model-hash
+	["0XD7E65D98BD764316"] = "prop_am_bed_twin_02a", -- vise-validate: model-hash
+	["0XCBDE31F1588F3ECD"] = "prop_am_bed_twin_03a", -- vise-validate: model-hash
+	["0X2D5CE44439F3EA15"] = "mint_bed_love_hotel_01a", -- vise-validate: model-hash
+	-- Folding beds, bunker bed & standalone queen mattress (5)
+	["0X0EC499C090B22065"] = "prop_am_bed_fold_01a", -- vise-validate: model-hash
+	["0X145064EA11D45204"] = "prop_am_bed_fold_02a", -- vise-validate: model-hash
+	["0X07B641D087986BDB"] = "prop_am_bed_fold_02b", -- vise-validate: model-hash
+	["0X7CDB9C7C53DCD64D"] = "prop_am_bed_bunker_01a", -- vise-validate: model-hash
+	["0XE8175E4066E81080"] = "prop_am_mattress_queen_megarig_01a", -- vise-validate: model-hash
 }
 
 -- Verified GTA VI 1.0.2.1 indoor couch & sofa props (45 prop_am_sofa_* / prop_am_rub_sofa_* MM3-64 hashes).
@@ -432,11 +475,26 @@ local blips_active = false
 local next_blip_retry_sec = 0.0
 local active_blip_handles: { number } = {}
 local pending_remove_blips: { { handle: number, retries: number } } = {}
+local pending_mod_blips: { { handle: number, attempts: number, next_sec: number } } = {}
 local registered_text_keys: { number } = {}
 local custom_pin_sprite: number? = nil
 local custom_pin_style: number? = nil
 local custom_pin_attempted = false
 local blip_remove_buf = buffer.create(4)
+
+-- Deferred Pause-Map-only modifier tracking for ViceLiving motel blips (Sunlite, Velvet Palm).
+-- vice_living_phone.luau applies MAP::_BLIP_SET_STYLE one blip per tick on "vice_living.map.places",
+-- so we apply BLIP_MODIFIER_PAUSE_MAP_ONLY after its queue drains (two verified passes with bounded retry).
+type ViceLivingMotelBlip = {
+	name: string,
+	success_passes: number,
+	attempts: number,
+	next_apply_sec: number,
+}
+local vl_motel_blips: { [number]: ViceLivingMotelBlip } = {}
+local vl_batch_total_entries = 0
+local VL_BLIP_MAX_ATTEMPTS = 12
+local OWN_BLIP_MOD_MAX_ATTEMPTS = 10
 
 local function log_info(msg: string)
 	vise.log(LOG_PREFIX .. msg)
@@ -650,6 +708,51 @@ if vise and vise.events and vise.events.on then
 		local label = if type(payload.name) == "string" and payload.name ~= "" then payload.name else "Camper"
 		dynamic_camper_vehicles[mh] = label
 	end)
+
+	-- Hide ViceLiving motel blips (Sunlite Motel, Velvet Palm Motel) on radar & vehicle hold-Down
+	-- look mode while keeping them visible & hoverable on the Pause Map.
+	pcall(vise.events.on, "vice_living.map.places", function(payload: any)
+		if type(payload) ~= "table" or type(payload.list) ~= "string" then
+			return
+		end
+		if payload.part == 1 then
+			vl_motel_blips = {}
+			vl_batch_total_entries = 0
+		end
+		local matched_ids: { number } = {}
+		for entry in string.gmatch(payload.list :: string, "[^;]+") do
+			vl_batch_total_entries += 1
+			local id_s, _icon_s, words = string.match(entry, "^(%-?%d+):([^:]*):(.*)$")
+			if id_s ~= nil and words ~= nil then
+				local id_num = tonumber(id_s)
+				if is_finite_number(id_num) and math.floor(id_num :: number) ~= 0 then
+					local low = string.lower(words)
+					if string.find(low, "motel", 1, true) ~= nil
+						or string.find(low, "sunlite", 1, true) ~= nil
+						or string.find(low, "velvet palm", 1, true) ~= nil
+					then
+						local h = math.floor(id_num :: number)
+						vl_motel_blips[h] = {
+							name = words,
+							success_passes = 0,
+							attempts = 0,
+							next_apply_sec = elapsed_sec + 2.0,
+						}
+						table.insert(matched_ids, h)
+					end
+				end
+			end
+		end
+		if #matched_ids > 0 then
+			local delay = math.max(2.0, vl_batch_total_entries * 0.05)
+			for _, h in ipairs(matched_ids) do
+				local rec = vl_motel_blips[h]
+				if rec ~= nil then
+					rec.next_apply_sec = elapsed_sec + delay
+				end
+			end
+		end
+	end)
 end
 
 local function lookup_bed_prop(mh: string): string?
@@ -805,20 +908,29 @@ end
 local function collect_map_blip_spots(): { LodgingSpot }
 	local selected: { LodgingSpot } = {}
 	local dedup_r2 = MAP_BLIP_DEDUP_RADIUS_M * MAP_BLIP_DEDUP_RADIUS_M
+	local function maybe_add(spot: LodgingSpot)
+		local too_close = false
+		for _, prev in ipairs(selected) do
+			local dx = spot.x - prev.x
+			local dy = spot.y - prev.y
+			if (dx * dx + dy * dy) < dedup_r2 then
+				too_close = true
+				break
+			end
+		end
+		if not too_close then
+			table.insert(selected, spot)
+		end
+	end
+
 	for _, spot in ipairs(LODGING_SPOTS) do
 		if is_blip_eligible_spot(spot) then
-			local too_close = false
-			for _, prev in ipairs(selected) do
-				local dx = spot.x - prev.x
-				local dy = spot.y - prev.y
-				if (dx * dx + dy * dy) < dedup_r2 then
-					too_close = true
-					break
-				end
-			end
-			if not too_close then
-				table.insert(selected, spot)
-			end
+			maybe_add(spot)
+		end
+	end
+	if LEONIDA_MOTELS_HYBRID then
+		for _, pin in ipairs(LEONIDA_MOTELS_MAP_PINS) do
+			maybe_add(pin)
 		end
 	end
 	return selected
@@ -876,19 +988,25 @@ local function clear_registered_labels(allow_natives: boolean)
 	registered_text_keys = {}
 end
 
-local function teardown_lodging_blips(reason: string?, allow_natives: boolean, release_style: boolean?)
+local function teardown_lodging_blips(reason: string?, allow_natives: boolean, release_style: boolean?, queue_failed_removals: boolean?)
 	local had_blips = blips_active or #active_blip_handles > 0
+	local should_queue = queue_failed_removals ~= false
 	if allow_natives then
 		for _, handle in ipairs(active_blip_handles) do
-			if not try_remove_blip_handle(handle) then
+			if not try_remove_blip_handle(handle) and should_queue then
 				table.insert(pending_remove_blips, { handle = handle, retries = 1 })
 			end
 		end
-		drain_pending_blip_removals()
+		if should_queue then
+			drain_pending_blip_removals()
+		else
+			pending_remove_blips = {}
+		end
 	else
 		pending_remove_blips = {}
 	end
 	active_blip_handles = {}
+	pending_mod_blips = {}
 	blips_active = false
 	clear_registered_labels(allow_natives)
 	if release_style == true then
@@ -897,6 +1015,31 @@ local function teardown_lodging_blips(reason: string?, allow_natives: boolean, r
 	if had_blips and reason ~= nil then
 		log_info("cleared lodging map blips (" .. reason .. ")")
 	end
+end
+
+local function retry_pending_own_blip_modifiers()
+	if not blips_active or #pending_mod_blips == 0 then
+		return
+	end
+	local remaining: { { handle: number, attempts: number, next_sec: number } } = {}
+	for _, entry in ipairs(pending_mod_blips) do
+		if elapsed_sec < entry.next_sec then
+			table.insert(remaining, entry)
+		else
+			local ok_mod, mod_res = safe_call("MAP::BLIP_ADD_MODIFIER", "i32,u32->b", entry.handle, BLIP_MODIFIER_PAUSE_MAP_ONLY)
+			if not (ok_mod and mod_res == true) then
+				local next_attempts = entry.attempts + 1
+				if next_attempts < OWN_BLIP_MOD_MAX_ATTEMPTS then
+					table.insert(remaining, {
+						handle = entry.handle,
+						attempts = next_attempts,
+						next_sec = elapsed_sec + 0.5,
+					})
+				end
+			end
+		end
+	end
+	pending_mod_blips = remaining
 end
 
 local function ensure_lodging_blips()
@@ -911,6 +1054,8 @@ local function ensure_lodging_blips()
 	local spots = collect_map_blip_spots()
 	local created = 0
 	local labeled = 0
+	local pause_only = 0
+	pending_mod_blips = {}
 
 	for _, spot in ipairs(spots) do
 		-- Lease a real native CText key via VISE's gameui.text_key bridge (the exact API used by
@@ -924,6 +1069,16 @@ local function ensure_lodging_blips()
 			if not use_native_pin then
 				safe_call("MAP::SET_BLIP_SPRITE", "i32,u32,b->", h, BLIP_AMBIENT_BED, false)
 				safe_call("MAP::_BLIP_OVERRIDE_COLOUR", "i32,b,u32->b", h, true, COLOR_WHITE)
+			end
+			local ok_mod, mod_res = safe_call("MAP::BLIP_ADD_MODIFIER", "i32,u32->b", h, BLIP_MODIFIER_PAUSE_MAP_ONLY)
+			if ok_mod and mod_res == true then
+				pause_only += 1
+			else
+				table.insert(pending_mod_blips, {
+					handle = h,
+					attempts = 1,
+					next_sec = elapsed_sec + 0.5,
+				})
 			end
 			if label_hash ~= nil then
 				safe_call("MAP::_BLIP_SET_TEXT_BY_HASH", "i32,u32->", h, label_hash :: number)
@@ -943,10 +1098,42 @@ local function ensure_lodging_blips()
 	if created > 0 then
 		blips_active = true
 		next_blip_retry_sec = 0.0
-		log_info(string.format("created %d lodging map blips (native_pin=%s, text_keys=%d)", created, tostring(use_native_pin), labeled))
+		log_info(string.format("created %d lodging map blips (native_pin=%s, text_keys=%d, pause_only=%d)", created, tostring(use_native_pin), labeled, pause_only))
 	else
 		clear_registered_labels(true)
 		next_blip_retry_sec = elapsed_sec + 1.0
+	end
+end
+
+local function apply_pending_viceliving_motel_blips()
+	if not ENABLE_LODGING_MAP_BLIPS then
+		return
+	end
+	local to_remove: { number } = {}
+	for h, rec in pairs(vl_motel_blips) do
+		if rec.success_passes >= 2 or rec.attempts >= VL_BLIP_MAX_ATTEMPTS then
+			table.insert(to_remove, h)
+		elseif elapsed_sec >= rec.next_apply_sec then
+			rec.attempts += 1
+			local ok_mod, mod_res = safe_call("MAP::BLIP_ADD_MODIFIER", "i32,u32->b", h, BLIP_MODIFIER_PAUSE_MAP_ONLY)
+			if ok_mod and mod_res == true then
+				rec.success_passes += 1
+				if rec.success_passes == 1 then
+					rec.next_apply_sec = elapsed_sec + 2.5
+					log_info(string.format("applied Pause-Map-only modifier to ViceLiving motel blip %d (%s)", h, rec.name))
+				else
+					table.insert(to_remove, h)
+				end
+			else
+				rec.next_apply_sec = elapsed_sec + 1.0
+				if rec.attempts >= VL_BLIP_MAX_ATTEMPTS then
+					table.insert(to_remove, h)
+				end
+			end
+		end
+	end
+	for _, h in ipairs(to_remove) do
+		vl_motel_blips[h] = nil
 	end
 end
 
@@ -1480,8 +1667,12 @@ local function find_nearby_bed_or_couch(px: number, py: number, pz: number, ped_
 									local dz = math.abs((oz :: number) - pz)
 									local d2 = math.sqrt(dx * dx + dy * dy)
 									if b_lbl ~= nil and dz <= 2.2 and d2 < best_bed_d2 then
-										best_bed_d2 = d2
-										bed_x, bed_y, bed_z, bed_name = ox :: number, oy :: number, oz :: number, b_lbl
+										local ok_up, up_raw = safe_call("ENTITY::GET_ENTITY_UPRIGHT_VALUE", "h->f32", ent)
+										local upright_ok = (not ok_up) or (is_finite_number(up_raw) and (up_raw :: number) >= PROP_MIN_UPRIGHT_VALUE)
+										if upright_ok then
+											best_bed_d2 = d2
+											bed_x, bed_y, bed_z, bed_name = ox :: number, oy :: number, oz :: number, b_lbl
+										end
 									elseif c_lbl ~= nil and dz <= 1.8 and d2 < best_couch_d2 then
 										-- Strictly require the couch prop itself to belong to an interior & be upright
 										local ok_ci, c_int_raw = safe_call("INTERIOR::GET_INTERIOR_FROM_ENTITY", "h->i32", ent)
@@ -2665,14 +2856,26 @@ local function tick(dt: number)
 			end
 		end
 		-- Even on a real loading screen, pass allow_natives=ok_load so any initiated FADE_TOKEN
-		-- is ALWAYS revoked via CAMERA::_REVOKE_SCREEN_FADE_OUT.
+		-- is ALWAYS revoked via CAMERA::_REVOKE_SCREEN_FADE_OUT. If still in-world during a brief
+		-- external loading/fade flicker, remove active blips immediately (without queueing stale
+		-- post-reload handles) so returning to gameplay never duplicates 28 pins.
+		local still_in_world = false
+		if ok_load and #active_blip_handles > 0 then
+			local ok_idx_t, pidx_t = safe_call("PLAYER::GET_PLAYER_INDEX", "->i32")
+			if ok_idx_t and is_finite_number(pidx_t) then
+				local ok_pl_t, pl_t = safe_call("PLAYER::IS_PLAYER_PLAYING", "i32->b", math.floor(pidx_t :: number))
+				still_in_world = ok_pl_t and pl_t == true
+			end
+		end
 		own_fade_grace_until_sec = 0.0
 		reset_transient_state("loading", ok_load, true)
 		pending_partner_sync_for = nil
 		partner_sync_settle_char = 0
 		car_nap_streak = 0
 		restore_all_motel_doors("loading", false)
-		teardown_lodging_blips("loading", false, false)
+		teardown_lodging_blips("loading", still_in_world, false, false)
+		vl_motel_blips = {}
+		vl_batch_total_entries = 0
 		tick_prompt_hub(step_dt, false)
 		return
 	end
@@ -2752,8 +2955,10 @@ local function tick(dt: number)
 		return
 	end
 
-	-- Valid freeroam session: create 31 Pause Map lodging pins once.
+	-- Valid freeroam session: create 28 Pause-Map-only lodging pins once & patch ViceLiving motel blips.
 	ensure_lodging_blips()
+	retry_pending_own_blip_modifiers()
+	apply_pending_viceliving_motel_blips()
 
 	local ok_pdead, player_dead = safe_call("PLAYER::IS_PLAYER_DEAD", "i32->b", player_idx)
 	if ok_pdead and player_dead == true then
@@ -2912,6 +3117,8 @@ vise.on_unload(function(reason: string?)
 	ui_drain_frames = 0
 	restore_all_motel_doors(reason or "unload", allow_natives)
 	teardown_lodging_blips(reason or "unload", allow_natives, true)
+	vl_motel_blips = {}
+	vl_batch_total_entries = 0
 	pending_partner_sync_for = nil
 	partner_sync_settle_char = 0
 	fade_pending_revoke = false
@@ -2928,7 +3135,7 @@ vise.on_unload(function(reason: string?)
 end)
 
 log_info(string.format(
-	"loaded v3.1.0 (motel_fee=$%d, sleep=+%dh, couch=+%dh, car_nap=pause_menu/max%d, fade=%d/%d/%dms layer=%d, camper_beds=4, leonida_hybrid=%s, motel_door_unlock=%s, map_blips=%s)",
+	"loaded v3.2.1 (motel_fee=$%d, sleep=+%dh, couch=+%dh, car_nap=pause_menu/max%d, fade=%d/%d/%dms layer=%d, bed_props=33, camper_beds=4, leonida_hybrid=%s, motel_door_unlock=%s, map_blips=%s)",
 	MOTEL_FEE_DOLLARS,
 	SLEEP_HOURS,
 	COUCH_REST_HOURS,

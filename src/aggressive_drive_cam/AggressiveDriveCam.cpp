@@ -58,7 +58,7 @@
 namespace {
 
 constexpr const char* kPluginName    = "AggressiveDriveCam";
-constexpr const char* kPluginVersion = "1.7.0";
+constexpr const char* kPluginVersion = "1.7.1";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 // Verified GTA VI 1.0.2.1 (game_scarlett_master.exe) PE identity.
@@ -178,6 +178,8 @@ constexpr float kMinPitchMultBound       = 0.50f;
 constexpr float kMaxPitchMultBound       = 2.00f;
 constexpr float kReverseThresholdMps     = -0.35f;
 constexpr float kGasActiveThreshold      = 0.08f;
+constexpr uint64_t kLoadingTickIntervalMs = 50u;   // 20 Hz polling while loading/settling
+constexpr uint64_t kPostLoadingSettleMs   = 500u;  // stay off Story Mode load-handoff frame & fade-in
 
 // Exact prologues verified against 1.0.2.1 game_scarlett_master.exe.
 constexpr std::array<uint8_t, 16> kSigUpdateSuppression = {
@@ -436,6 +438,10 @@ uint64_t           g_last_key_poll_ms   = 0u;
 bool               g_toggle_was_down    = false;
 float              g_smooth_gas         = 0.0f;
 uint64_t           g_last_tick_ms       = 0u;
+uint64_t           g_last_load_poll_ms  = 0u;
+bool               g_was_loading        = false;
+bool               g_loading_reset_done = false;
+uint64_t           g_loading_settle_until_ms = 0u;
 
 // Camera-thread-only state (meta+0x42 dt tracker, hysteresis manual-look state, post-look hold timer;
 // all guarded by g_state_epoch so vehicle exit / reverse / Photo Mode / pause resets cleanly).
@@ -460,7 +466,7 @@ std::atomic<uint64_t> g_manual_look_skips{0u};
 std::atomic<uint64_t> g_drift_skips{0u};
 std::atomic<uint64_t> g_active_gas_turn_wakes{0u};
 
-// Diagnostic gate-skip telemetry (read only when DebugLog is enabled).
+// Diagnostic gate-skip telemetry (read only when DebugLog=1).
 std::atomic<uint64_t> g_diag_sup_calls{0u};
 std::atomic<uint64_t> g_diag_ori_calls{0u};
 std::atomic<uint64_t> g_diag_ori_not_elig{0u};
@@ -1941,9 +1947,44 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
         }
     }
 
+    // Pace loading/settle polling at 20 Hz and stay completely off the Story Mode load-handoff
+    // frame & fade-in transition with zero cold gameplay natives while remaining fail-closed.
+    const bool in_load_or_settle =
+        g_was_loading || (g_loading_settle_until_ms != 0u && now_ms < g_loading_settle_until_ms);
+    if (in_load_or_settle) {
+        if (g_last_load_poll_ms != 0u && now_ms >= g_last_load_poll_ms &&
+            (now_ms - g_last_load_poll_ms) < kLoadingTickIntervalMs) {
+            return;
+        }
+        g_last_load_poll_ms = now_ms;
+    }
+
+    if (g_loading_settle_until_ms != 0u && now_ms < g_loading_settle_until_ms) {
+        return;
+    }
+
     // Rule 4: loading screen, cutscene, and protagonist-switch hygiene (fail-closed fallbacks).
-    if (invoke_bool_0(kNatIsLoadingScreenActive, true) ||
-        invoke_bool_0(kNatIsCutscenePlaying, true) ||
+    if (invoke_bool_0(kNatIsLoadingScreenActive, true)) {
+        g_was_loading = true;
+        g_loading_settle_until_ms = 0u;
+        g_last_load_poll_ms = now_ms;
+        if (!g_loading_reset_done) {
+            invalidate_drive_state(true);
+            g_reverse_until_ms = 0u;
+            g_loading_reset_done = true;
+        }
+        return;
+    }
+    if (g_was_loading) {
+        g_was_loading = false;
+        g_loading_settle_until_ms = now_ms + kPostLoadingSettleMs;
+        g_last_load_poll_ms = now_ms;
+        return;
+    }
+    g_loading_settle_until_ms = 0u;
+    g_loading_reset_done = false;
+
+    if (invoke_bool_0(kNatIsCutscenePlaying, true) ||
         invoke_bool_0(kNatIsPlayerSwitchInProgress, true)) {
         invalidate_drive_state(true);
         g_reverse_until_ms = 0u;
@@ -2183,8 +2224,12 @@ bool rollback_registrations()
         g_image_base           = 0;
         g_image_size           = 0;
         g_reverse_until_ms     = 0u;
-        g_smooth_gas           = 0.0f;
-        g_last_tick_ms         = 0u;
+        g_smooth_gas              = 0.0f;
+        g_last_tick_ms            = 0u;
+        g_last_load_poll_ms       = 0u;
+        g_was_loading             = false;
+        g_loading_reset_done      = false;
+        g_loading_settle_until_ms = 0u;
         g_last_cam_epoch       = 0u;
         g_last_helper_ptr      = nullptr;
         g_last_qpc_tick        = 0;

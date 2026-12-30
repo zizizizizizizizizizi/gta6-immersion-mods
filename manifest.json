@@ -1,11 +1,11 @@
 {
   "schema": "gta6-mod-pack.v1",
-  "pack_version": "2026.12.29-r1",
+  "pack_version": "2026.12.30-r2",
   "target_game_build": "1.0.2.1",
   "requires": {
-    "runner": "recompdev/tequila (v0.8.2+) or skuza-oss/vodka (v0.8.0+)",
+    "runner": "recompdev/tequila (v1.0.0+, tested on v1.0.0) or skuza-oss/vodka (v0.8.0+)",
     "vise_min_version": "0.9.0",
-    "vise_tested_version": "1.2.1",
+    "vise_tested_version": "1.2.2",
     "vise_url": "https://github.com/letilav0/VISE/releases",
     "vise_required_plugins": [
       "vise-luau.asi"
@@ -121,17 +121,17 @@
       "id": "no_cig_damage",
       "name": "No Cigarette Damage",
       "type": "luau",
-      "version": "2.3.0",
+      "version": "2.3.1",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Refunds small self-damage HP drain ticks from smoking without touching combat, vehicle, fall, fire, or external-attacker damage; uses verified 1.0.2.1 damaged-recently ABI and direct most-recent-damager tracking so it cooperates seamlessly with InnocentBystander.",
+      "summary": "Refunds small self-damage HP drain ticks from smoking without touching combat, vehicle, fall, fire, or external-attacker damage; uses verified 1.0.2.1 damaged-recently ABI, direct most-recent-damager tracking, and an early vehicle/idle fast path so it cooperates seamlessly with InnocentBystander with minimal per-tick overhead.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/no_cig_damage.luau",
           "install_rel": "bin/scripts/no_cig_damage.luau",
-          "sha256": "3b7ae90fa7fe20eed6f8a9cff0312abd8a9d550c5bd7241ca9eaa68059698360",
-          "size_bytes": 25085,
+          "sha256": "16c5bd86f6a1109078a07a8afa1979f36c6520c615d3b68836cd9637d03a22b0",
+          "size_bytes": 25814,
           "preserve_if_exists": false
         }
       ],
@@ -141,7 +141,7 @@
       "id": "shower_cam_unlock",
       "name": "Shower 360 Orbit Camera (Wall Collision)",
       "type": "luau",
-      "version": "4.6.0",
+      "version": "4.6.1",
       "hotkeys": [
         "F2",
         "Home",
@@ -149,14 +149,14 @@
         "LB + D-Pad Left"
       ],
       "save_safe": true,
-      "summary": "360-degree controller orbit camera in safehouse and gym showers with 5-ray wall/floor collision stopping (relaxed 14cm clearance and wide -78..+80 deg pitch / -0.95..+0.90m height range), first-person/close-orbit/transient-fade resilience, fixed self-sustaining cam lock, clean SimpleCamera yield, arrested/ragdoll exit gates, fixed radian 180-deg turn, shutdown-safe unload, and heartbeat sync with gym_showers.",
+      "summary": "360-degree controller orbit camera in safehouse and gym showers with 5-ray wall/floor collision stopping (relaxed 14cm clearance and wide -78..+80 deg pitch / -0.95..+0.90m height range), first-person/close-orbit/transient-fade resilience, fixed self-sustaining cam lock, clean SimpleCamera yield, arrested/ragdoll exit gates, early vehicle exit & throttled outdoor idle polling, fixed radian 180-deg turn, shutdown-safe unload, and heartbeat sync with gym_showers.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/shower_cam_unlock.luau",
           "install_rel": "bin/scripts/shower_cam_unlock.luau",
-          "sha256": "fd41c969f5664bc9090d2dd7404c5b30a9225f88293f9aa08b845313196c15b8",
-          "size_bytes": 38407,
+          "sha256": "868814aae045e5f0befb675a913c87f45d5fe3c69a0fd542c8e58341764b1dab",
+          "size_bytes": 39792,
           "preserve_if_exists": false
         }
       ],
@@ -169,29 +169,31 @@
       "id": "cutscene_photo_cam",
       "name": "Photo Mode Free Camera (All Gameplay & Cutscenes)",
       "type": "asi",
-      "version": "3.4.0",
+      "version": "3.5.1",
       "source": "src/cutscene_photo_cam/CutscenePhotoCam.cpp",
       "hotkeys": [
         "End",
-        "Back"
+        "Back",
+        "Back + RT/LT (Time)",
+        "Back + LS L/R (Weather)"
       ],
       "save_safe": true,
-      "summary": "Turns Photo Mode into a true zero-jump 60 m free camera everywhere (normal on-foot/in-vehicle gameplay AND story cutscenes, cinematics, and forced cameras) while preserving exact entry pose, upright roll, and FOV, with razor-sharp DLSS/Ray Reconstruction/FG motion clarity (clears engine camera-cut reset bits on moving frames), Lighting tab lightEditGate freeze, AlertScreen pause guard, UI Roll baseline latching, brisk 2.4 m/s framing movement (L3/Shift fast move, Ctrl precision), live Free <-> Orbit toggle on Back/End outside cutscenes (leaving L3/R3 native), working Reset Camera back to exact entry pose, Tequila Native support, and zero hot-path hitches.",
+      "summary": "Turns Photo Mode into a true zero-jump 60 m free camera everywhere (normal on-foot/in-vehicle gameplay AND story cutscenes, cinematics, and forced cameras) while preserving exact entry pose, upright roll, and FOV, with razor-sharp DLSS/Ray Reconstruction/FG motion clarity (clears engine camera-cut reset bits on moving frames), full Lighting/Lightbox move & rotate/aim support, Photo-Mode-ONLY Time & Weather scrubbing (Back+RT/LT, Back+LS L/R, Back+LS Down reset; keyboard , . - = /) with atomic script-thread exit/shutdown restore, VarIableWeather pause & real_garages day-change guard, AlertScreen pause guard, UI Roll baseline latching, brisk 2.4 m/s framing movement, live Free <-> Orbit toggle on Back/End outside cutscenes, working Reset Camera, Tequila Native support, System32 multi-slot XInput (0..3), and zero hot-path hitches.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/CutscenePhotoCam.asi",
           "install_rel": "bin/plugins/CutscenePhotoCam.asi",
-          "sha256": "0dedf73fff317e6c55f6e4ccc0438c679b8ec8c8b277aa965a8faa0f91d31f2f",
-          "size_bytes": 270336,
+          "sha256": "3e63bd371cedf0f64e916b934605d0a769f39c754d776a41f3bc307744cc0dd5",
+          "size_bytes": 289280,
           "preserve_if_exists": false
         },
         {
           "kind": "config",
           "pack_rel": "pack/bin/plugins/CutscenePhotoCam.ini",
           "install_rel": "bin/plugins/CutscenePhotoCam.ini",
-          "sha256": "76ea84d1da38e9899bc245964af415ecdb44d1fc820b88631a7867d7c7975176",
-          "size_bytes": 2984,
+          "sha256": "fdd6e13a0c2d8e617b94bd033a6b8917948b89cf78fce5cd05c2f9f216ef02fd",
+          "size_bytes": 4179,
           "preserve_if_exists": true
         }
       ],
@@ -201,18 +203,18 @@
       "id": "innocent_bystander",
       "name": "Innocent Bystander Police Blame Fix",
       "type": "asi",
-      "version": "1.7.0",
+      "version": "1.8.2",
       "source": "src/innocent_bystander/InnocentBystander.cpp",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Prevents police from blaming you for nearby ambient NPC violence you did not start, tracks self-defense (including pre-hit unprovoked threats, player-provoked exclusion, and attacks/rams against your vehicle), adds Good Samaritan active-shooter defense so helping cops or civilians against a confirmed active shooter does not trigger police aggro, and publishes a deferred vise.events state bridge for good_samaritans, fair_cops, and criminal_profile_rework \u2014 while keeping hitting/aiming at cops or innocent civilians, carjacking, unrelated crimes, and missions 100% vanilla.",
+      "summary": "Prevents police from blaming you for nearby ambient NPC violence you did not start, tracks self-defense (including pre-hit unprovoked threats, player-provoked exclusion, ramming-vehicle handles, and attacks/rams against your vehicle or on-foot ped strikes without false vandalism blame), adds 6-stage micro-batched zero-hitch Good Samaritan active-shooter defense so helping cops or civilians against a confirmed active shooter does not trigger police aggro, hardens pool header/stride checks & atomic quiesced shutdown, uses verified 1.0.2.1 ambient population thresholds (<=6), and publishes an expanded deferred vise.events state bridge for good_samaritans, fair_cops, and criminal_profile_rework — while keeping hitting/aiming at cops or innocent civilians, carjacking, unrelated crimes, and missions 100% vanilla.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/InnocentBystander.asi",
           "install_rel": "bin/plugins/InnocentBystander.asi",
-          "sha256": "72f8dd332e544cbdbeb8e1123d8b8903f21af59669ebd2d74e19a2c854128008",
-          "size_bytes": 266240,
+          "sha256": "341470f7b4ea2650ff88edd02770ef7955eda05eced067fb97da714f873c1375",
+          "size_bytes": 288256,
           "preserve_if_exists": false
         },
         {
@@ -235,18 +237,18 @@
       "id": "criminal_profile_rework",
       "name": "Criminal Profile Rework (Realistic Police Knowledge)",
       "type": "asi",
-      "version": "2.0.0",
+      "version": "2.0.2",
       "source": "src/criminal_profile_rework/CriminalProfileRework.cpp",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Reworks GTA VI's Criminal Profile system so it reflects what law enforcement and the public actually know and attribute to Jason or Lucia \u2014 eliminating omniscient sky-karma via a bounded witness/mask escrow queue, honoring real face-concealed masks, suppressing petty prop mischief and legitimate self-defense/Good Samaritan/minor-accident penalties (integrating with InnocentBystander via vise.events), keeping genuine positives plus slow clean-record cooling capped at Level 5 Hardened, and preserving story-mission beats 100% vanilla by default.",
+      "summary": "Reworks GTA VI's Criminal Profile system so it reflects what law enforcement and the public actually know and attribute to Jason or Lucia — eliminating omniscient sky-karma via a bounded witness/mask escrow queue, honoring real face-concealed masks, suppressing petty prop mischief and legitimate self-defense/Good Samaritan/minor-accident penalties (integrating with InnocentBystander via vise.events), micro-batching nearby-ped scans (8 peds/tick) with a 500 ms post-loading settle gate and initial scan stagger to eliminate Story-handoff frame hitches, keeping genuine positives plus slow clean-record cooling capped at Level 5 Hardened, and preserving story-mission beats 100% vanilla by default.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/CriminalProfileRework.asi",
           "install_rel": "bin/plugins/CriminalProfileRework.asi",
-          "sha256": "23b30b949c75b3d762cc9e618129a8591b88bce247afac1b329411be9f45d31d",
-          "size_bytes": 282112,
+          "sha256": "4e0d8170f74ea24a6e6e9d8e7599315ae40518e57b599d184b17ec63e4635b95",
+          "size_bytes": 285696,
           "preserve_if_exists": false
         },
         {
@@ -267,17 +269,17 @@
       "id": "good_samaritans",
       "name": "Good Samaritan Defenders & False-Aggro Shield",
       "type": "luau",
-      "version": "1.0.0",
+      "version": "1.1.1",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Makes nearby security guards, bouncers, and brave fit-adult civilians realistically intervene against unprovoked street attackers and armed muggers using their own weapons/fists (with civilians fleeing if a gun is drawn), while a 30 m False-Aggro Shield clears accidental security/bystander aggro against a clean defending player and redirects guards onto the real aggressor; strictly gated off during missions, cutscenes, and player switches with clean relationship/task restore on unload.",
+      "summary": "Makes nearby security guards, bouncers, and brave fit-adult civilians realistically intervene against unprovoked street attackers and armed muggers using their own weapons/fists (with civilians fleeing if a gun is drawn), while a 30 m False-Aggro Shield clears accidental security/bystander aggro against a clean defending player and redirects guards onto the real aggressor; verifies original faction alliances cleanly, syncs InnocentBystander taint & hostile expiry, tolerates GTA VI 1.0.2.1 ambient one-way civilian Respect and verified ambient population caps (<=6), and stays strictly gated off during missions, cutscenes, and player switches with clean relationship/task restore on unload.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/good_samaritans.luau",
           "install_rel": "bin/scripts/good_samaritans.luau",
-          "sha256": "1e6c0812582076b638439812bd7237e038b073bee11f13f1f1d07b5273237b61",
-          "size_bytes": 88333,
+          "sha256": "dd4d6aa7f529734a0f2a636ced973d4552d30453f0c48979133b601837fa8e0a",
+          "size_bytes": 92275,
           "preserve_if_exists": false
         }
       ],
@@ -291,20 +293,20 @@
       "id": "snappy_menus",
       "name": "Snappy / Fast Menus",
       "type": "asi",
-      "version": "2.6.0",
+      "version": "2.6.1",
       "source": "src/snappy_menus/SnappyMenus.cpp",
       "hotkeys": [
         "PageDown"
       ],
       "save_safe": true,
-      "summary": "Strictly pause/menu-gated (zero freeroam HUD or minigame interference): instant Pause open (all 9 sub-screens), clean flash-free Pause<->Map transitions, shop transitions, 1ms blur-in, and 8-frame Scaleform fast-forward snap with strict screen-visibility + engine pause checks, save-reload repeat-table & saveload hold guards, shop HUD bucket isolation, map-transition fade guard, Tequila Native support, and explicit minigame exclusion. Live PageDown toggle.",
+      "summary": "Strictly pause/menu-gated (zero freeroam HUD or minigame interference): instant Pause open (all 9 sub-screens), clean flash-free Pause<->Map transitions, shop transitions, 1ms blur-in, and 8-frame Scaleform fast-forward snap with strict screen-visibility + engine pause checks, anti-strobe loop guard, save-reload repeat-table & saveload hold guards, shop HUD bucket isolation, map-transition fade guard, 500 ms post-loading settle gate, Tequila Native support, and explicit minigame exclusion. Live PageDown toggle.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/SnappyMenus.asi",
           "install_rel": "bin/plugins/SnappyMenus.asi",
-          "sha256": "cbfaddd55da84266b4fb33898382f2978c39b0e97758f8844617dd4007c7ceeb",
-          "size_bytes": 250368,
+          "sha256": "9a0cbd5eaf2ccb0589f3ea54fdebf9ea22d0054e9bf4216a12138d3019654994",
+          "size_bytes": 251392,
           "preserve_if_exists": false
         },
         {
@@ -322,18 +324,18 @@
       "id": "better_atm",
       "name": "Better ATM (Native Stepper & Dynamic Caps)",
       "type": "asi",
-      "version": "3.3.0",
+      "version": "3.3.1",
       "source": "src/better_atm/BetterAtm.cpp",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Pure native GTA VI ATM stepper fix with zero overlay UI, zero hotkeys, and zero hot-path hitches: $100 minimum discrete step with a calm 3-tier hold ramp ($100/$500/$1000, configurable in BetterAtm.ini) that persists across releasing with zero snap-back, GC ViewModel integer type validation, live story-progression withdrawal limits without leaking caps across Withdraw<->Deposit tabs, SnappyMenus repeat-cadence coordination, and clean single-step backing.",
+      "summary": "Pure native GTA VI ATM stepper fix with zero overlay UI, zero hotkeys, and zero hot-path hitches: $100 minimum discrete step with a calm 3-tier hold ramp ($100/$500/$1000, configurable in BetterAtm.ini) that persists across releasing with zero snap-back, GC ViewModel integer type validation, stack-copied MoveItemRequest commit sync, live story-progression withdrawal limits without leaking caps across Withdraw<->Deposit tabs, 500 ms post-loading settle gate, SnappyMenus repeat-cadence coordination, and clean single-step backing.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/BetterAtm.asi",
           "install_rel": "bin/plugins/BetterAtm.asi",
-          "sha256": "d76216d208fafa309e3355da15edc6dc77b3b8ca75a636b8cb2118e374700ff3",
-          "size_bytes": 217600,
+          "sha256": "7fd7df7442dbe09938ac6cdc569d3b3f51d243954b2a969c983601a683c0c399",
+          "size_bytes": 218112,
           "preserve_if_exists": false
         },
         {
@@ -371,17 +373,17 @@
       "id": "gym_showers",
       "name": "Gym Bathroom Showers",
       "type": "luau",
-      "version": "3.5.0",
+      "version": "3.5.1",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Interactive gym, club, and beach showers with true vanilla safehouse parity: dead-center chrome rain-showerhead water alignment and wall-valve prompt anchoring strictly calibrated to verified indoor shower stalls (zero false prompts on lockers) plus verified outdoor beach shower poles, native GTA VI SHOWER audio (with looped spatial fallback), real inventory-based Modmee-compatible undress with guaranteed exact re-dress across every exit/interruption/respawn path, natural prop-free upright standing shower pose, exact vanilla Shower Focus restore & temporary Focus boost, blood/dirt/sweat cleaning with wetness ramp, and auto-sync with shower_cam_unlock.",
+      "summary": "Interactive gym, club, and beach showers with true vanilla safehouse parity: dead-center chrome rain-showerhead water alignment and wall-valve prompt anchoring strictly calibrated to verified indoor shower stalls (zero false prompts on lockers) plus verified outdoor beach shower poles, native GTA VI SHOWER audio (with looped spatial fallback), real inventory-based Modmee-compatible undress with guaranteed exact re-dress across every exit/interruption/respawn path, natural prop-free upright standing shower pose, exact vanilla Shower Focus restore & temporary Focus boost, blood/dirt/sweat cleaning with wetness ramp, loading/pause PromptHub safety & shutdown-safe unload, prime-staggered scan cadence, and auto-sync with shower_cam_unlock.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/gym_showers.luau",
           "install_rel": "bin/scripts/gym_showers.luau",
-          "sha256": "2b6b130976ed1c864dac1d0ca6db273d5bc55aa83a9398ca9ae8bd4b54ae6695",
-          "size_bytes": 77479,
+          "sha256": "e2290b101d40d9055b6827f988ee360d662fd112709910f6108a5d36b985a46e",
+          "size_bytes": 77975,
           "preserve_if_exists": false
         },
         {
@@ -403,16 +405,16 @@
       "id": "unlock_bathrooms",
       "name": "Unlock Gender-Gated Bathrooms",
       "type": "luau",
-      "version": "1.3.0",
+      "version": "1.3.1",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Opens gender-gated public gym and venue restrooms for both Jason and Lucia while strictly excluding unregistered dynamic props, dead entities, mission, cutscene, and private/safehouse doors, preserving First-Person (F7) compatibility and restoring original door states cleanly on mission entry or unload.",
+      "summary": "Opens gender-gated public gym and venue restrooms for both Jason and Lucia while strictly excluding unregistered dynamic props, dead entities, mission, cutscene, and private/safehouse doors, preserving First-Person (F7) compatibility, prime-staggered scan cadence, and restoring original door states cleanly on mission entry or unload.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/unlock_bathrooms.luau",
           "install_rel": "bin/scripts/unlock_bathrooms.luau",
-          "sha256": "aa4f21bc06133e523a0c399a3eba8502e4626efae780c36222d1dae7a86bb924",
+          "sha256": "d0419c11b1c920be11aa5dee1c6ba6afcb23a1a1a66e4d91b81d9b172b6329db",
           "size_bytes": 17486,
           "preserve_if_exists": false
         }
@@ -423,17 +425,17 @@
       "id": "world_seating",
       "name": "World Seating",
       "type": "luau",
-      "version": "1.4.0",
+      "version": "1.4.1",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Sit on verified cafe/patio chairs, armchairs, barstools, benches, sofas, beach loungers, and Marbles Diner double-sided diner booths with line-of-sight & occupancy checks, automatic Partner Auto-Sit, hardened entity/loading-screen safety, clean PromptHub cooperation with motel_sleep indoor couch rest, and instant stand-up on movement, aiming, damage, wanted level, or missions.",
+      "summary": "Sit on verified cafe/patio chairs, armchairs, barstools, benches, sofas, beach loungers, and Marbles Diner double-sided diner booths with line-of-sight & occupancy checks, automatic Partner Auto-Sit, 1.5 s stuck-seat recovery, hardened entity/loading/pause PromptHub safety & shutdown-safe unload, prime-staggered scan cadence, clean PromptHub cooperation with motel_sleep indoor couch rest, and instant stand-up on movement, aiming, damage, wanted level, or missions.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/world_seating.luau",
           "install_rel": "bin/scripts/world_seating.luau",
-          "sha256": "23c7a63570f5b9e4c1908bbc0dc9b184f4b9967800e834851678984dab92ff08",
-          "size_bytes": 68546,
+          "sha256": "790faac3d033e3bb2ca09fd2d9594cf5e4d268b7cf91a50486787f6097b828f7",
+          "size_bytes": 69318,
           "preserve_if_exists": false
         }
       ],
@@ -451,7 +453,7 @@
       "source": "src/sleep_rest_bridge/SleepRestBridge.cpp",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Native VISE ABI 1.6+ Story VM bridge hooking scrVm::DispatchMethod so motel_sleep.luau invokes GTA VI's real upstream Story Vitals Service and Effects Service \u2014 running vanilla active-lead OnSlept, syncing the other protagonist's upstream vitals record with saved-timestamp persistence, applying the genuine Well-Rested wake-up buff on real beds/motels/campers, and integrating the Pause Menu Car Nap row with Tequila Native support and zero DX12 hooks.",
+      "summary": "Native VISE ABI 1.6+ Story VM bridge hooking scrVm::DispatchMethod so motel_sleep.luau invokes GTA VI's real upstream Story Vitals Service and Effects Service — running vanilla active-lead OnSlept, syncing the other protagonist's upstream vitals record with saved-timestamp persistence, applying the genuine Well-Rested wake-up buff on real beds/motels/campers, and integrating the Pause Menu Car Nap row with Tequila Native support and zero DX12 hooks.",
       "files": [
         {
           "kind": "binary",
@@ -479,17 +481,17 @@
       "id": "motel_sleep",
       "name": "Motel, Hotel & Safehouse Sleeping",
       "type": "luau",
-      "version": "3.1.0",
+      "version": "3.2.1",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Complete runtime-only rest & motel overhaul with zero save writes: smooth vanilla-style fade transitions with anti-deadlock watchdog, true upstream Story Vitals tiredness reset & both-protagonist sync (paired with SleepRestBridge.asi) across 26 deduplicated Pause Map motels/hotels/inns, safehouses, indoor beds, indoor couches, stock RV/camper mobile beds (Journey, Moocher, Trotter, Voyager), and Pause Menu parked car naps (duration picker with vehicle freeze/handbrake, capped at 2 consecutive), plus clean coexistence with Leonida Motels and world_seating.",
+      "summary": "Complete runtime-only rest & motel overhaul with zero save writes: smooth vanilla-style fade transitions with anti-deadlock watchdog, true upstream Story Vitals tiredness reset & both-protagonist sync (paired with SleepRestBridge.asi) across 28 Pause-Map-only lodging pins (BLIP_MODIFIER_PAUSE_MAP_ONLY with hardened retry queue & clean unload modifier removal, hidden on minimap and in vehicle hold-Down look mode), verified closed-exterior hotel front-door reachability, safehouses, 33 indoor bed props, indoor couches, stock RV/camper mobile beds (Journey, Moocher, Trotter, Voyager), Pause Menu parked car naps (duration picker with vehicle freeze/handbrake, capped at 2 consecutive), prime-staggered scan cadence, and clean coexistence with Leonida Motels, Vice Living, and world_seating.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/motel_sleep.luau",
           "install_rel": "bin/scripts/motel_sleep.luau",
-          "sha256": "794683bff4eaded904d4295afcd767669e5be11d43790aab80192a7830078efe",
-          "size_bytes": 118088,
+          "sha256": "f193041c02c25e1874a4c860285d76148e8fa3545620d5abf968b2b2ebb854da",
+          "size_bytes": 127664,
           "preserve_if_exists": false
         }
       ],
@@ -504,17 +506,17 @@
       "id": "aggressive_drive_cam",
       "name": "Aggressive Vehicle Camera Follow",
       "type": "asi",
-      "version": "1.7.0",
+      "version": "1.7.1",
       "source": "src/aggressive_drive_cam/AggressiveDriveCam.cpp",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Strengthens third-person vehicle follow-camera auto-centering with natural feel (tunable in AggressiveDriveCam.ini): hysteresis right-stick deadzone (0.08/0.04) immune to stick drift, relaxed 1.40 s post-look hold on straights (waking in 0.60 s on active turns), smooth throttle-proportional coasting (0.32x when gliding off gas) with instant 0-to-move acceleration boost around corners, monotonic ramp recovery, Tequila Native support, and clean yielding to manual look, F8, reverse gear, drive-by aiming, first-person view, cinematic auto-drive, Photo Mode, SimpleCamera, and cutscenes; zero DX12 hooks.",
+      "summary": "Strengthens third-person vehicle follow-camera auto-centering with natural feel (tunable in AggressiveDriveCam.ini): hysteresis right-stick deadzone (0.08/0.04) immune to stick drift, relaxed 1.40 s post-look hold on straights (waking in 0.60 s on active turns), smooth throttle-proportional coasting (0.32x when gliding off gas) with instant 0-to-move acceleration boost around corners, monotonic ramp recovery, 500 ms post-loading settle gate, Tequila Native support, and clean yielding to manual look, F8, reverse gear, drive-by aiming, first-person view, cinematic auto-drive, Photo Mode, SimpleCamera, and cutscenes; zero DX12 hooks.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/AggressiveDriveCam.asi",
           "install_rel": "bin/plugins/AggressiveDriveCam.asi",
-          "sha256": "aa6296e06a67eda593146852c5a466074d64f48edb8190b54ea3e96fadd01822",
+          "sha256": "8e25fe2adf7d62f93054c91f7b8ccb949f5e677bd1319505f0c20cee6057d4bb",
           "size_bytes": 249856,
           "preserve_if_exists": false
         },
@@ -533,18 +535,18 @@
       "id": "custom_radio",
       "name": "Custom Radio Songs",
       "type": "asi",
-      "version": "3.3.0",
+      "version": "3.3.1",
       "source": "src/custom_radio/CustomRadio.cpp",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Drop your own .mp3/.flac/.m4a/.wav/.ogg/.opus tracks into vise-mods/custom-radio/stations/<station>/ (survives bin/ swaps; no copyrighted audio included). Lock-free 48 kHz 4-stream MultiAudioStreamer<4> with universal world sync across player car, NPC cars, boomboxes, world speakers, and earbuds (preserving native 3D spatialization/occlusion/Doppler), MixFramePacer single-pop deduplication, zero-flicker Frame-0 Artist/Title HUD via 64-pair exclusive-lease PRD0 label pool with UTF-8 safe sanitization and live 24-station collision avoidance, zero split-second vanilla audio bleed via sample-0 pre-ducking and 4.5s warm stream retention, post-limiter headroom + DJ talkover neutralization, runtime corrupt-track quarantine, seamless EOF continuation, and 100% pass-through when empty.",
+      "summary": "Drop your own .mp3/.flac/.m4a/.wav/.ogg/.opus tracks into vise-mods/custom-radio/stations/<station>/ (survives bin/ swaps; no copyrighted audio included). Lock-free 48 kHz 4-stream MultiAudioStreamer<4> with universal world sync across player car, NPC cars, boomboxes, world speakers, and earbuds (preserving native 3D spatialization/occlusion/Doppler), MixFramePacer single-pop deduplication, zero-flicker Frame-0 Artist/Title HUD via 64-pair exclusive-lease PRD0 label pool with UTF-8 safe sanitization and live 24-station collision avoidance, zero split-second vanilla audio bleed via sample-0 pre-ducking and 4.5s warm stream retention, post-limiter headroom + DJ talkover neutralization, 500 ms post-loading settle gate, runtime corrupt-track quarantine, seamless EOF continuation, and 100% pass-through when empty.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/CustomRadio.asi",
           "install_rel": "bin/plugins/CustomRadio.asi",
-          "sha256": "e83dfc727ead52e5e2c17137b37fb8889f9f820b1dcfc32498f8a472bfd6749b",
-          "size_bytes": 435200,
+          "sha256": "085ebeabe47c2f1cb504c4567907478225e40a0f4a58f49cbeaa393386e361e4",
+          "size_bytes": 435712,
           "preserve_if_exists": false
         },
         {
@@ -559,8 +561,8 @@
           "kind": "data",
           "pack_rel": "pack/vise-mods/custom-radio/README.txt",
           "install_rel": "vise-mods/custom-radio/README.txt",
-          "sha256": "8d1432f4cbbf4f3aeed4ec83eb8aacdaf89699c528598c3dfe10d452d255aa88",
-          "size_bytes": 1593,
+          "sha256": "2c2592428c8bd29f6d2bcd7b21e18903bd13fe399ba324b71ee92e4362e6d1d8",
+          "size_bytes": 1615,
           "preserve_if_exists": false
         }
       ],
@@ -571,21 +573,21 @@
       "category": "Police & Realism",
       "name": "Fair Cops / Equal Policing",
       "type": "luau",
-      "version": "1.3.0",
+      "version": "1.4.1",
       "hotkeys": [],
       "optional_synergies": [
         "innocent_bystander",
         "good_samaritans"
       ],
       "save_safe": true,
-      "summary": "Makes patrolling cops police everyone, not just you: equal head-tracking/scrutiny toward armed or rowdy NPCs, tightened hands-up + handcuff detention (2.0 m stop distance) for brawlers/brandishers/carjackers, active engagement against gang shooters, armed muggers, & road-ragers, and siren pursuits for hit-and-runs/ped strikes. Integrated with InnocentBystander & good_samaritans via vise.events (with cop false-aggro defusal on clean defending players & Pause/Photo Mode gating), hardened against dead/crashed peds & vehicles, preserves active player-pursuit tasks/sirens, strictly sight/hearing-gated, and 100% off during missions/cutscenes.",
+      "summary": "Makes patrolling cops police everyone, not just you: equal head-tracking/scrutiny toward armed or rowdy NPCs, tightened hands-up + handcuff detention (2.0 m stop distance) for brawlers/brandishers/carjackers, active engagement against gang shooters, armed muggers, & road-ragers, and damage-independent Tier 3 siren pursuits for hit-and-runs, moving/parked player-car rams (works even when the player car takes zero body damage), and on-foot ped strikes with tightened directional fault, LOS, speed, and incapacitated checks so player-at-fault rams never falsely chase innocent NPCs. Integrated with InnocentBystander & good_samaritans via vise.events (with cop false-aggro defusal on clean defending players, real-time incident/hostile expiry, & Pause/Photo Mode gating), hardened against dead/crashed peds & vehicles, preserves active player-pursuit tasks/sirens, strictly sight/hearing-gated, and 100% off during missions/cutscenes.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/fair_cops.luau",
           "install_rel": "bin/scripts/fair_cops.luau",
-          "sha256": "332d9191739fe86b6cb27a847440918183dcbd91076401fb5d138606a3f85a79",
-          "size_bytes": 85774,
+          "sha256": "df6fe4c43f1898efcde41eb57282465d7f3cefd65c3f6fbd748d9bb2a21c0fe2",
+          "size_bytes": 109091,
           "preserve_if_exists": false
         }
       ]
@@ -595,17 +597,17 @@
       "category": "World Immersion",
       "name": "Auto Re-Equip Jacket After Body Armor",
       "type": "asi",
-      "version": "1.4.0",
+      "version": "1.4.2",
       "source": "src/auto_jacket/AutoJacket.cpp",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Automatically re-equips your exact jacket, vest, or gilet (mesh, color/palette, and open/closed state) once body armor breaks, depletes past its 3s strip timer, or is unequipped, using per-character Jason/Lucia isolation, binary-verified HUD screen visibility + dynamic GetSlotConflictMeta outerwear detection, core-clothing fingerprint + PERSCHAR validation, and bounded cutscene/ragdoll/swimming deferral without mutating saved outfits or conflicting with Modmee/ExtendedShops; zero inline hooks, zero DX12 hooks, and zero hot-path frame hitches.",
+      "summary": "Automatically re-equips your exact jacket, vest, or gilet (mesh, color/palette, and open/closed state) once body armor breaks, depletes past its 3s strip timer, or is unequipped, using per-character Jason/Lucia isolation, binary-verified HUD screen visibility + dynamic GetSlotConflictMeta outerwear detection, core-clothing fingerprint + PERSCHAR validation, 500 ms post-loading settle gate, and bounded cutscene/ragdoll/swimming deferral without mutating saved outfits or conflicting with Modmee/ExtendedShops; zero inline hooks, zero DX12 hooks, and zero hot-path frame hitches.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/AutoJacket.asi",
           "install_rel": "bin/plugins/AutoJacket.asi",
-          "sha256": "cf14e3793b187e17efaa075f76efd17bce87deafe67305b98235db05b1fbafa6",
+          "sha256": "bc52abf011c0f3b6d1c4546c5c120966543e62181aa5d2e4ca74f1c599b1e074",
           "size_bytes": 222208,
           "preserve_if_exists": false
         },
@@ -624,17 +626,17 @@
       "category": "World Immersion",
       "name": "Calm Ambient Drivers",
       "type": "luau",
-      "version": "1.2.0",
+      "version": "1.3.1",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Reduces ambient civilian driver road rage, reckless swerving, and bump/horn escalation so traffic behaves more realistically without touching cops, law vehicles, missions (explicit story-mission gating), hostile/gang peds, dead/arrested states, or active combat, with clean ped/resource cleanup.",
+      "summary": "Reduces ambient civilian driver road rage, reckless swerving, and bump/horn escalation so traffic behaves more realistically without touching cops, law vehicles, missions (explicit story-mission gating), hostile/gang peds, dead/arrested states, or active combat, using binary-verified 1.0.2.1 ambient population thresholds (<=6), prime-staggered scan cadence, and scanning past empty parked cars to reliably calm moving traffic with clean ped/resource cleanup.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/calm_drivers.luau",
           "install_rel": "bin/scripts/calm_drivers.luau",
-          "sha256": "158f15a9a758ca9d39a4c74476511fe97e9566c785e579f6fd35f4104b2c732f",
-          "size_bytes": 19435,
+          "sha256": "774c995a6ff60459eea1008ab8e76d334d290d52e2830565afd387a8fd5a041e",
+          "size_bytes": 20082,
           "preserve_if_exists": false
         }
       ]

@@ -33,7 +33,7 @@ local ZERO_HANDLE = string.rep("\0", 16)
 -- ============================================================================
 -- Configuration (tune any knob below; zero new hotkeys)
 -- ============================================================================
-local SCAN_INTERVAL_SEC = 0.28
+local SCAN_INTERVAL_SEC = 0.29
 local SCAN_RADIUS_M = 5.0
 local PROMPT_RANGE_M = 2.25
 local PARTNER_MAX_APPROACH_DIST_M = 12.0
@@ -42,6 +42,7 @@ local PARTNER_NEARBY_SEAT_MAX_DIST_M = 3.50
 local OCCUPIED_SEAT_RADIUS_M = 0.72
 local MIN_UPRIGHT_VALUE = 0.85
 local SIT_EXIT_GRACE_SEC = 0.55
+local SCENARIO_LOST_TIMEOUT_SEC = 1.50
 local MAX_APPROACH_SPEED_MPS = 4.25
 local MAX_SCAN_ITEMS = 96
 local ERROR_LOG_COOLDOWN_SEC = 10.0
@@ -545,12 +546,14 @@ local partner_seat_candidate: SeatSlot? = nil
 local seated = false
 local active_seat: SeatSlot? = nil
 local sit_started_sec = 0.0
+local scenario_lost_sec = 0.0
 local prev_health: number? = nil
 local prev_damaged_by_ped = false
 local partner_seated_ped: string? = nil
 
 local prompt_handle: any = nil
 local prompt_was_active = false
+local prompt_cooldown_rem = 0.0
 
 local st_buf_hit = buffer.create(4)
 local st_buf_end = buffer.create(16)
@@ -773,6 +776,7 @@ local function stop_seating(reason: string?, allow_natives: boolean)
 	local prev_partner = partner_seated_ped
 	seated = false
 	active_seat = nil
+	scenario_lost_sec = 0.0
 	partner_seated_ped = nil
 	prev_health = nil
 	prev_damaged_by_ped = false
@@ -1236,6 +1240,7 @@ local function start_seating(seat: SeatSlot, ped: string)
 	seated = true
 	active_seat = seat
 	sit_started_sec = elapsed_sec
+	scenario_lost_sec = 0.0
 	-- Latch baseline damage/health without wiping engine DamageHistory.
 	local ok_hp, hp = safe_call("ENTITY::GET_ENTITY_HEALTH", "h->i32", ped)
 	prev_health = if ok_hp and is_finite_number(hp) then math.floor(hp :: number) else nil
@@ -1263,6 +1268,7 @@ local function register_prompt_once()
 			return seated or current_seat ~= nil
 		end,
 		on_press = function()
+			prompt_cooldown_rem = 0.45
 			if seated then
 				stop_seating("prompt_stand", true)
 				return
@@ -1276,7 +1282,7 @@ end
 
 local function tick_prompt_hub(step_dt: number)
 	local want_prompt = seated or current_seat ~= nil
-	if want_prompt or prompt_was_active or prompt_handle ~= nil then
+	if want_prompt or prompt_was_active or prompt_cooldown_rem > 0.0 then
 		if want_prompt then
 			register_prompt_once()
 		end
@@ -1300,6 +1306,9 @@ local function tick_prompt_hub(step_dt: number)
 			PromptHub.tick(step_dt)
 		end
 		prompt_was_active = want_prompt
+		if prompt_cooldown_rem > 0.0 then
+			prompt_cooldown_rem = math.max(0.0, prompt_cooldown_rem - step_dt)
+		end
 	end
 end
 
@@ -1318,12 +1327,18 @@ local function tick(dt: number)
 	local ok_load, loading = safe_call("DLC::GET_IS_LOADING_SCREEN_ACTIVE", "->b")
 	if not ok_load or loading == true then
 		reset_state("loading", false)
-		tick_prompt_hub(step_dt)
+		-- Skip all PromptHub natives during loading; leaving prompt_was_active intact
+		-- ensures one clean PromptHub teardown on the first post-loading gameplay tick.
 		return
 	end
 
 	-- Pause Menu / Photo Mode gate: freeze elapsed_sec and skip seat scan & PromptHub tick while paused.
 	if is_game_paused() then
+		if prompt_was_active and prompt_handle ~= nil then
+			prompt_handle:set_enabled(false)
+			PromptHub.tick(0.0)
+			prompt_was_active = false
+		end
 		return
 	end
 
@@ -1490,16 +1505,20 @@ local function tick(dt: number)
 			local ok_ac, act_sc = safe_call("TASK::IS_PED_ACTIVE_IN_SCENARIO", "h,b->b", ped, true)
 			local ok_tk, has_tk = safe_call("TASK::PED_HAS_USE_SCENARIO_TASK", "h->b", ped)
 			if ok_sc and using_sc == false and (not ok_ac or act_sc == false) and (not ok_tk or has_tk == false) then
+				scenario_lost_sec += step_dt
 				local s = active_seat :: SeatSlot
+				local moved = 0.0
 				local ok_c, px, py, _ = safe_call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", ped, true)
 				if ok_c and is_finite_number(px) and is_finite_number(py) then
-					local moved = math.sqrt(((px :: number) - s.x) ^ 2 + ((py :: number) - s.y) ^ 2)
-					if moved > 1.80 then
-						stop_seating("scenario_ended", true)
-						tick_prompt_hub(step_dt)
-						return
-					end
+					moved = math.sqrt(((px :: number) - s.x) ^ 2 + ((py :: number) - s.y) ^ 2)
 				end
+				if moved > 1.80 or scenario_lost_sec >= SCENARIO_LOST_TIMEOUT_SEC then
+					stop_seating("scenario_ended", true)
+					tick_prompt_hub(step_dt)
+					return
+				end
+			else
+				scenario_lost_sec = 0.0
 			end
 		end
 
@@ -1551,12 +1570,15 @@ vise.on_unload(function(reason: string?)
 	local allow_natives = reason ~= "shutdown"
 	reset_state(reason or "unload", allow_natives)
 	if prompt_handle ~= nil then
-		pcall(function()
-			PromptHub.unregister("world_seating:action")
-		end)
+		if allow_natives then
+			pcall(function()
+				PromptHub.unregister("world_seating:action")
+			end)
+		end
 		prompt_handle = nil
 	end
 	prompt_was_active = false
+	prompt_cooldown_rem = 0.0
 	log_info("unloaded (" .. tostring(reason or "unknown") .. ")")
 end)
 

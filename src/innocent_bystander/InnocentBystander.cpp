@@ -46,16 +46,21 @@
 namespace {
 
 using innocent_bystander::ActiveGameplayClock;
+using innocent_bystander::AtomicEntityWindow;
 using innocent_bystander::CrimeDecision;
 using innocent_bystander::PolicyConfigSnapshot;
 using innocent_bystander::PolicyState;
 using innocent_bystander::should_treat_target_as_weapon_aim;
+using innocent_bystander::should_taint_ped_vehicle_vandalism;
+using innocent_bystander::is_onfoot_reciprocal_vehicle_collision;
+using innocent_bystander::compute_vehicle_damage_window_ms;
+using innocent_bystander::is_npc_at_fault_in_vehicle_collision;
 using innocent_bystander::kAttackerRingSize;
 using innocent_bystander::kThreatRingSize;
 using innocent_bystander::kProvokedRingSize;
 
 constexpr const char* kPluginName    = "InnocentBystander";
-constexpr const char* kPluginVersion = "1.7.0";
+constexpr const char* kPluginVersion = "1.8.2";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 // Verified GTA VI 1.0.2.1 (game_scarlett_master.exe) PE identity.
@@ -101,11 +106,24 @@ constexpr int32_t  kEntityTypePed          = 1;
 constexpr int32_t  kEntityTypeVehicle      = 2;
 constexpr int32_t  kArmedLethalMask        = 6;           // firearm (4) | projectile (2)
 constexpr int32_t  kArmedAnyMask           = 7;           // melee (1) | projectile (2) | firearm (4)
-constexpr uint64_t kThreatScanIntervalMs   = 125u;        // ~8 Hz bounded scan (<0.15 ms/tick)
-constexpr size_t   kMaxScannedPeds         = 32u;
-constexpr size_t   kMaxScannedVehicles     = 32u;
+constexpr uint64_t kActiveTickIntervalMs      = 16u;         // ~60 Hz active gameplay observer cadence
+constexpr uint64_t kLoadingTickIntervalMs     = 50u;         // 20 Hz polling while loading/settling
+constexpr uint64_t kPostLoadingSettleMs       = 500u;        // stay off Story Mode load-handoff frame & fade-in
+constexpr uint64_t kThreatScanIntervalMs      = 125u;        // ~8 Hz nominal target cadence
+constexpr uint64_t kThreatScanStepIntervalMs  = 16u;         // micro-batched 6-stage state machine (<= ~85 natives/tick, <0.25 ms)
+constexpr uint64_t kInitialScanStaggerMs      = 500u;        // stagger initial scan past Story Mode handoff frame
+constexpr size_t   kMaxScannedPeds            = 32u;
+constexpr size_t   kMaxRawScannedPeds         = 64u;
+constexpr size_t   kPedCollectBatchSize       = 12u;         // <= 12 raw peds/tick (~84 natives max)
+constexpr size_t   kPedPassBatchSize          = 12u;         // <= 12 peds/tick in Pass 1 & Pass 2 (~60 natives max)
+constexpr size_t   kMaxScannedVehicles        = 32u;
+constexpr size_t   kMaxRawScannedVehicles     = 160u;
+constexpr size_t   kMaxCheckedParkedVehicles  = 96u;
+constexpr size_t   kVehScanBatchSize          = 16u;         // <= 16 raw vehicles/tick (~80 natives max)
 constexpr int32_t  kEntityDamageRecentMs   = 2000;        // read-only DamageHistory recency window (ms)
 constexpr int32_t  kScanDamageRecentMs     = 3000;        // strictly < threat/attacker windows (12s/15s)
+constexpr uint64_t kRecentRagdollGraceMs   = static_cast<uint64_t>(kScanDamageRecentMs) + 750u; // covers full DamageHistory window after standing up from a vehicle/impact ragdoll
+constexpr uint64_t kVehMotionPeakTtlMs     = 2500u;       // rolling pre-impact speed & approach window
 constexpr float    kVehVandalSpeedMinMps   = 2.0f;        // ~7 km/h: separates active ramming from stationary rear-ends
 
 // Exact prologue bytes verified against 1.0.2.1 game_scarlett_master.exe.
@@ -131,6 +149,7 @@ constexpr std::array<uint8_t, 16> kSigResolveEntityHandle = {
 
 // Verified 1.0.2.1 native hashes (profiles/natives.1.0.2.1.json).
 constexpr uint64_t kNatIsLoadingScreenActive    = 0x6F9A64F38E2B40A7ull; // DLC::GET_IS_LOADING_SCREEN_ACTIVE ()->b
+constexpr uint64_t kNatIsInitLoadingActive      = 0x24BA3073F323F757ull; // DLC::GET_IS_INITIAL_LOADING_SCREEN_ACTIVE ()->b
 constexpr uint64_t kNatIsPlayerSwitchInProgress = 0xAD6886E212DF34E0ull; // STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS ()->b
 constexpr uint64_t kNatGetPlayerIndex           = 0x26A8372BB81C7A4Full; // PLAYER::GET_PLAYER_INDEX ()->i32
 constexpr uint64_t kNatIsPlayerPlaying          = 0x93551A734004CA67ull; // PLAYER::IS_PLAYER_PLAYING (i32)->b
@@ -144,6 +163,8 @@ constexpr uint64_t kNatIsEntityAPed             = 0xD225B15A307E896Eull; // ENTI
 constexpr uint64_t kNatIsEntityAVehicle         = 0xA03313B33C26950Bull; // ENTITY::IS_ENTITY_A_VEHICLE (h)->b
 constexpr uint64_t kNatGetEntityHealth          = 0x158C3F087DC97878ull; // ENTITY::GET_ENTITY_HEALTH (h)->i32
 constexpr uint64_t kNatGetEntityCoords          = 0x6C660BB25792A0F9ull; // ENTITY::GET_ENTITY_COORDS (h,b)->v3
+constexpr uint64_t kNatGetEntityVelocity        = 0x27306B56B7FA2D4Eull; // ENTITY::GET_ENTITY_VELOCITY (h,i32)->v3 (-1=whole entity)
+constexpr uint64_t kNatGetEntityForwardVector   = 0xA44F6468DBED263Full; // ENTITY::GET_ENTITY_FORWARD_VECTOR (h)->v3
 constexpr uint64_t kNatGetEntityAllInVolume     = 0xD0BFF476779E8E5Eull; // ENTITY::_GET_ENTITY_ALL_IN_VOLUME (i32,i32,i32)->i32
 constexpr uint64_t kNatGetMostRecentDamager     = 0xE956E86716429496ull; // ENTITY::_GET_ENTITY_MOST_RECENT_DAMAGER (h)->h
 constexpr uint64_t kNatHasBeenDamagedRecently   = 0xA82B4234B92EEF97ull; // ENTITY::_HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY_RECENTLY (h,h,i32 timeWindowMs,f32 minDamageFraction)->b (0x04BCECD0->0x018E02C0)
@@ -151,6 +172,7 @@ constexpr uint64_t kNatIsPedAPlayer             = 0x73934974EDACB3CBull; // PED:
 constexpr uint64_t kNatIsPedHuman               = 0x566D8862467FF9E2ull; // PED::IS_PED_HUMAN (h)->b
 constexpr uint64_t kNatIsPedACop                = 0xCC532654BF7AE433ull; // PED::_IS_PED_A_COP (h)->b
 constexpr uint64_t kNatIsPedDeadOrDying         = 0x7736AFC7CCE82124ull; // PED::IS_PED_DEAD_OR_DYING (h)->b
+constexpr uint64_t kNatIsPedRagdoll             = 0xA7E3A4AAB81B1688ull; // PED::IS_PED_RAGDOLL (h)->b
 constexpr uint64_t kNatIsPedInCombat            = 0x9959D871B7A60E03ull; // PED::IS_PED_IN_COMBAT (h,u64,u64)->b or (h,h)->b
 constexpr uint64_t kNatIsPedAiming              = 0x4A3021953243129Dull; // PED::_IS_PED_AIMING (h)->b
 constexpr uint64_t kNatIsPedTargettingEntity    = 0x85BB783A449A3082ull; // PED::_IS_PED_TARGETTING_ENTITY (h,h,b)->b
@@ -273,8 +295,30 @@ struct TrackedHandleSlot {
     bool               armed_lethal = false;
 };
 
+struct ScannedPed {
+    vise::NativeHandle handle{};
+    uint64_t           key        = 0u;
+    bool               is_cop     = false;
+    bool               is_alive   = false;
+    bool               is_shooter = false;
+};
+
+enum class ThreatScanStage : uint8_t {
+    PedQuery   = 0u,
+    PedCollect = 1u,
+    PedPass1   = 2u,
+    PedPass2   = 3u,
+    VehQuery   = 4u,
+    VehScan    = 5u,
+};
+
 vise::NativeHandle g_tracked_player_ped{};
 vise::NativeHandle g_tracked_player_veh{};
+vise::NativeHandle g_last_player_veh{};
+bool               g_last_player_veh_was_parked = false;
+float              g_last_player_veh_speed      = 0.0f;
+uint64_t           g_veh_entered_ms             = 0u;
+uint64_t           g_last_player_ragdoll_ms     = 0u;
 vise::NativeHandle g_prev_damager_handle{};
 vise::NativeHandle g_prev_veh_damager_handle{};
 uint64_t           g_prev_damager_record_ms     = 0u;
@@ -285,13 +329,46 @@ int32_t            g_scan_volume                = -1;
 int32_t            g_scan_itemset               = 0;
 float              g_scan_volume_radius         = 0.0f;
 uint64_t           g_next_threat_scan_ms        = 0u;
+ThreatScanStage    g_threat_scan_stage          = ThreatScanStage::PedQuery;
+size_t             g_scan_cursor                = 0u;
+size_t             g_scan_itemset_limit         = 0u;
+size_t             g_veh_driven_sampled         = 0u;
+size_t             g_veh_checked_parked         = 0u;
+std::array<ScannedPed, kMaxScannedPeds> g_scanned_peds{};
+size_t             g_scanned_ped_count          = 0u;
 
 std::array<TrackedHandleSlot, kAttackerRingSize> g_unprovoked_aggressors{};
 uint32_t                                         g_unprovoked_next_slot = 0u;
 std::array<TrackedHandleSlot, kProvokedRingSize> g_provoked_handles{};
 uint32_t                                         g_provoked_next_slot   = 0u;
-uint64_t                                         g_last_event_emit_ms   = 0u;
-uint64_t                                         g_last_event_digest    = 0u;
+AtomicEntityWindow<kAttackerRingSize>            g_parked_crash_exempt{};
+
+struct VehicleMotionSample {
+    uint64_t key        = 0u;
+    uint64_t seen_ms    = 0u;
+    float    x          = 0.0f;
+    float    y          = 0.0f;
+    float    fwd_x      = 0.0f;
+    float    fwd_y      = 0.0f;
+    float    speed      = 0.0f;
+    uint64_t peak_ms    = 0u;
+    float    peak_speed = 0.0f;
+    float    peak_x     = 0.0f;
+    float    peak_y     = 0.0f;
+    float    peak_fwd_x = 0.0f;
+    float    peak_fwd_y = 0.0f;
+};
+
+std::array<VehicleMotionSample, kMaxScannedVehicles> g_veh_motion{};
+uint32_t                                             g_veh_motion_next_slot = 0u;
+uint64_t                                             g_last_event_emit_ms      = 0u;
+uint64_t                                             g_last_event_digest       = 0u;
+bool                                                 g_ib_was_enabled_broadcast = false;
+bool                                                 g_was_gameplay_active     = false;
+uint64_t                                             g_last_tick_poll_ms       = 0u;
+bool                                                 g_was_loading             = false;
+bool                                                 g_loading_reset_done      = false;
+uint64_t                                             g_loading_settle_until_ms = 0u;
 
 // Hotkey polling state.
 std::atomic<uint64_t> g_last_key_poll_ms{0u};
@@ -991,6 +1068,54 @@ bool call_native_vec3_h_bool(uint64_t hash, vise::NativeHandle h, bool alive_onl
     return std::isfinite(out.x) && std::isfinite(out.y) && std::isfinite(out.z);
 }
 
+bool call_native_vec3_h(uint64_t hash, vise::NativeHandle h, vise::Vec3& out)
+{
+    vise::NativeCall c{};
+    c.push_handle(h);
+    if (g_host.invoke_native(hash, c) != VISE_OK)
+        return false;
+    out = c.return_vec3();
+    return std::isfinite(out.x) && std::isfinite(out.y) && std::isfinite(out.z);
+}
+
+bool call_native_vec3_h_i32(uint64_t hash, vise::NativeHandle h, int32_t a1, vise::Vec3& out)
+{
+    vise::NativeCall c{};
+    c.push_handle(h);
+    c.push_i32(a1);
+    if (g_host.invoke_native(hash, c) != VISE_OK)
+        return false;
+    out = c.return_vec3();
+    return std::isfinite(out.x) && std::isfinite(out.y) && std::isfinite(out.z);
+}
+
+// Prefer true 2D travel direction from ENTITY::GET_ENTITY_VELOCITY(vh, -1) when moving (>= 0.5 m/s)
+// so reversing vehicles are oriented along actual impact motion; fall back to forward vector at rest.
+bool call_native_veh_motion_dir_2d(vise::NativeHandle vh, float& out_fx, float& out_fy)
+{
+    out_fx = 0.0f;
+    out_fy = 0.0f;
+    vise::Vec3 vel{};
+    if (call_native_vec3_h_i32(kNatGetEntityVelocity, vh, -1, vel)) {
+        const float vlen = std::sqrt(vel.x * vel.x + vel.y * vel.y);
+        if (vlen >= 0.5f) {
+            out_fx = vel.x / vlen;
+            out_fy = vel.y / vlen;
+            return true;
+        }
+    }
+    vise::Vec3 fwd{};
+    if (call_native_vec3_h(kNatGetEntityForwardVector, vh, fwd)) {
+        const float flen = std::sqrt(fwd.x * fwd.x + fwd.y * fwd.y);
+        if (flen > 1e-4f) {
+            out_fx = fwd.x / flen;
+            out_fy = fwd.y / flen;
+            return true;
+        }
+    }
+    return false;
+}
+
 // ---- Transition reset & scan resource hygiene (Rule 4) ----------------------------------------
 
 void destroy_scan_resources(bool allow_natives)
@@ -1013,6 +1138,12 @@ void destroy_scan_resources(bool allow_natives)
     g_scan_itemset       = 0;
     g_scan_volume        = -1;
     g_scan_volume_radius = 0.0f;
+    g_threat_scan_stage  = ThreatScanStage::PedQuery;
+    g_scan_cursor        = 0u;
+    g_scan_itemset_limit = 0u;
+    g_veh_driven_sampled = 0u;
+    g_veh_checked_parked = 0u;
+    g_scanned_ped_count  = 0u;
 }
 
 template <size_t N>
@@ -1088,6 +1219,22 @@ void emit_bystander_state_event(uint64_t now_ms,
     if (!g_has_events.load(std::memory_order_relaxed) || !g_host || g_shutting_down.load(std::memory_order_acquire))
         return;
 
+    // When disabled, emit a single transition event with "enabled":false if we had previously
+    // broadcast an enabled state, then stay completely silent so subscribers (good_samaritans,
+    // CriminalProfileRework) fall back to standalone mode immediately with zero idle heartbeats.
+    if (!pol_cfg.enabled) {
+        if (!g_ib_was_enabled_broadcast)
+            return;
+        g_ib_was_enabled_broadcast = false;
+        static constexpr std::string_view kDisabledJson =
+            "{\"enabled\":false,\"clean_victim\":false,\"hard_offense\":false,\"wanted\":0,\"in_mission\":false,\"aggressors\":[],\"provoked\":[]}";
+        g_last_event_digest  = fnv1a_64(kDisabledJson.data(), kDisabledJson.size());
+        g_last_event_emit_ms = wall_ms;
+        (void)g_host.emit_event("innocent_bystander:state", kDisabledJson,
+                                VISE_EVENT_EMIT_DEFERRED | VISE_EVENT_EMIT_EXCLUDE_SELF);
+        return;
+    }
+
     const bool hard_offense = force_empty ? false : g_PlayerState.has_recent_hard_offense(pol_cfg, now_ms);
     const bool clean_victim = !force_empty &&
                               pol_cfg.enabled &&
@@ -1101,7 +1248,7 @@ void emit_bystander_state_event(uint64_t now_ms,
     {
         const int n = std::snprintf(
             json, sizeof(json),
-            "{\"clean_victim\":%s,\"hard_offense\":%s,\"wanted\":%d,\"in_mission\":%s,\"aggressors\":[",
+            "{\"enabled\":true,\"clean_victim\":%s,\"hard_offense\":%s,\"wanted\":%d,\"in_mission\":%s,\"aggressors\":[",
             clean_victim ? "true" : "false",
             hard_offense ? "true" : "false",
             static_cast<int>(wanted),
@@ -1163,18 +1310,47 @@ void emit_bystander_state_event(uint64_t now_ms,
     if (!changed && !due && !force_empty)
         return;
 
+    g_ib_was_enabled_broadcast = true;
     g_last_event_digest  = digest;
     g_last_event_emit_ms = wall_ms;
     (void)g_host.emit_event("innocent_bystander:state", std::string_view(json, pos),
                             VISE_EVENT_EMIT_DEFERRED | VISE_EVENT_EMIT_EXCLUDE_SELF);
 }
 
+void clear_transient_combat_state()
+{
+    g_PlayerState.clear_transient_combat();
+    g_last_player_ragdoll_ms     = 0u;
+    g_prev_damager_handle        = {};
+    g_prev_veh_damager_handle    = {};
+    g_prev_damager_record_ms     = 0u;
+    g_prev_veh_damager_record_ms = 0u;
+    g_next_threat_scan_ms        = 0u;
+    g_threat_scan_stage          = ThreatScanStage::PedQuery;
+    g_scan_cursor                = 0u;
+    g_scan_itemset_limit         = 0u;
+    g_veh_driven_sampled         = 0u;
+    g_veh_checked_parked         = 0u;
+    g_scanned_ped_count          = 0u;
+    g_unprovoked_aggressors      = {};
+    g_unprovoked_next_slot       = 0u;
+    g_provoked_handles           = {};
+    g_provoked_next_slot         = 0u;
+    g_parked_crash_exempt.clear();
+}
+
 void reset_player_state(bool allow_natives = false)
 {
     g_PlayerState.reset();
+    g_was_gameplay_active        = false;
     destroy_scan_resources(allow_natives);
     g_tracked_player_ped         = {};
     g_tracked_player_veh         = {};
+    g_last_player_veh            = {};
+    g_last_player_veh_was_parked = false;
+    g_last_player_veh_speed      = 0.0f;
+    g_veh_entered_ms             = 0u;
+    g_last_player_ragdoll_ms     = 0u;
     g_prev_damager_handle        = {};
     g_prev_veh_damager_handle    = {};
     g_prev_damager_record_ms     = 0u;
@@ -1182,10 +1358,19 @@ void reset_player_state(bool allow_natives = false)
     g_prev_player_hp             = -1;
     g_prev_veh_hp                = -1;
     g_next_threat_scan_ms        = 0u;
+    g_threat_scan_stage          = ThreatScanStage::PedQuery;
+    g_scan_cursor                = 0u;
+    g_scan_itemset_limit         = 0u;
+    g_veh_driven_sampled         = 0u;
+    g_veh_checked_parked         = 0u;
+    g_scanned_ped_count          = 0u;
     g_unprovoked_aggressors      = {};
     g_unprovoked_next_slot       = 0u;
     g_provoked_handles           = {};
     g_provoked_next_slot         = 0u;
+    g_parked_crash_exempt.clear();
+    g_veh_motion                 = {};
+    g_veh_motion_next_slot       = 0u;
     if (allow_natives && g_has_events.load(std::memory_order_relaxed)) {
         emit_bystander_state_event(g_PlayClock.now_ms(), GetTickCount64(), snapshot_policy_config(), 0, false, false, true);
     } else {
@@ -1194,8 +1379,9 @@ void reset_player_state(bool allow_natives = false)
     }
 }
 
-bool ensure_scan_resources(vise::Vec3 center, float radius)
+bool ensure_scan_resources(vise::Vec3 center, float radius, bool& out_newly_created)
 {
+    out_newly_created = false;
     if (g_scan_volume != -1 && g_scan_volume != 0 && std::fabs(g_scan_volume_radius - radius) > 0.5f) {
         destroy_scan_resources(true);
     }
@@ -1218,6 +1404,7 @@ bool ensure_scan_resources(vise::Vec3 center, float radius)
             if (v != 0 && v != -1) {
                 g_scan_volume = v;
                 g_scan_volume_radius = radius;
+                out_newly_created = true;
             }
         }
     } else {
@@ -1238,12 +1425,14 @@ bool ensure_scan_resources(vise::Vec3 center, float radius)
         int32_t iset = 0;
         if (call_native_i32_bool(kNatCreateItemset, true, iset) && iset != 0 && iset != -1) {
             g_scan_itemset = iset;
+            out_newly_created = true;
         }
     }
 
     if (g_scan_volume == -1 || g_scan_volume == 0 || g_scan_itemset == 0 || g_scan_itemset == -1) {
         // Avoid leaking a half-initialized volume or itemset if only one allocation succeeded.
         destroy_scan_resources(true);
+        out_newly_created = false;
         return false;
     }
     return true;
@@ -1251,9 +1440,500 @@ bool ensure_scan_resources(vise::Vec3 center, float radius)
 
 // ---- Self-defense & Good Samaritan observers (script tick thread only) ------------------------
 
+bool is_ped_alive(vise::NativeHandle h);
 bool is_valid_living_human_npc(vise::NativeHandle h,
                                vise::NativeHandle player_ped,
                                vise::NativeHandle partner_ped);
+
+float dot_toward_2d(float fx, float fy, float dx, float dy) noexcept
+{
+    const float d2 = dx * dx + dy * dy;
+    if (d2 < 0.25f)
+        return 0.0f;
+    const float inv_len = 1.0f / std::sqrt(d2);
+    return (fx * dx + fy * dy) * inv_len;
+}
+
+const VehicleMotionSample* find_veh_motion(uint64_t vkey) noexcept
+{
+    if (vkey == 0u)
+        return nullptr;
+    for (const auto& s : g_veh_motion) {
+        if (s.key == vkey)
+            return &s;
+    }
+    return nullptr;
+}
+
+void update_veh_motion_sample(vise::NativeHandle vh,
+                              uint64_t vkey,
+                              uint64_t now_ms,
+                              bool has_known_speed,
+                              float known_speed)
+{
+    if (!vh.valid() || vkey == 0u || now_ms == 0u)
+        return;
+
+    float spd = known_speed;
+    if (!has_known_speed) {
+        if (!call_native_f32_h(kNatGetEntitySpeed, vh, spd) || !std::isfinite(spd))
+            spd = 0.0f;
+    } else if (!std::isfinite(spd)) {
+        spd = 0.0f;
+    }
+
+    VehicleMotionSample* slot = nullptr;
+    for (auto& s : g_veh_motion) {
+        if (s.key == vkey) {
+            slot = &s;
+            break;
+        }
+    }
+
+    // Stopped / crawling vehicles (< 1.0 m/s) never use cached approach vectors (compute_veh_approach_dot
+    // requires speed >= 2.0 m/s), so skip GET_ENTITY_COORDS + GET_ENTITY_FORWARD_VECTOR and preserve
+    // any fresh rolling peak sample from a pre-braking impact.
+    if (spd < 1.0f) {
+        if (slot) {
+            const bool prev_peak_fresh =
+                (slot->peak_ms != 0u) && (now_ms >= slot->peak_ms) && ((now_ms - slot->peak_ms) <= kVehMotionPeakTtlMs);
+            if (!prev_peak_fresh) {
+                slot->peak_speed = spd;
+                slot->peak_ms    = now_ms;
+            }
+            slot->seen_ms = now_ms;
+            slot->speed   = spd;
+        }
+        return;
+    }
+
+    vise::Vec3 pos{};
+    if (!call_native_vec3_h_bool(kNatGetEntityCoords, vh, true, pos))
+        return;
+    float fx = 0.0f;
+    float fy = 0.0f;
+    call_native_veh_motion_dir_2d(vh, fx, fy);
+
+    if (!slot) {
+        slot = &g_veh_motion[g_veh_motion_next_slot % static_cast<uint32_t>(g_veh_motion.size())];
+        ++g_veh_motion_next_slot;
+        *slot = {};
+        slot->key = vkey;
+    }
+
+    const bool prev_peak_fresh =
+        (slot->peak_ms != 0u) && (now_ms >= slot->peak_ms) && ((now_ms - slot->peak_ms) <= kVehMotionPeakTtlMs);
+    if (!prev_peak_fresh || spd >= slot->peak_speed) {
+        slot->peak_speed = spd;
+        slot->peak_ms    = now_ms;
+        slot->peak_x     = pos.x;
+        slot->peak_y     = pos.y;
+        slot->peak_fwd_x = fx;
+        slot->peak_fwd_y = fy;
+    }
+    slot->seen_ms = now_ms;
+    slot->x       = pos.x;
+    slot->y       = pos.y;
+    slot->fwd_x   = fx;
+    slot->fwd_y   = fy;
+    slot->speed   = spd;
+}
+
+float compute_veh_peak_speed(const VehicleMotionSample* s, float cur_speed, uint64_t now_ms) noexcept
+{
+    float best = std::isfinite(cur_speed) ? cur_speed : 0.0f;
+    if (s && s->peak_ms != 0u && now_ms >= s->peak_ms && (now_ms - s->peak_ms) <= kVehMotionPeakTtlMs) {
+        if (s->peak_speed > best)
+            best = s->peak_speed;
+    }
+    return best;
+}
+
+float compute_veh_approach_dot(const VehicleMotionSample* s,
+                               float cur_x,
+                               float cur_y,
+                               float cur_fx,
+                               float cur_fy,
+                               float target_x,
+                               float target_y,
+                               uint64_t now_ms) noexcept
+{
+    float best = dot_toward_2d(cur_fx, cur_fy, target_x - cur_x, target_y - cur_y);
+    if (s) {
+        if (s->seen_ms != 0u && now_ms >= s->seen_ms && (now_ms - s->seen_ms) <= kVehMotionPeakTtlMs && s->speed >= 2.0f) {
+            const float d_prev = dot_toward_2d(s->fwd_x, s->fwd_y, target_x - s->x, target_y - s->y);
+            if (d_prev > best)
+                best = d_prev;
+        }
+        if (s->peak_ms != 0u && now_ms >= s->peak_ms && (now_ms - s->peak_ms) <= kVehMotionPeakTtlMs && s->peak_speed >= 2.0f) {
+            const float d_peak = dot_toward_2d(s->peak_fwd_x, s->peak_fwd_y, target_x - s->peak_x, target_y - s->peak_y);
+            if (d_peak > best)
+                best = d_peak;
+        }
+    }
+    return best;
+}
+
+bool get_ped_other_vehicle(vise::NativeHandle ped_h,
+                           vise::NativeHandle player_veh,
+                           bool veh_valid,
+                           vise::NativeHandle& out_veh)
+{
+    out_veh = {};
+    vise::NativeCall veh_chk{};
+    veh_chk.push_handle(ped_h);
+    veh_chk.push_bool(false);
+    veh_chk.push_bool(false);
+    veh_chk.push_bool(false);
+    const bool in_veh =
+        (g_host.invoke_native(kNatIsPedInAnyVehicle, veh_chk) == VISE_OK) && veh_chk.return_bool();
+    if (!in_veh)
+        return false;
+    vise::NativeHandle v{};
+    if (!call_native_handle_h_bool(kNatGetVehiclePedIsUsing, ped_h, false, v) || !v.valid())
+        return false;
+    if (veh_valid && v == player_veh)
+        return false;
+    bool exists = false;
+    if (!call_native_bool_h(kNatDoesEntityExist, v, exists) || !exists)
+        return false;
+    out_veh = v;
+    return true;
+}
+
+bool is_player_weapon_offense_recent(vise::NativeHandle player_ped, uint64_t now_ms)
+{
+    bool flag = false;
+    if (call_native_bool_h(kNatIsPedShooting, player_ped, flag) && flag)
+        return true;
+    if (call_native_bool_h(kNatIsPedInMeleeCombat, player_ped, flag) && flag)
+        return true;
+    if (call_native_bool_h_i32_i32(kNatIsPedPerformingMeleeAct, player_ped, -1, 0, flag) && flag)
+        return true;
+    const uint64_t last_combat_ms = g_PlayerState.last_combat_action_ms.load(std::memory_order_acquire);
+    return (last_combat_ms != 0u) && (now_ms >= last_combat_ms) &&
+           ((now_ms - last_combat_ms) <= static_cast<uint64_t>(kScanDamageRecentMs));
+}
+
+void resolve_vehicle_actual_driver(vise::NativeHandle npc_veh,
+                                   vise::NativeHandle player_ped,
+                                   ResolveEntityHandleFn resolve_entity,
+                                   vise::NativeHandle& out_drv,
+                                   uint64_t& out_drv_key)
+{
+    out_drv     = {};
+    out_drv_key = 0u;
+    if (!npc_veh.valid() || !resolve_entity)
+        return;
+    vise::NativeHandle d{};
+    if (call_native_handle_h(kNatGetDriverOfVehicle, npc_veh, d) && d.valid() && d != player_ped) {
+        bool d_exists = false;
+        if (call_native_bool_h(kNatDoesEntityExist, d, d_exists) && d_exists) {
+            out_drv     = d;
+            out_drv_key = reinterpret_cast<uint64_t>(resolve_entity(&d));
+        }
+    }
+}
+
+bool has_unoccupied_parked_player_veh_collision(vise::NativeHandle npc_veh,
+                                                vise::NativeHandle npc_ped,
+                                                vise::NativeHandle actual_drv,
+                                                vise::NativeHandle player_ped,
+                                                bool& out_direct_attr)
+{
+    out_direct_attr = false;
+    if (!g_last_player_veh.valid() || !g_last_player_veh_was_parked ||
+        (npc_veh.valid() && g_last_player_veh == npc_veh)) {
+        return false;
+    }
+
+    bool exists = false;
+    bool is_veh = false;
+    if (!call_native_bool_h(kNatDoesEntityExist, g_last_player_veh, exists) || !exists ||
+        !call_native_bool_h(kNatIsEntityAVehicle, g_last_player_veh, is_veh) || !is_veh) {
+        g_last_player_veh            = {};
+        g_last_player_veh_was_parked = false;
+        g_last_player_veh_speed      = 0.0f;
+        return false;
+    }
+
+    vise::NativeHandle lpv_drv{};
+    if (call_native_handle_h(kNatGetDriverOfVehicle, g_last_player_veh, lpv_drv) && lpv_drv.valid()) {
+        bool drv_exists = false;
+        if (call_native_bool_h(kNatDoesEntityExist, lpv_drv, drv_exists) && drv_exists && is_ped_alive(lpv_drv)) {
+            return false;
+        }
+    }
+
+    auto damaged_by = [&](vise::NativeHandle victim, vise::NativeHandle attacker) -> bool {
+        if (!victim.valid() || !attacker.valid() || victim == attacker)
+            return false;
+        bool hit = false;
+        return call_native_bool_h_h_i32_f32(kNatHasBeenDamagedRecently, victim, attacker,
+                                            kScanDamageRecentMs, 0.0f, hit) &&
+               hit;
+    };
+
+    if ((npc_veh.valid() && damaged_by(g_last_player_veh, npc_veh)) ||
+        (actual_drv.valid() && actual_drv != player_ped && damaged_by(g_last_player_veh, actual_drv)) ||
+        (npc_veh.valid() && damaged_by(npc_veh, g_last_player_veh)) ||
+        (npc_ped.valid() && npc_ped != player_ped && damaged_by(npc_ped, g_last_player_veh)) ||
+        (actual_drv.valid() && actual_drv != npc_ped && actual_drv != player_ped &&
+         damaged_by(actual_drv, g_last_player_veh))) {
+        out_direct_attr = true;
+        return true;
+    }
+
+    if (!npc_veh.valid())
+        return false;
+
+    vise::Vec3 lpv_pos{}, nv_pos{};
+    if (!call_native_vec3_h_bool(kNatGetEntityCoords, g_last_player_veh, true, lpv_pos) ||
+        !call_native_vec3_h_bool(kNatGetEntityCoords, npc_veh, true, nv_pos)) {
+        return false;
+    }
+    const float dx = lpv_pos.x - nv_pos.x;
+    const float dy = lpv_pos.y - nv_pos.y;
+    if ((dx * dx + dy * dy) > (12.0f * 12.0f))
+        return false;
+
+    bool lpv_col = false;
+    bool nv_col  = false;
+    call_native_bool_h(kNatHasEntityCollided, g_last_player_veh, lpv_col);
+    if (!lpv_col) {
+        call_native_bool_h(kNatHasEntityCollided, npc_veh, nv_col);
+    }
+    return lpv_col || nv_col;
+}
+
+bool check_onfoot_npc_vehicle_collision(vise::NativeHandle npc_veh,
+                                        uint64_t npc_vkey,
+                                        vise::NativeHandle npc_ped,
+                                        uint64_t npc_ped_key,
+                                        vise::NativeHandle actual_drv,
+                                        uint64_t actual_drv_key,
+                                        vise::NativeHandle player_ped,
+                                        vise::NativeHandle partner_ped,
+                                        uint64_t now_ms,
+                                        const PolicyConfigSnapshot& pol_cfg,
+                                        bool player_recent_combat_action)
+{
+    if (!npc_veh.valid() || player_recent_combat_action)
+        return false;
+
+    bool npc_hit_player = false;
+    bool hit_chk = false;
+    if (call_native_bool_h_h_i32_f32(kNatHasBeenDamagedRecently, player_ped, npc_veh,
+                                     kScanDamageRecentMs, 0.0f, hit_chk) &&
+        hit_chk) {
+        npc_hit_player = true;
+    } else if (actual_drv.valid() && actual_drv != player_ped &&
+               call_native_bool_h_h_i32_f32(kNatHasBeenDamagedRecently, player_ped, actual_drv,
+                                            kScanDamageRecentMs, 0.0f, hit_chk) &&
+               hit_chk) {
+        npc_hit_player = true;
+    } else if (npc_ped.valid() && npc_ped != actual_drv && npc_ped != player_ped &&
+               call_native_bool_h_h_i32_f32(kNatHasBeenDamagedRecently, player_ped, npc_ped,
+                                            kScanDamageRecentMs, 0.0f, hit_chk) &&
+               hit_chk) {
+        npc_hit_player = true;
+    }
+
+    bool direct_parked_attr = false;
+    const bool hit_parked_pveh =
+        !npc_hit_player &&
+        has_unoccupied_parked_player_veh_collision(npc_veh, npc_ped, actual_drv, player_ped, direct_parked_attr);
+
+    float npc_peak = 0.0f;
+    if (hit_parked_pveh && !direct_parked_attr) {
+        float npc_cur_spd = 0.0f;
+        if (!call_native_f32_h(kNatGetEntitySpeed, npc_veh, npc_cur_spd) || !std::isfinite(npc_cur_spd))
+            npc_cur_spd = 0.0f;
+        npc_peak = compute_veh_peak_speed(find_veh_motion(npc_vkey), npc_cur_spd, now_ms);
+    }
+
+    const bool res = is_onfoot_reciprocal_vehicle_collision(
+        false, player_recent_combat_action, true, npc_hit_player,
+        hit_parked_pveh, direct_parked_attr, npc_peak, kVehVandalSpeedMinMps);
+
+    if (g_cfg.debug_log.load(std::memory_order_relaxed)) {
+        log_line(VISE_LOG_DEBUG, false,
+                 "onfoot_veh: res=%d hit_pl=%d hit_pk=%d dir_pk=%d combat=%d n_pk=%.1f",
+                 res ? 1 : 0, npc_hit_player ? 1 : 0, hit_parked_pveh ? 1 : 0,
+                 direct_parked_attr ? 1 : 0, player_recent_combat_action ? 1 : 0,
+                 static_cast<double>(npc_peak));
+    }
+    if (!res)
+        return false;
+
+    if (npc_hit_player) {
+        if (pol_cfg.allow_self_defense) {
+            bool drv_is_cop = false;
+            if (actual_drv.valid()) {
+                call_native_bool_h(kNatIsPedACop, actual_drv, drv_is_cop);
+            }
+            const bool drv_provoked =
+                (actual_drv_key != 0u) && g_PlayerState.is_player_provoked(pol_cfg, actual_drv_key, now_ms);
+            if (!drv_is_cop && !drv_provoked) {
+                if (npc_vkey != 0u) {
+                    g_PlayerState.attackers.record(npc_vkey, now_ms);
+                }
+                if (actual_drv_key != 0u) {
+                    g_PlayerState.attackers.record(actual_drv_key, now_ms);
+                    if (!g_PlayerState.has_recent_hard_offense(pol_cfg, now_ms) &&
+                        actual_drv.valid() && is_valid_living_human_npc(actual_drv, player_ped, partner_ped)) {
+                        bool armed_lethal = false;
+                        call_native_bool_h_i32(kNatIsPedArmed, actual_drv, kArmedLethalMask, armed_lethal);
+                        record_handle_slot(g_unprovoked_aggressors, g_unprovoked_next_slot,
+                                           actual_drv, actual_drv_key, now_ms, armed_lethal);
+                    }
+                }
+            }
+        }
+    } else {
+        if (npc_vkey != 0u)
+            g_parked_crash_exempt.record(npc_vkey, now_ms);
+        if (actual_drv_key != 0u)
+            g_parked_crash_exempt.record(actual_drv_key, now_ms);
+        if (npc_ped_key != 0u && npc_ped_key != actual_drv_key)
+            g_parked_crash_exempt.record(npc_ped_key, now_ms);
+    }
+    return true;
+}
+
+void record_hard_offense_logged(uint64_t now_ms, const char* reason) noexcept
+{
+    g_PlayerState.record_hard_offense(now_ms);
+    if (g_cfg.debug_log.load(std::memory_order_relaxed)) {
+        log_line(VISE_LOG_DEBUG, false, "hard_offense recorded (reason=%s play_ms=%llu)",
+                 reason ? reason : "unknown", static_cast<unsigned long long>(now_ms));
+    }
+}
+
+// Evaluates symmetric vehicle-vs-vehicle collision fault when player is inside player_veh and
+// collides with npc_veh. Returns true ONLY when the NPC car mutually hit player_veh/player_ped
+// (or made close-range physical vehicle contact under asymmetric ToughCar damage timing) and was
+// at fault (stationary/slow player car OR faster approaching NPC car with no player weapon offense),
+// recording npc_veh + non-cop unprovoked driver as attackers so InnocentBystander never falsely
+// taints 45s hard_offense / 30s player_provoked.
+bool check_mutual_vehicle_collision_npc_fault(vise::NativeHandle npc_veh,
+                                              uint64_t npc_vkey,
+                                              vise::NativeHandle drv,
+                                              uint64_t drv_key,
+                                              vise::NativeHandle player_veh,
+                                              uint64_t player_vkey,
+                                              vise::NativeHandle player_ped,
+                                              vise::NativeHandle partner_ped,
+                                              float player_veh_speed,
+                                              uint64_t now_ms,
+                                              const PolicyConfigSnapshot& pol_cfg,
+                                              bool player_recent_weapon_offense,
+                                              bool attributed_to_player_veh,
+                                              bool& out_mutual_hit)
+{
+    out_mutual_hit = false;
+    if (!npc_veh.valid() || !player_veh.valid() || npc_veh == player_veh)
+        return false;
+
+    bool hit_pveh = false;
+    if (call_native_bool_h_h_i32_f32(kNatHasBeenDamagedRecently, player_veh, npc_veh,
+                                     kScanDamageRecentMs, 0.0f, hit_pveh) &&
+        hit_pveh) {
+        out_mutual_hit = true;
+    } else if (drv.valid() &&
+               call_native_bool_h_h_i32_f32(kNatHasBeenDamagedRecently, player_veh, drv,
+                                            kScanDamageRecentMs, 0.0f, hit_pveh) &&
+               hit_pveh) {
+        out_mutual_hit = true;
+    } else if (call_native_bool_h_h_i32_f32(kNatHasBeenDamagedRecently, player_ped, npc_veh,
+                                            kScanDamageRecentMs, 0.0f, hit_pveh) &&
+               hit_pveh) {
+        out_mutual_hit = true;
+    } else if (drv.valid() &&
+               call_native_bool_h_h_i32_f32(kNatHasBeenDamagedRecently, player_ped, drv,
+                                            kScanDamageRecentMs, 0.0f, hit_pveh) &&
+               hit_pveh) {
+        out_mutual_hit = true;
+    }
+
+    vise::Vec3 p_pos{}, n_pos{};
+    if (!call_native_vec3_h_bool(kNatGetEntityCoords, player_veh, true, p_pos) ||
+        !call_native_vec3_h_bool(kNatGetEntityCoords, npc_veh, true, n_pos)) {
+        return false;
+    }
+
+    bool physical_veh_contact = false;
+    if (!out_mutual_hit) {
+        const float dx = p_pos.x - n_pos.x;
+        const float dy = p_pos.y - n_pos.y;
+        const float dist2d_sq = dx * dx + dy * dy;
+        if (dist2d_sq <= (12.0f * 12.0f)) {
+            bool p_col = false;
+            bool n_col = false;
+            call_native_bool_h(kNatHasEntityCollided, player_veh, p_col);
+            if (!p_col) {
+                call_native_bool_h(kNatHasEntityCollided, npc_veh, n_col);
+            }
+            physical_veh_contact = attributed_to_player_veh || p_col || n_col;
+        }
+        if (!physical_veh_contact)
+            return false;
+    }
+
+    float p_fx = 0.0f, p_fy = 0.0f, n_fx = 0.0f, n_fy = 0.0f;
+    call_native_veh_motion_dir_2d(player_veh, p_fx, p_fy);
+    call_native_veh_motion_dir_2d(npc_veh, n_fx, n_fy);
+    float npc_cur_spd = 0.0f;
+    if (!call_native_f32_h(kNatGetEntitySpeed, npc_veh, npc_cur_spd) || !std::isfinite(npc_cur_spd))
+        npc_cur_spd = 0.0f;
+
+    const VehicleMotionSample* p_samp = find_veh_motion(player_vkey);
+    const VehicleMotionSample* n_samp = find_veh_motion(npc_vkey);
+    const float p_peak   = compute_veh_peak_speed(p_samp, player_veh_speed, now_ms);
+    const float npc_peak = compute_veh_peak_speed(n_samp, npc_cur_spd, now_ms);
+    const float p_dot    = compute_veh_approach_dot(p_samp, p_pos.x, p_pos.y, p_fx, p_fy, n_pos.x, n_pos.y, now_ms);
+    const float npc_dot  = compute_veh_approach_dot(n_samp, n_pos.x, n_pos.y, n_fx, n_fy, p_pos.x, p_pos.y, now_ms);
+
+    const bool npc_fault = is_npc_at_fault_in_vehicle_collision(
+        out_mutual_hit, player_recent_weapon_offense,
+        p_peak, npc_peak, p_dot, npc_dot, kVehVandalSpeedMinMps, physical_veh_contact);
+    if (g_cfg.debug_log.load(std::memory_order_relaxed)) {
+        log_line(VISE_LOG_DEBUG, false,
+                 "veh_fault: res=%d mut=%d phys=%d pveh_attr=%d weap=%d p_pk=%.1f n_pk=%.1f p_dot=%.2f n_dot=%.2f",
+                 npc_fault ? 1 : 0, out_mutual_hit ? 1 : 0, physical_veh_contact ? 1 : 0,
+                 attributed_to_player_veh ? 1 : 0, player_recent_weapon_offense ? 1 : 0,
+                 static_cast<double>(p_peak), static_cast<double>(npc_peak),
+                 static_cast<double>(p_dot), static_cast<double>(npc_dot));
+    }
+    if (!npc_fault) {
+        return false;
+    }
+
+    if (pol_cfg.allow_self_defense) {
+        bool drv_is_cop = false;
+        if (drv.valid()) {
+            call_native_bool_h(kNatIsPedACop, drv, drv_is_cop);
+        }
+        const bool drv_provoked =
+            (drv_key != 0u) && g_PlayerState.is_player_provoked(pol_cfg, drv_key, now_ms);
+        if (!drv_is_cop && !drv_provoked) {
+            if (npc_vkey != 0u) {
+                g_PlayerState.attackers.record(npc_vkey, now_ms);
+            }
+            if (drv_key != 0u) {
+                g_PlayerState.attackers.record(drv_key, now_ms);
+                if (!g_PlayerState.has_recent_hard_offense(pol_cfg, now_ms) &&
+                    drv.valid() && is_valid_living_human_npc(drv, player_ped, partner_ped)) {
+                    bool armed_lethal = false;
+                    call_native_bool_h_i32(kNatIsPedArmed, drv, kArmedLethalMask, armed_lethal);
+                    record_handle_slot(g_unprovoked_aggressors, g_unprovoked_next_slot,
+                                       drv, drv_key, now_ms, armed_lethal);
+                }
+            }
+        }
+    }
+    return true;
+}
 
 bool is_ped_actively_threatening_player(vise::NativeHandle npc_h,
                                         vise::NativeHandle player_ped,
@@ -1314,9 +1994,14 @@ bool is_ped_actively_threatening_player(vise::NativeHandle npc_h,
 // plus _HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY_RECENTLY. NEVER clears or mutates shared engine DamageHistory
 // so sibling mods (CriminalProfileRework, fair_cops, good_samaritans) always observe intact damage history.
 void observe_entity_damager(vise::NativeHandle target_ent,
+                            bool target_is_player_veh,
                             vise::NativeHandle player_ped,
                             vise::NativeHandle player_veh,
                             bool veh_valid,
+                            bool player_is_driver,
+                            int32_t pveh_dmg_win_ms,
+                            uint64_t player_vkey,
+                            float player_veh_speed,
                             vise::NativeHandle partner_ped,
                             void* player_ptr,
                             uint64_t now_ms,
@@ -1373,22 +2058,104 @@ void observe_entity_damager(vise::NativeHandle target_ent,
                 g_PlayerState.is_active_threat(pol_cfg, npc_key, now_ms);
             if (!already_tracked) {
                 bool player_hit_them = false;
+                bool hit_by_ped = false;
+                bool hit_by_pveh = false;
                 if (call_native_bool_h_h_i32_f32(kNatHasBeenDamagedRecently, npc_h, player_ped,
                                                  kScanDamageRecentMs, 0.0f, player_hit_them) &&
                     player_hit_them) {
-                    g_PlayerState.record_hard_offense(now_ms);
-                    g_PlayerState.player_provoked.record(npc_key, now_ms);
-                    record_handle_slot(g_provoked_handles, g_provoked_next_slot, npc_h, npc_key, now_ms, false);
-                    return false;
+                    hit_by_ped = true;
                 }
-                if (veh_valid &&
+                if (veh_valid && pveh_dmg_win_ms > 0 &&
                     call_native_bool_h_h_i32_f32(kNatHasBeenDamagedRecently, npc_h, player_veh,
-                                                 kScanDamageRecentMs, 0.0f, player_hit_them) &&
+                                                 pveh_dmg_win_ms, 0.0f, player_hit_them) &&
                     player_hit_them) {
-                    g_PlayerState.record_hard_offense(now_ms);
-                    g_PlayerState.player_provoked.record(npc_key, now_ms);
-                    record_handle_slot(g_provoked_handles, g_provoked_next_slot, npc_h, npc_key, now_ms, false);
-                    return false;
+                    hit_by_pveh = true;
+                }
+                vise::NativeHandle npc_veh{};
+                const bool npc_in_other_veh = get_ped_other_vehicle(npc_h, player_veh, veh_valid, npc_veh);
+                bool nv_hit_by_pveh = false;
+                bool nv_hit_by_ped = false;
+                if (npc_in_other_veh && !hit_by_ped && !hit_by_pveh) {
+                    if (veh_valid && pveh_dmg_win_ms > 0) {
+                        bool nv_hit = false;
+                        if (call_native_bool_h_h_i32_f32(kNatHasBeenDamagedRecently, npc_veh, player_veh,
+                                                         pveh_dmg_win_ms, 0.0f, nv_hit) &&
+                            nv_hit) {
+                            nv_hit_by_pveh = true;
+                        }
+                    }
+                    if (!nv_hit_by_pveh) {
+                        bool nv_hit = false;
+                        if (call_native_bool_h_h_i32_f32(kNatHasBeenDamagedRecently, npc_veh, player_ped,
+                                                         kScanDamageRecentMs, 0.0f, nv_hit) &&
+                            nv_hit) {
+                            nv_hit_by_ped = true;
+                        }
+                    }
+                }
+                bool npc_armed_shooting = false;
+                if (target_is_player_veh && npc_in_other_veh && !hit_by_ped && !hit_by_pveh &&
+                    !nv_hit_by_pveh && !nv_hit_by_ped) {
+                    bool shooting = false;
+                    bool armed_lethal = false;
+                    bool in_combat = false;
+                    call_native_bool_h(kNatIsPedShooting, npc_h, shooting);
+                    if (!shooting) {
+                        call_native_bool_h_i32(kNatIsPedArmed, npc_h, kArmedLethalMask, armed_lethal);
+                        if (armed_lethal) {
+                            call_native_bool_h_h(kNatIsPedInCombat, npc_h, player_ped, in_combat);
+                        }
+                    }
+                    npc_armed_shooting = shooting || (armed_lethal && in_combat);
+                }
+                const bool need_veh_fault_check =
+                    hit_by_ped || hit_by_pveh || nv_hit_by_pveh || nv_hit_by_ped ||
+                    (target_is_player_veh && npc_in_other_veh && !npc_armed_shooting);
+                if (need_veh_fault_check) {
+                    bool npc_fault_veh_crash = false;
+                    if (npc_in_other_veh) {
+                        void* nv_ptr = resolve_entity_ptr(&npc_veh);
+                        const uint64_t nv_key = reinterpret_cast<uint64_t>(nv_ptr);
+                        vise::NativeHandle actual_drv{};
+                        uint64_t actual_drv_key = 0u;
+                        resolve_vehicle_actual_driver(npc_veh, player_ped, resolve_entity_ptr, actual_drv, actual_drv_key);
+                        const bool veh_or_drv_already_tracked =
+                            (nv_key != 0u && (g_PlayerState.is_recent_attacker(pol_cfg, nv_key, now_ms) ||
+                                              g_PlayerState.is_active_threat(pol_cfg, nv_key, now_ms))) ||
+                            (actual_drv_key != 0u && (g_PlayerState.is_recent_attacker(pol_cfg, actual_drv_key, now_ms) ||
+                                                      g_PlayerState.is_active_threat(pol_cfg, actual_drv_key, now_ms)));
+                        if (veh_or_drv_already_tracked) {
+                            npc_fault_veh_crash = true;
+                        } else if (veh_valid) {
+                            const bool pveh_attr = hit_by_pveh || nv_hit_by_pveh;
+                            bool mutual_hit = false;
+                            const bool weapon_recent = is_player_weapon_offense_recent(player_ped, now_ms);
+                            npc_fault_veh_crash = check_mutual_vehicle_collision_npc_fault(
+                                npc_veh, nv_key, actual_drv, actual_drv_key,
+                                player_veh, player_vkey, player_ped, partner_ped,
+                                player_veh_speed, now_ms, pol_cfg, weapon_recent, pveh_attr, mutual_hit);
+                        } else {
+                            const bool combat_recent = is_player_weapon_offense_recent(player_ped, now_ms);
+                            npc_fault_veh_crash = check_onfoot_npc_vehicle_collision(
+                                npc_veh, nv_key, npc_h, npc_key, actual_drv, actual_drv_key,
+                                player_ped, partner_ped, now_ms, pol_cfg, combat_recent);
+                        }
+                    }
+                    if (!npc_fault_veh_crash) {
+                        const bool should_taint =
+                            hit_by_ped || hit_by_pveh ||
+                            (player_is_driver && std::isfinite(player_veh_speed) &&
+                             player_veh_speed >= kVehVandalSpeedMinMps &&
+                             (nv_hit_by_pveh || nv_hit_by_ped));
+                        if (should_taint) {
+                            record_hard_offense_logged(
+                                now_ms,
+                                (hit_by_pveh || nv_hit_by_pveh) ? "damager_hit_by_pveh" : "damager_hit_by_ped");
+                            g_PlayerState.player_provoked.record(npc_key, now_ms);
+                            record_handle_slot(g_provoked_handles, g_provoked_next_slot, npc_h, npc_key, now_ms, false);
+                        }
+                        return false;
+                    }
                 }
             }
         }
@@ -1410,13 +2177,36 @@ void observe_entity_damager(vise::NativeHandle target_ent,
         if (!dmg_is_veh) {
             void* dmg_ptr = resolve_entity_ptr(&damager);
             if (dmg_ptr && dmg_ptr != player_ptr) {
-                process_damager_ped(damager, reinterpret_cast<uint64_t>(dmg_ptr));
+                if (process_damager_ped(damager, reinterpret_cast<uint64_t>(dmg_ptr))) {
+                    // GTA VI attributes vehicle-on-ped and vehicle-on-occupied-vehicle impacts to the
+                    // driver ped. Mirror the vehicle-damager branch by also recording the driver's
+                    // vehicle so bailed-driver Pass 3 scans and SubmitCrime never falsely taint the
+                    // innocent victim with hard_offense!
+                    vise::NativeCall veh_chk{};
+                    veh_chk.push_handle(damager);
+                    veh_chk.push_bool(false);
+                    veh_chk.push_bool(false);
+                    veh_chk.push_bool(false);
+                    const bool dmg_in_veh =
+                        (g_host.invoke_native(kNatIsPedInAnyVehicle, veh_chk) == VISE_OK) && veh_chk.return_bool();
+                    vise::NativeHandle drv_veh{};
+                    if (dmg_in_veh &&
+                        call_native_handle_h_bool(kNatGetVehiclePedIsUsing, damager, false, drv_veh) &&
+                        drv_veh.valid() && (!veh_valid || drv_veh != player_veh)) {
+                        void* dv_ptr = resolve_entity_ptr(&drv_veh);
+                        if (dv_ptr && dv_ptr != player_ptr) {
+                            g_PlayerState.attackers.record(reinterpret_cast<uint64_t>(dv_ptr), now_ms);
+                        }
+                    }
+                }
             }
         } else {
             // If the damager is a vehicle (e.g. an NPC rammed the player or player's car),
-            // verify the driver is not a cop and was not provoked by the player first before
-            // recording the vehicle & driver as self-defense attackers.
+            // verify the driver is not a cop and was not provoked by the player first — and for
+            // driverless vehicles, require genuine NPC-fault / moving impact so ramming a parked
+            // empty car never promotes it into a self-defense attacker.
             vise::NativeHandle drv{};
+            bool has_drv = false;
             bool drv_ok = true;
             if (call_native_handle_h(kNatGetDriverOfVehicle, damager, drv) &&
                 drv.valid() && drv != player_ped) {
@@ -1424,8 +2214,25 @@ void observe_entity_damager(vise::NativeHandle target_ent,
                 if (call_native_bool_h(kNatDoesEntityExist, drv, drv_exists) && drv_exists) {
                     void* drv_ptr = resolve_entity_ptr(&drv);
                     if (drv_ptr && drv_ptr != player_ptr) {
+                        has_drv = true;
                         drv_ok = process_damager_ped(drv, reinterpret_cast<uint64_t>(drv_ptr));
                     }
+                }
+            }
+            if (!has_drv) {
+                void* dmg_ptr = resolve_entity_ptr(&damager);
+                const uint64_t vkey = (dmg_ptr && dmg_ptr != player_ptr) ? reinterpret_cast<uint64_t>(dmg_ptr) : 0u;
+                if (veh_valid) {
+                    bool mutual_hit = false;
+                    const bool weapon_recent = is_player_weapon_offense_recent(player_ped, now_ms);
+                    drv_ok = (vkey != 0u) && check_mutual_vehicle_collision_npc_fault(
+                        damager, vkey, {}, 0u,
+                        player_veh, player_vkey, player_ped, partner_ped,
+                        player_veh_speed, now_ms, pol_cfg, weapon_recent, false, mutual_hit);
+                } else {
+                    float vspd = 0.0f;
+                    drv_ok = call_native_f32_h(kNatGetEntitySpeed, damager, vspd) &&
+                             std::isfinite(vspd) && vspd >= 1.5f;
                 }
             }
             if (drv_ok) {
@@ -1547,15 +2354,22 @@ void observe_player_aim_targets(int32_t player_idx,
 
     g_PlayerState.aiming_at_cop.store(aiming_cop, std::memory_order_release);
     g_PlayerState.aiming_at_innocent.store(aiming_innocent, std::memory_order_release);
+    if (aiming_cop || aiming_innocent) {
+        g_PlayerState.last_combat_action_ms.store(now_ms, std::memory_order_release);
+    }
     if (aiming_cop) {
         // Strict vanilla boundary: aiming at a cop immediately revokes Good Samaritan / bystander protection.
-        g_PlayerState.record_hard_offense(now_ms);
+        record_hard_offense_logged(now_ms, "aiming_cop");
     }
 }
 
-void scan_active_threats(vise::NativeHandle player_ped,
+// Returns true when a full 6-stage scan cycle completes (or resets back to PedQuery) so the
+// caller sleeps kThreatScanIntervalMs (125ms) between cycles instead of spinning at 60Hz.
+bool scan_active_threats(vise::NativeHandle player_ped,
                          vise::NativeHandle player_veh,
                          bool veh_valid,
+                         int32_t pveh_dmg_win_ms,
+                         uint64_t player_vkey,
                          bool player_is_driver,
                          float player_veh_speed,
                          void* player_ptr,
@@ -1564,96 +2378,154 @@ void scan_active_threats(vise::NativeHandle player_ped,
                          ResolveEntityHandleFn resolve_entity)
 {
     if (!resolve_entity)
-        return;
-
-    vise::Vec3 ppos{};
-    if (!call_native_vec3_h_bool(kNatGetEntityCoords, player_ped, true, ppos))
-        return;
-
-    const float radius = g_cfg.good_samaritan_radius_m.load(std::memory_order_relaxed);
-    if (!ensure_scan_resources(ppos, radius))
-        return;
+        return true;
 
     vise::NativeHandle partner_ped{};
     call_native_handle0(kNatGetPartnerPed, partner_ped);
 
     const bool track_threats = pol_cfg.allow_good_samaritan;
+    const bool want_pass2    = track_threats || (pol_cfg.allow_self_defense && pol_cfg.allow_pre_hit_self_defense);
 
-    auto record_threat_handle = [&](vise::NativeHandle threat_h) {
-        if (!track_threats)
-            return;
-        if (is_valid_living_human_npc(threat_h, player_ped, partner_ped)) {
-            bool is_cop = false;
-            if (call_native_bool_h(kNatIsPedACop, threat_h, is_cop) && is_cop)
-                return;
-            void* ptr = resolve_entity(&threat_h);
-            if (ptr && ptr != player_ptr) {
-                g_PlayerState.active_threats.record(reinterpret_cast<uint64_t>(ptr), now_ms);
-            }
-            return;
+    // ---- Stage 0 (PedQuery): spatial query into itemset (never stacked with item iteration) ----
+    if (g_threat_scan_stage == ThreatScanStage::PedQuery) {
+        g_scanned_ped_count  = 0u;
+        g_scan_cursor        = 0u;
+        g_scan_itemset_limit = 0u;
+        vise::Vec3 ppos{};
+        if (!call_native_vec3_h_bool(kNatGetEntityCoords, player_ped, true, ppos))
+            return true;
+
+        const float radius = g_cfg.good_samaritan_radius_m.load(std::memory_order_relaxed);
+        bool newly_created = false;
+        if (!ensure_scan_resources(ppos, radius, newly_created))
+            return true;
+        if (newly_created) {
+            // Stagger initial volume/itemset allocation onto its own tiny tick.
+            return false;
         }
-        // If a cop or civilian was struck by a vehicle driven by a hostile NPC, record that driver.
-        bool is_veh = false;
-        if (threat_h.valid() && call_native_bool_h(kNatIsEntityAVehicle, threat_h, is_veh) && is_veh) {
-            vise::NativeHandle drv{};
-            if (call_native_handle_h(kNatGetDriverOfVehicle, threat_h, drv) &&
-                is_valid_living_human_npc(drv, player_ped, partner_ped)) {
-                bool drv_cop = false;
-                if (call_native_bool_h(kNatIsPedACop, drv, drv_cop) && drv_cop)
-                    return;
-                void* drv_ptr = resolve_entity(&drv);
-                if (drv_ptr && drv_ptr != player_ptr) {
-                    g_PlayerState.active_threats.record(reinterpret_cast<uint64_t>(drv_ptr), now_ms);
-                }
+
+        call_native_void_i32(kNatClearItemset, g_scan_itemset);
+        int32_t found = 0;
+        if (call_native_i32_i32_i32_i32(kNatGetEntityAllInVolume, g_scan_volume, g_scan_itemset, kEntityTypePed, found) &&
+            found > 0) {
+            int32_t iset_size = found;
+            call_native_i32_i32(kNatGetItemsetSize, g_scan_itemset, iset_size);
+            const size_t limit = std::min<size_t>(static_cast<size_t>(std::max<int32_t>(0, iset_size)), kMaxRawScannedPeds);
+            if (limit > 0u) {
+                g_scan_itemset_limit = limit;
+                g_scan_cursor        = 0u;
+                g_threat_scan_stage  = ThreatScanStage::PedCollect;
+                return false;
             }
         }
-    };
+        call_native_void_i32(kNatClearItemset, g_scan_itemset);
+        g_threat_scan_stage = ThreatScanStage::VehQuery;
+        return false;
+    }
 
-    // ---- Ped scan (BOTH living and dead human NPCs so one-shot / stealth / <14 m/s vehicle kills
-    //      on cops or innocent civilians immediately taint hard_offense!) ----
-    call_native_void_i32(kNatClearItemset, g_scan_itemset);
-    int32_t found = 0;
-    if (call_native_i32_i32_i32_i32(kNatGetEntityAllInVolume, g_scan_volume, g_scan_itemset, kEntityTypePed, found) &&
-        found > 0) {
-        int32_t iset_size = found;
-        call_native_i32_i32(kNatGetItemsetSize, g_scan_itemset, iset_size);
-        const size_t limit = std::min<size_t>(static_cast<size_t>(std::max<int32_t>(0, iset_size)), kMaxScannedPeds);
+    // ---- Stage 1 (PedCollect): drain <= kPedCollectBatchSize raw peds/tick into g_scanned_peds ----
+    // Collects BOTH living and dead human NPCs so one-shot / stealth / <14 m/s vehicle kills
+    // on cops or innocent civilians immediately taint hard_offense in PedPass1.
+    if (g_threat_scan_stage == ThreatScanStage::PedCollect) {
+        bool valid_set = false;
+        if (g_scan_itemset == 0 || g_scan_itemset == -1 ||
+            !call_native_bool_i32(kNatIsItemsetValid, g_scan_itemset, valid_set) || !valid_set) {
+            g_scan_itemset       = 0;
+            g_scanned_ped_count  = 0u;
+            g_scan_cursor        = 0u;
+            g_scan_itemset_limit = 0u;
+            g_threat_scan_stage  = ThreatScanStage::PedQuery;
+            return true;
+        }
+        int32_t cur_size = 0;
+        call_native_i32_i32(kNatGetItemsetSize, g_scan_itemset, cur_size);
+        const size_t limit = std::min<size_t>(g_scan_itemset_limit, static_cast<size_t>(std::max<int32_t>(0, cur_size)));
+        const size_t batch_end = std::min<size_t>(limit, g_scan_cursor + kPedCollectBatchSize);
 
-        struct ScannedPed {
-            vise::NativeHandle handle{};
-            uint64_t           key = 0u;
-            bool               is_cop = false;
-            bool               is_alive = false;
-            bool               is_shooter = false;
-        };
-        std::array<ScannedPed, kMaxScannedPeds> scanned{};
-        size_t scanned_count = 0u;
-
-        for (size_t i = 0; i < limit && scanned_count < kMaxScannedPeds; ++i) {
+        for (; g_scan_cursor < batch_end && g_scanned_ped_count < kMaxScannedPeds; ++g_scan_cursor) {
             int32_t item = 0;
-            if (!call_native_i32_i32_i32(kNatGetIndexedItemInItemset, static_cast<int32_t>(i), g_scan_itemset, item) ||
+            if (!call_native_i32_i32_i32(kNatGetIndexedItemInItemset, static_cast<int32_t>(g_scan_cursor), g_scan_itemset, item) ||
                 item == 0) {
                 continue;
             }
             vise::NativeHandle ped_h{};
             if (!call_native_handle_i32(kNatGetEntityFromItem, item, ped_h) ||
-                !is_valid_human_npc(ped_h, player_ped, partner_ped)) {
+                !ped_h.valid() || ped_h == player_ped ||
+                (partner_ped.valid() && ped_h == partner_ped)) {
                 continue;
             }
+            // Fast in-process entity pool lookup validates handle liveness before native type checks.
             void* ped_ptr = resolve_entity(&ped_h);
             if (!ped_ptr || ped_ptr == player_ptr)
+                continue;
+            bool b = false;
+            if (call_native_bool_h(kNatIsPedAPlayer, ped_h, b) && b)
+                continue;
+            if (!call_native_bool_h(kNatIsPedHuman, ped_h, b) || !b)
                 continue;
             bool is_cop = false;
             call_native_bool_h(kNatIsPedACop, ped_h, is_cop);
             const bool alive = is_ped_alive(ped_h);
-            scanned[scanned_count++] = {ped_h, reinterpret_cast<uint64_t>(ped_ptr), is_cop, alive, false};
+            g_scanned_peds[g_scanned_ped_count++] = {ped_h, reinterpret_cast<uint64_t>(ped_ptr), is_cop, alive, false};
         }
 
-        // Pass 1: confirm primary aggressors (living cop combat targets, living active shooters, and
-        // verified damagers of living OR dead cops/civilians) + immediately taint hard_offense on
-        // player/player-vehicle damage to ANY non-threat living OR dead cop/civilian (at ANY speed).
-        for (size_t i = 0; i < scanned_count; ++i) {
-            auto& sp = scanned[i];
+        if (g_scan_cursor >= limit || g_scanned_ped_count >= kMaxScannedPeds) {
+            call_native_void_i32(kNatClearItemset, g_scan_itemset);
+            g_scan_cursor        = 0u;
+            g_scan_itemset_limit = 0u;
+            g_threat_scan_stage  = (g_scanned_ped_count > 0u) ? ThreatScanStage::PedPass1 : ThreatScanStage::VehQuery;
+        }
+        return false;
+    }
+
+    // ---- Stage 2 (PedPass1): <= kPedPassBatchSize peds/tick — confirm primary aggressors + player damage ----
+    if (g_threat_scan_stage == ThreatScanStage::PedPass1) {
+        if (g_scanned_ped_count == 0u || g_scan_cursor >= g_scanned_ped_count) {
+            g_scan_cursor       = 0u;
+            g_threat_scan_stage = (g_scanned_ped_count > 0u && want_pass2) ? ThreatScanStage::PedPass2 : ThreatScanStage::VehQuery;
+            return false;
+        }
+
+        const bool player_recent_weapon_offense = is_player_weapon_offense_recent(player_ped, now_ms);
+
+        auto record_threat_handle = [&](vise::NativeHandle threat_h) {
+            if (!track_threats)
+                return;
+            if (is_valid_living_human_npc(threat_h, player_ped, partner_ped)) {
+                bool is_cop = false;
+                if (call_native_bool_h(kNatIsPedACop, threat_h, is_cop) && is_cop)
+                    return;
+                void* ptr = resolve_entity(&threat_h);
+                if (ptr && ptr != player_ptr) {
+                    g_PlayerState.active_threats.record(reinterpret_cast<uint64_t>(ptr), now_ms);
+                }
+                return;
+            }
+            // If a cop or civilian was struck by a vehicle driven by a hostile NPC, record that driver.
+            bool is_veh = false;
+            if (threat_h.valid() && call_native_bool_h(kNatIsEntityAVehicle, threat_h, is_veh) && is_veh) {
+                vise::NativeHandle drv{};
+                if (call_native_handle_h(kNatGetDriverOfVehicle, threat_h, drv) &&
+                    is_valid_living_human_npc(drv, player_ped, partner_ped)) {
+                    bool drv_cop = false;
+                    if (call_native_bool_h(kNatIsPedACop, drv, drv_cop) && drv_cop)
+                        return;
+                    void* drv_ptr = resolve_entity(&drv);
+                    if (drv_ptr && drv_ptr != player_ptr) {
+                        g_PlayerState.active_threats.record(reinterpret_cast<uint64_t>(drv_ptr), now_ms);
+                    }
+                }
+            }
+        };
+
+        const size_t batch_end = std::min<size_t>(g_scanned_ped_count, g_scan_cursor + kPedPassBatchSize);
+        for (; g_scan_cursor < batch_end; ++g_scan_cursor) {
+            auto& sp = g_scanned_peds[g_scan_cursor];
+            void* cur_ptr = resolve_entity(&sp.handle);
+            if (!cur_ptr || reinterpret_cast<uint64_t>(cur_ptr) != sp.key) {
+                sp.key = 0u;
+                continue;
+            }
             if (sp.is_cop) {
                 if (sp.is_alive && track_threats) {
                     bool cop_combat = false;
@@ -1669,12 +2541,12 @@ void scan_active_threats(vise::NativeHandle player_ped,
                 if (call_native_bool_h_h_i32_f32(kNatHasBeenDamagedRecently, sp.handle, player_ped,
                                                  kScanDamageRecentMs, 0.0f, damaged_by_player) &&
                     damaged_by_player) {
-                    g_PlayerState.record_hard_offense(now_ms);
-                } else if (veh_valid &&
+                    record_hard_offense_logged(now_ms, "pass1_cop_dmg_ped");
+                } else if (veh_valid && pveh_dmg_win_ms > 0 &&
                            call_native_bool_h_h_i32_f32(kNatHasBeenDamagedRecently, sp.handle, player_veh,
-                                                        kScanDamageRecentMs, 0.0f, damaged_by_player) &&
+                                                        pveh_dmg_win_ms, 0.0f, damaged_by_player) &&
                            damaged_by_player) {
-                    g_PlayerState.record_hard_offense(now_ms);
+                    record_hard_offense_logged(now_ms, "pass1_cop_dmg_pveh");
                 } else if (track_threats) {
                     vise::NativeHandle dmg{};
                     if ((!call_native_handle_h(kNatGetMostRecentDamager, sp.handle, dmg) || !dmg.valid())) {
@@ -1716,36 +2588,91 @@ void scan_active_threats(vise::NativeHandle player_ped,
                 }
             }
 
-            bool already_threat = g_PlayerState.is_active_threat(pol_cfg, sp.key, now_ms) ||
-                                  g_PlayerState.is_recent_attacker(pol_cfg, sp.key, now_ms);
-            // Close quick-fire race (<125ms): if an unprovoked living NPC is already actively
-            // aiming/combatting/swinging at the clean player when the player fires back, promote
-            // them as a pre-hit aggressor BEFORE checking damaged_by_player.
-            if (!already_threat && sp.is_alive && !sp.is_cop &&
-                g_PlayerState.can_record_pre_hit_aggressor(pol_cfg, sp.key, now_ms)) {
-                bool armed_lethal = false;
-                if (is_ped_actively_threatening_player(sp.handle, player_ped, armed_lethal)) {
-                    g_PlayerState.attackers.record(sp.key, now_ms);
-                    record_handle_slot(g_unprovoked_aggressors, g_unprovoked_next_slot,
-                                       sp.handle, sp.key, now_ms, armed_lethal);
-                    already_threat = true;
-                }
-            }
+            const bool already_threat = g_PlayerState.is_active_threat(pol_cfg, sp.key, now_ms) ||
+                                        g_PlayerState.is_recent_attacker(pol_cfg, sp.key, now_ms);
             if (!already_threat) {
                 bool damaged_by_player = false;
+                bool hit_by_ped = false;
+                bool hit_by_pveh = false;
                 if (call_native_bool_h_h_i32_f32(kNatHasBeenDamagedRecently, sp.handle, player_ped,
                                                  kScanDamageRecentMs, 0.0f, damaged_by_player) &&
                     damaged_by_player) {
-                    g_PlayerState.record_hard_offense(now_ms);
-                    g_PlayerState.player_provoked.record(sp.key, now_ms);
-                    record_handle_slot(g_provoked_handles, g_provoked_next_slot, sp.handle, sp.key, now_ms, false);
-                } else if (veh_valid &&
-                           call_native_bool_h_h_i32_f32(kNatHasBeenDamagedRecently, sp.handle, player_veh,
-                                                        kScanDamageRecentMs, 0.0f, damaged_by_player) &&
-                           damaged_by_player) {
-                    g_PlayerState.record_hard_offense(now_ms);
-                    g_PlayerState.player_provoked.record(sp.key, now_ms);
-                    record_handle_slot(g_provoked_handles, g_provoked_next_slot, sp.handle, sp.key, now_ms, false);
+                    hit_by_ped = true;
+                }
+                if (veh_valid && pveh_dmg_win_ms > 0 &&
+                    call_native_bool_h_h_i32_f32(kNatHasBeenDamagedRecently, sp.handle, player_veh,
+                                                 pveh_dmg_win_ms, 0.0f, damaged_by_player) &&
+                    damaged_by_player) {
+                    hit_by_pveh = true;
+                }
+
+                if (hit_by_ped || hit_by_pveh) {
+                    // Close quick-fire race (<125ms): only when the player actually damaged this ped,
+                    // check if the unprovoked living NPC was already actively threatening the clean
+                    // player so calm pedestrians never pay duplicate threat natives in Pass 1 + Pass 2.
+                    if (sp.is_alive && g_PlayerState.can_record_pre_hit_aggressor(pol_cfg, sp.key, now_ms)) {
+                        bool armed_lethal = false;
+                        if (is_ped_actively_threatening_player(sp.handle, player_ped, armed_lethal)) {
+                            g_PlayerState.attackers.record(sp.key, now_ms);
+                            record_handle_slot(g_unprovoked_aggressors, g_unprovoked_next_slot,
+                                               sp.handle, sp.key, now_ms, armed_lethal);
+                            continue;
+                        }
+                    }
+
+                    bool npc_fault_veh_crash = false;
+                    vise::NativeHandle npc_veh{};
+                    if (get_ped_other_vehicle(sp.handle, player_veh, veh_valid, npc_veh)) {
+                        void* nv_ptr = resolve_entity(&npc_veh);
+                        const uint64_t nv_key = reinterpret_cast<uint64_t>(nv_ptr);
+                        vise::NativeHandle actual_drv{};
+                        uint64_t actual_drv_key = 0u;
+                        resolve_vehicle_actual_driver(npc_veh, player_ped, resolve_entity, actual_drv, actual_drv_key);
+                        const bool veh_or_drv_already_tracked =
+                            (nv_key != 0u && (g_PlayerState.is_recent_attacker(pol_cfg, nv_key, now_ms) ||
+                                              g_PlayerState.is_active_threat(pol_cfg, nv_key, now_ms))) ||
+                            (actual_drv_key != 0u && (g_PlayerState.is_recent_attacker(pol_cfg, actual_drv_key, now_ms) ||
+                                                      g_PlayerState.is_active_threat(pol_cfg, actual_drv_key, now_ms)));
+                        if (veh_or_drv_already_tracked) {
+                            npc_fault_veh_crash = true;
+                        } else if (veh_valid) {
+                            bool pveh_attr = hit_by_pveh;
+                            if (!pveh_attr && pveh_dmg_win_ms > 0) {
+                                bool nv_hit = false;
+                                if (call_native_bool_h_h_i32_f32(kNatHasBeenDamagedRecently, npc_veh, player_veh,
+                                                                 pveh_dmg_win_ms, 0.0f, nv_hit) &&
+                                    nv_hit) {
+                                    pveh_attr = true;
+                                }
+                            }
+                            bool mutual_hit = false;
+                            npc_fault_veh_crash = check_mutual_vehicle_collision_npc_fault(
+                                npc_veh, nv_key, actual_drv, actual_drv_key,
+                                player_veh, player_vkey, player_ped, partner_ped,
+                                player_veh_speed, now_ms, pol_cfg, player_recent_weapon_offense, pveh_attr, mutual_hit);
+                        } else {
+                            npc_fault_veh_crash = check_onfoot_npc_vehicle_collision(
+                                npc_veh, nv_key, sp.handle, sp.key, actual_drv, actual_drv_key,
+                                player_ped, partner_ped, now_ms, pol_cfg, player_recent_weapon_offense);
+                        }
+                    } else if (!veh_valid && !player_recent_weapon_offense) {
+                        const uint64_t exempt_win_ms = static_cast<uint64_t>(kScanDamageRecentMs) + 1000u;
+                        if (g_parked_crash_exempt.contains(sp.key, now_ms, exempt_win_ms)) {
+                            npc_fault_veh_crash = true;
+                        } else {
+                            bool direct_pk = false;
+                            if (has_unoccupied_parked_player_veh_collision({}, sp.handle, sp.handle, player_ped, direct_pk) &&
+                                direct_pk) {
+                                g_parked_crash_exempt.record(sp.key, now_ms);
+                                npc_fault_veh_crash = true;
+                            }
+                        }
+                    }
+                    if (!npc_fault_veh_crash) {
+                        record_hard_offense_logged(now_ms, hit_by_pveh ? "pass1_civ_dmg_pveh" : "pass1_civ_dmg_ped");
+                        g_PlayerState.player_provoked.record(sp.key, now_ms);
+                        record_handle_slot(g_provoked_handles, g_provoked_next_slot, sp.handle, sp.key, now_ms, false);
+                    }
                 } else if (track_threats) {
                     vise::NativeHandle dmg{};
                     if ((!call_native_handle_h(kNatGetMostRecentDamager, sp.handle, dmg) || !dmg.valid())) {
@@ -1762,174 +2689,380 @@ void scan_active_threats(vise::NativeHandle player_ped,
                 }
             }
         }
+        if (g_scan_cursor >= g_scanned_ped_count) {
+            g_scan_cursor       = 0u;
+            g_threat_scan_stage = want_pass2 ? ThreatScanStage::PedPass2 : ThreatScanStage::VehQuery;
+        }
+        return false;
+    }
 
-        // Pass 2: evaluate non-shooting living combat/melee/aiming NPCs after Pass 1 has already
-        // recorded primary shooters & damagers so a civilian defending themselves is never tagged,
-        // AND detect unprovoked pre-hit aggressors (e.g. mugger aiming gun or swinging melee at the
-        // clean player before landing a hit). Reuses combat/melee/aim/armed queries once per ped
-        // so calm freeroam scans stay well under 0.5 ms!
-        if (track_threats || (pol_cfg.allow_self_defense && pol_cfg.allow_pre_hit_self_defense)) {
-            for (size_t i = 0; i < scanned_count; ++i) {
-                const auto& sp = scanned[i];
-                if (!sp.is_alive || sp.is_cop || sp.is_shooter)
-                    continue;
+    // ---- Stage 3 (PedPass2): <= kPedPassBatchSize peds/tick — non-shooting pre-hit & Good Samaritan ----
+    // Runs strictly AFTER all PedPass1 batches finish so primary shooters & damagers are recorded first
+    // and self-defending civilians are never falsely tagged.
+    if (g_threat_scan_stage == ThreatScanStage::PedPass2) {
+        if (g_scanned_ped_count == 0u || !want_pass2 || g_scan_cursor >= g_scanned_ped_count) {
+            g_scan_cursor       = 0u;
+            g_threat_scan_stage = ThreatScanStage::VehQuery;
+            return false;
+        }
+        const size_t batch_end = std::min<size_t>(g_scanned_ped_count, g_scan_cursor + kPedPassBatchSize);
+        for (; g_scan_cursor < batch_end; ++g_scan_cursor) {
+            const auto& sp = g_scanned_peds[g_scan_cursor];
+            if (sp.key == 0u || !sp.is_alive || sp.is_cop || sp.is_shooter)
+                continue;
+            void* cur_ptr = resolve_entity(&sp.handle);
+            if (!cur_ptr || reinterpret_cast<uint64_t>(cur_ptr) != sp.key)
+                continue;
 
-                bool npc_combat       = false;
-                bool npc_melee        = false;
-                bool npc_melee_act    = false;
-                bool npc_armed_lethal = false;
-                bool npc_aim          = false;
+            bool npc_combat       = false;
+            bool npc_melee        = false;
+            bool npc_melee_act    = false;
+            bool npc_armed_lethal = false;
+            bool npc_aim          = false;
 
-                call_native_bool_h_u64_u64(kNatIsPedInCombat, sp.handle, 0ull, 0ull, npc_combat);
-                if (!npc_combat) {
-                    call_native_bool_h(kNatIsPedInMeleeCombat, sp.handle, npc_melee);
-                }
-                call_native_bool_h_i32(kNatIsPedArmed, sp.handle, kArmedLethalMask, npc_armed_lethal);
-                if (npc_armed_lethal && !npc_combat && !npc_melee) {
-                    call_native_bool_h(kNatIsPedAiming, sp.handle, npc_aim);
-                }
+            call_native_bool_h_u64_u64(kNatIsPedInCombat, sp.handle, 0ull, 0ull, npc_combat);
+            if (!npc_combat) {
+                call_native_bool_h(kNatIsPedInMeleeCombat, sp.handle, npc_melee);
+            }
+            call_native_bool_h_i32(kNatIsPedArmed, sp.handle, kArmedLethalMask, npc_armed_lethal);
+            if (npc_armed_lethal && !npc_combat && !npc_melee) {
+                call_native_bool_h(kNatIsPedAiming, sp.handle, npc_aim);
+            }
 
-                const bool check_pre_hit = g_PlayerState.can_record_pre_hit_aggressor(pol_cfg, sp.key, now_ms);
-                if (check_pre_hit && !npc_combat && !npc_melee && !npc_aim) {
-                    call_native_bool_h_i32_i32(kNatIsPedPerformingMeleeAct, sp.handle, -1, 0, npc_melee_act);
-                }
+            const bool check_pre_hit = g_PlayerState.can_record_pre_hit_aggressor(pol_cfg, sp.key, now_ms);
+            if (check_pre_hit && !npc_combat && !npc_melee && !npc_aim) {
+                call_native_bool_h_i32_i32(kNatIsPedPerformingMeleeAct, sp.handle, -1, 0, npc_melee_act);
+            }
 
-                // Fast skip for calm pedestrians (zero extra target/aim natives!).
-                if (!npc_combat && !npc_melee && !npc_melee_act && !npc_aim && !npc_armed_lethal) {
-                    continue;
-                }
+            // Fast skip for calm pedestrians (zero extra target/aim natives!).
+            if (!npc_combat && !npc_melee && !npc_melee_act && !npc_aim && !npc_armed_lethal) {
+                continue;
+            }
 
-                bool pre_hit_player = false;
-                if (check_pre_hit) {
-                    if (npc_combat) {
-                        bool combat_player = false;
-                        if (call_native_bool_h_h(kNatIsPedInCombat, sp.handle, player_ped, combat_player) &&
-                            combat_player) {
-                            pre_hit_player = true;
-                        }
-                    }
-                    if (!pre_hit_player && npc_armed_lethal) {
-                        bool targeting_player = false;
-                        if (call_native_bool_h_h_bool(kNatIsPedTargettingEntity, sp.handle, player_ped, true,
-                                                      targeting_player) &&
-                            targeting_player) {
-                            pre_hit_player = true;
-                        }
-                    }
-                }
-
-                // Fetch active target ONCE for both pre-hit player check and Good Samaritan NPC-threat check.
-                vise::NativeHandle tgt{};
-                bool have_tgt = false;
-                if (npc_combat || npc_melee || npc_melee_act || npc_aim) {
-                    if (call_native_handle_h(kNatGetCurrentTargetForPed, sp.handle, tgt) && tgt.valid()) {
-                        have_tgt = true;
-                    } else if ((npc_melee || npc_melee_act) &&
-                               call_native_handle_h(kNatGetMeleeTargetForPed, sp.handle, tgt) && tgt.valid()) {
-                        have_tgt = true;
+            bool pre_hit_player = false;
+            if (check_pre_hit) {
+                if (npc_combat) {
+                    bool combat_player = false;
+                    if (call_native_bool_h_h(kNatIsPedInCombat, sp.handle, player_ped, combat_player) &&
+                        combat_player) {
+                        pre_hit_player = true;
                     }
                 }
-
-                if (check_pre_hit && !pre_hit_player && have_tgt && tgt == player_ped) {
-                    pre_hit_player = true;
+                if (!pre_hit_player && npc_armed_lethal) {
+                    bool targeting_player = false;
+                    if (call_native_bool_h_h_bool(kNatIsPedTargettingEntity, sp.handle, player_ped, true,
+                                                  targeting_player) &&
+                        targeting_player) {
+                        pre_hit_player = true;
+                    }
                 }
-                if (pre_hit_player) {
-                    g_PlayerState.attackers.record(sp.key, now_ms);
-                    record_handle_slot(g_unprovoked_aggressors, g_unprovoked_next_slot,
-                                       sp.handle, sp.key, now_ms, npc_armed_lethal);
+            }
+
+            // Fetch active target ONCE for both pre-hit player check and Good Samaritan NPC-threat check.
+            vise::NativeHandle tgt{};
+            bool have_tgt = false;
+            if (npc_combat || npc_melee || npc_melee_act || npc_aim) {
+                if (call_native_handle_h(kNatGetCurrentTargetForPed, sp.handle, tgt) && tgt.valid()) {
+                    have_tgt = true;
+                } else if ((npc_melee || npc_melee_act) &&
+                           call_native_handle_h(kNatGetMeleeTargetForPed, sp.handle, tgt) && tgt.valid()) {
+                    have_tgt = true;
                 }
+            }
 
-                if (!track_threats || g_PlayerState.is_active_threat(pol_cfg, sp.key, now_ms))
-                    continue;
+            if (check_pre_hit && !pre_hit_player && have_tgt && tgt == player_ped) {
+                pre_hit_player = true;
+            }
+            if (pre_hit_player) {
+                g_PlayerState.attackers.record(sp.key, now_ms);
+                record_handle_slot(g_unprovoked_aggressors, g_unprovoked_next_slot,
+                                   sp.handle, sp.key, now_ms, npc_armed_lethal);
+            }
 
-                if ((npc_combat || npc_melee || npc_aim) && have_tgt &&
-                    tgt != sp.handle && tgt != player_ped &&
-                    is_valid_living_human_npc(tgt, player_ped, partner_ped)) {
-                    bool tgt_cop = false;
-                    call_native_bool_h(kNatIsPedACop, tgt, tgt_cop);
-                    void* tgt_ptr = resolve_entity(&tgt);
-                    const uint64_t tgt_key = reinterpret_cast<uint64_t>(tgt_ptr);
-                    if (tgt_cop || (tgt_key != 0u && !g_PlayerState.is_active_threat(pol_cfg, tgt_key, now_ms))) {
-                        g_PlayerState.active_threats.record(sp.key, now_ms);
+            if (!track_threats || g_PlayerState.is_active_threat(pol_cfg, sp.key, now_ms))
+                continue;
+
+            if ((npc_combat || npc_melee || npc_aim) && have_tgt &&
+                tgt != sp.handle && tgt != player_ped &&
+                is_valid_living_human_npc(tgt, player_ped, partner_ped)) {
+                bool tgt_cop = false;
+                call_native_bool_h(kNatIsPedACop, tgt, tgt_cop);
+                void* tgt_ptr = resolve_entity(&tgt);
+                const uint64_t tgt_key = reinterpret_cast<uint64_t>(tgt_ptr);
+                if (tgt_cop || (tgt_key != 0u && !g_PlayerState.is_active_threat(pol_cfg, tgt_key, now_ms))) {
+                    g_PlayerState.active_threats.record(sp.key, now_ms);
+                }
+            }
+        }
+        if (g_scan_cursor >= g_scanned_ped_count) {
+            g_scan_cursor       = 0u;
+            g_threat_scan_stage = ThreatScanStage::VehQuery;
+        }
+        return false;
+    }
+
+    // ---- Stage 4 (VehQuery): spatial vehicle query into itemset (never stacked with item scan) ----
+    if (g_threat_scan_stage == ThreatScanStage::VehQuery) {
+        g_scan_cursor        = 0u;
+        g_scan_itemset_limit = 0u;
+        g_veh_driven_sampled = 0u;
+        g_veh_checked_parked = 0u;
+
+        vise::Vec3 ppos{};
+        if (!call_native_vec3_h_bool(kNatGetEntityCoords, player_ped, true, ppos)) {
+            g_threat_scan_stage = ThreatScanStage::PedQuery;
+            return true;
+        }
+
+        const float radius = g_cfg.good_samaritan_radius_m.load(std::memory_order_relaxed);
+        bool newly_created = false;
+        if (!ensure_scan_resources(ppos, radius, newly_created)) {
+            g_threat_scan_stage = ThreatScanStage::PedQuery;
+            return true;
+        }
+        if (newly_created) {
+            return false;
+        }
+
+        call_native_void_i32(kNatClearItemset, g_scan_itemset);
+        int32_t found_veh = 0;
+        const bool ok_veh = call_native_i32_i32_i32_i32(kNatGetEntityAllInVolume, g_scan_volume, g_scan_itemset, kEntityTypeVehicle, found_veh);
+        if (ok_veh && found_veh > 0) {
+            int32_t iset_size = found_veh;
+            call_native_i32_i32(kNatGetItemsetSize, g_scan_itemset, iset_size);
+            const size_t limit = std::min<size_t>(static_cast<size_t>(std::max<int32_t>(0, iset_size)), kMaxRawScannedVehicles);
+            if (limit > 0u) {
+                g_scan_itemset_limit = limit;
+                g_scan_cursor        = 0u;
+                g_threat_scan_stage  = ThreatScanStage::VehScan;
+                return false;
+            }
+        }
+        call_native_void_i32(kNatClearItemset, g_scan_itemset);
+        g_threat_scan_stage = ThreatScanStage::PedQuery;
+        return true;
+    }
+
+    // ---- Stage 5 (VehScan): drain <= kVehScanBatchSize vehicles/tick (<0.25 ms worst case) ----
+    // Detects on-foot vehicle vandalism (shooting/melee/explosive), active driving collisions
+    // (>= kVehVandalSpeedMinMps), and keeps rolling 2.5s pre-impact motion samples fresh.
+    bool valid_set = false;
+    if (g_scan_itemset == 0 || g_scan_itemset == -1 ||
+        !call_native_bool_i32(kNatIsItemsetValid, g_scan_itemset, valid_set) || !valid_set) {
+        g_scan_itemset       = 0;
+        g_scan_cursor        = 0u;
+        g_scan_itemset_limit = 0u;
+        g_veh_driven_sampled = 0u;
+        g_veh_checked_parked = 0u;
+        g_threat_scan_stage  = ThreatScanStage::PedQuery;
+        return true;
+    }
+
+    int32_t cur_size = 0;
+    call_native_i32_i32(kNatGetItemsetSize, g_scan_itemset, cur_size);
+    const size_t limit = std::min<size_t>(g_scan_itemset_limit, static_cast<size_t>(std::max<int32_t>(0, cur_size)));
+    const size_t batch_end = std::min<size_t>(limit, g_scan_cursor + kVehScanBatchSize);
+
+    const bool player_recent_weapon_offense = is_player_weapon_offense_recent(player_ped, now_ms);
+    const bool can_ram = veh_valid && player_is_driver &&
+                         std::isfinite(player_veh_speed) &&
+                         (player_veh_speed >= kVehVandalSpeedMinMps);
+    bool player_cur_ragdolling = false;
+    bool player_recently_ragdolled = false;
+    if (!veh_valid) {
+        call_native_bool_h(kNatIsPedRagdoll, player_ped, player_cur_ragdolling);
+        if (player_cur_ragdolling) {
+            g_last_player_ragdoll_ms = now_ms;
+        }
+        player_recently_ragdolled =
+            player_cur_ragdolling ||
+            (g_last_player_ragdoll_ms != 0u && now_ms >= g_last_player_ragdoll_ms &&
+             (now_ms - g_last_player_ragdoll_ms) <= kRecentRagdollGraceMs);
+    }
+
+    bool triggered_hard_offense = false;
+    for (; g_scan_cursor < batch_end; ++g_scan_cursor) {
+        int32_t item = 0;
+        if (!call_native_i32_i32_i32(kNatGetIndexedItemInItemset, static_cast<int32_t>(g_scan_cursor), g_scan_itemset, item) ||
+            item == 0) {
+            continue;
+        }
+        vise::NativeHandle vh{};
+        if (!call_native_handle_i32(kNatGetEntityFromItem, item, vh) ||
+            !vh.valid() || (veh_valid && vh == player_veh)) {
+            continue;
+        }
+        // Fast in-process entity pool lookup validates handle liveness on kEntityTypeVehicle results.
+        void* vptr = resolve_entity(&vh);
+        if (!vptr)
+            continue;
+        const uint64_t vkey = reinterpret_cast<uint64_t>(vptr);
+
+        // Inspect driver first so we keep rolling 2.5s pre-impact motion fresh for nearby
+        // driven vehicles even on streets crowded with empty parked cars.
+        vise::NativeHandle drv{};
+        bool drv_valid = false;
+        uint64_t drv_key = 0u;
+        if (call_native_handle_h(kNatGetDriverOfVehicle, vh, drv) && drv.valid() && drv != player_ped) {
+            void* drv_ptr = resolve_entity(&drv);
+            if (drv_ptr && drv_ptr != player_ptr) {
+                drv_valid = true;
+                drv_key = reinterpret_cast<uint64_t>(drv_ptr);
+            }
+        }
+        if (drv_valid) {
+            if (vkey != 0u && g_veh_driven_sampled < kMaxScannedVehicles) {
+                update_veh_motion_sample(vh, vkey, now_ms, false, 0.0f);
+                ++g_veh_driven_sampled;
+            }
+        } else {
+            if (g_veh_checked_parked >= kMaxCheckedParkedVehicles) {
+                continue;
+            }
+            ++g_veh_checked_parked;
+        }
+
+        // On-foot player's own unoccupied vehicle (e.g. knocked off motorcycle / ejected from car /
+        // bumped door with zero weapon combat) is NEVER civilian vehicle vandalism.
+        if (!veh_valid && !drv_valid && !player_recent_weapon_offense &&
+            g_last_player_veh.valid() && vh == g_last_player_veh) {
+            continue;
+        }
+
+        if (vkey != 0u &&
+            (g_PlayerState.is_recent_attacker(pol_cfg, vkey, now_ms) ||
+             g_PlayerState.is_active_threat(pol_cfg, vkey, now_ms))) {
+            continue;
+        }
+        if (drv_key != 0u &&
+            (g_PlayerState.is_recent_attacker(pol_cfg, drv_key, now_ms) ||
+             g_PlayerState.is_active_threat(pol_cfg, drv_key, now_ms))) {
+            continue;
+        }
+
+        bool damaged_by_ped = false;
+        bool damaged_by_pveh = false;
+        call_native_bool_h_h_i32_f32(kNatHasBeenDamagedRecently, vh, player_ped,
+                                     kScanDamageRecentMs, 0.0f, damaged_by_ped);
+        if (veh_valid && pveh_dmg_win_ms > 0) {
+            call_native_bool_h_h_i32_f32(kNatHasBeenDamagedRecently, vh, player_veh,
+                                         pveh_dmg_win_ms, 0.0f, damaged_by_pveh);
+        }
+        if (!damaged_by_ped && !damaged_by_pveh) {
+            continue;
+        }
+
+        if (veh_valid) {
+            bool mutual_hit = false;
+            if (check_mutual_vehicle_collision_npc_fault(
+                    vh, vkey, drv, drv_key,
+                    player_veh, player_vkey, player_ped, partner_ped,
+                    player_veh_speed, now_ms, pol_cfg, player_recent_weapon_offense, damaged_by_pveh, mutual_hit)) {
+                continue;
+            }
+            if (can_ram) {
+                record_hard_offense_logged(now_ms, damaged_by_pveh ? "pass3_ram_pveh" : "pass3_ram_ped");
+                triggered_hard_offense = true;
+                break;
+            }
+            if (damaged_by_ped &&
+                should_taint_ped_vehicle_vandalism(true, false, false, mutual_hit, player_recent_weapon_offense)) {
+                record_hard_offense_logged(now_ms, "pass3_inveh_vandal");
+                triggered_hard_offense = true;
+                break;
+            }
+            continue;
+        }
+
+        // Player is on foot: check if vh/drv just struck the player (body denting bumper)
+        // OR slammed into the player's unoccupied stationary parked vehicle (last_player_veh).
+        bool veh_or_drv_hit_player = false;
+        bool hit_back = false;
+        if (call_native_bool_h_h_i32_f32(kNatHasBeenDamagedRecently, player_ped, vh,
+                                         kScanDamageRecentMs, 0.0f, hit_back) &&
+            hit_back) {
+            veh_or_drv_hit_player = true;
+        } else if (drv_valid &&
+                   call_native_bool_h_h_i32_f32(kNatHasBeenDamagedRecently, player_ped, drv,
+                                                kScanDamageRecentMs, 0.0f, hit_back) &&
+                   hit_back) {
+            veh_or_drv_hit_player = true;
+        }
+        if (veh_or_drv_hit_player && pol_cfg.allow_self_defense) {
+            bool drv_is_cop = false;
+            if (drv_valid) {
+                call_native_bool_h(kNatIsPedACop, drv, drv_is_cop);
+            }
+            const bool drv_provoked =
+                (drv_key != 0u) && g_PlayerState.is_player_provoked(pol_cfg, drv_key, now_ms);
+            if (!drv_is_cop && !drv_provoked) {
+                if (vkey != 0u) {
+                    g_PlayerState.attackers.record(vkey, now_ms);
+                }
+                if (drv_key != 0u) {
+                    g_PlayerState.attackers.record(drv_key, now_ms);
+                    if (!g_PlayerState.has_recent_hard_offense(pol_cfg, now_ms) &&
+                        drv_valid && is_valid_living_human_npc(drv, player_ped, partner_ped)) {
+                        bool armed_lethal = false;
+                        call_native_bool_h_i32(kNatIsPedArmed, drv, kArmedLethalMask, armed_lethal);
+                        record_handle_slot(g_unprovoked_aggressors, g_unprovoked_next_slot,
+                                           drv, drv_key, now_ms, armed_lethal);
                     }
                 }
             }
         }
-    }
-
-    // ---- Pass 3: Nearby vehicle vandalism & <14 m/s ramming check ----
-    // Detects on-foot vehicle vandalism (shooting/melee/explosive) and active driving collisions
-    // (>= kVehVandalSpeedMinMps) against non-attacker/non-threat vehicles so <14 m/s vehicle
-    // vandalism never slips through as SuppressInnocent.
-    call_native_void_i32(kNatClearItemset, g_scan_itemset);
-    int32_t found_veh = 0;
-    if (call_native_i32_i32_i32_i32(kNatGetEntityAllInVolume, g_scan_volume, g_scan_itemset, kEntityTypeVehicle, found_veh) &&
-        found_veh > 0) {
-        int32_t iset_size = found_veh;
-        call_native_i32_i32(kNatGetItemsetSize, g_scan_itemset, iset_size);
-        const size_t limit = std::min<size_t>(static_cast<size_t>(std::max<int32_t>(0, iset_size)), kMaxScannedVehicles);
-        const bool can_ram = veh_valid && player_is_driver &&
-                             std::isfinite(player_veh_speed) &&
-                             (player_veh_speed >= kVehVandalSpeedMinMps);
-
-        for (size_t i = 0; i < limit; ++i) {
-            int32_t item = 0;
-            if (!call_native_i32_i32_i32(kNatGetIndexedItemInItemset, static_cast<int32_t>(i), g_scan_itemset, item) ||
-                item == 0) {
-                continue;
-            }
-            vise::NativeHandle vh{};
-            if (!call_native_handle_i32(kNatGetEntityFromItem, item, vh) ||
-                !vh.valid() || (veh_valid && vh == player_veh)) {
-                continue;
-            }
-            bool b = false;
-            if (!call_native_bool_h(kNatDoesEntityExist, vh, b) || !b)
-                continue;
-            if (!call_native_bool_h(kNatIsEntityAVehicle, vh, b) || !b)
-                continue;
-
-            void* vptr = resolve_entity(&vh);
-            const uint64_t vkey = reinterpret_cast<uint64_t>(vptr);
-            if (vkey != 0u &&
-                (g_PlayerState.is_recent_attacker(pol_cfg, vkey, now_ms) ||
-                 g_PlayerState.is_active_threat(pol_cfg, vkey, now_ms))) {
-                continue;
-            }
-
-            // Skip vehicles driven by a confirmed attacker or active threat.
-            vise::NativeHandle drv{};
-            if (call_native_handle_h(kNatGetDriverOfVehicle, vh, drv) && drv.valid() && drv != player_ped) {
-                bool drv_exists = false;
-                if (call_native_bool_h(kNatDoesEntityExist, drv, drv_exists) && drv_exists) {
-                    void* drv_ptr = resolve_entity(&drv);
-                    const uint64_t drv_key = reinterpret_cast<uint64_t>(drv_ptr);
-                    if (drv_key != 0u &&
-                        (g_PlayerState.is_recent_attacker(pol_cfg, drv_key, now_ms) ||
-                         g_PlayerState.is_active_threat(pol_cfg, drv_key, now_ms))) {
-                        continue;
+        bool npc_hit_parked_pveh = false;
+        if (!veh_or_drv_hit_player && !player_recent_weapon_offense) {
+            const uint64_t exempt_win_ms = static_cast<uint64_t>(kScanDamageRecentMs) + 1000u;
+            if (vkey != 0u && g_parked_crash_exempt.contains(vkey, now_ms, exempt_win_ms)) {
+                npc_hit_parked_pveh = true;
+            } else {
+                bool direct_pk = false;
+                if (has_unoccupied_parked_player_veh_collision(vh, drv, drv, player_ped, direct_pk)) {
+                    float vh_peak = 0.0f;
+                    if (!direct_pk) {
+                        float vh_spd = 0.0f;
+                        if (!call_native_f32_h(kNatGetEntitySpeed, vh, vh_spd) || !std::isfinite(vh_spd))
+                            vh_spd = 0.0f;
+                        vh_peak = compute_veh_peak_speed(find_veh_motion(vkey), vh_spd, now_ms);
+                    }
+                    if (direct_pk || vh_peak >= kVehVandalSpeedMinMps) {
+                        npc_hit_parked_pveh = true;
+                        if (vkey != 0u)
+                            g_parked_crash_exempt.record(vkey, now_ms);
+                        if (drv_key != 0u)
+                            g_parked_crash_exempt.record(drv_key, now_ms);
                     }
                 }
             }
-
-            bool damaged_by_player = false;
-            if (call_native_bool_h_h_i32_f32(kNatHasBeenDamagedRecently, vh, player_ped,
-                                             kScanDamageRecentMs, 0.0f, damaged_by_player) &&
-                damaged_by_player) {
-                g_PlayerState.record_hard_offense(now_ms);
-                break;
+        }
+        if (should_taint_ped_vehicle_vandalism(false, false, player_recently_ragdolled,
+                                               veh_or_drv_hit_player, player_recent_weapon_offense,
+                                               npc_hit_parked_pveh)) {
+            if (g_cfg.debug_log.load(std::memory_order_relaxed)) {
+                const bool is_lpv = g_last_player_veh.valid() && (vh == g_last_player_veh);
+                log_line(VISE_LOG_DEBUG, false,
+                         "pass3_onfoot_vandal details: cur_rag=%d rec_rag=%d hit_pl=%d pk=%d weap=%d drv=%d is_lpv=%d",
+                         player_cur_ragdolling ? 1 : 0, player_recently_ragdolled ? 1 : 0,
+                         veh_or_drv_hit_player ? 1 : 0, npc_hit_parked_pveh ? 1 : 0,
+                         player_recent_weapon_offense ? 1 : 0, drv_valid ? 1 : 0, is_lpv ? 1 : 0);
             }
-            if (can_ram &&
-                call_native_bool_h_h_i32_f32(kNatHasBeenDamagedRecently, vh, player_veh,
-                                             kScanDamageRecentMs, 0.0f, damaged_by_player) &&
-                damaged_by_player) {
-                g_PlayerState.record_hard_offense(now_ms);
-                break;
-            }
+            record_hard_offense_logged(now_ms, "pass3_onfoot_vandal");
+            triggered_hard_offense = true;
+            break;
         }
     }
 
-    call_native_void_i32(kNatClearItemset, g_scan_itemset);
+    if (triggered_hard_offense || g_scan_cursor >= limit) {
+        call_native_void_i32(kNatClearItemset, g_scan_itemset);
+        g_scan_cursor        = 0u;
+        g_scan_itemset_limit = 0u;
+        g_veh_driven_sampled = 0u;
+        g_veh_checked_parked = 0u;
+        g_threat_scan_stage  = ThreatScanStage::PedQuery;
+        return true;
+    }
+    return false;
 }
 
 // ---- Script-tick observer (~60 Hz) ------------------------------------------------------------
@@ -1948,13 +3081,51 @@ void VISE_CALL on_script_tick(void* /*user*/, double /*dt_seconds*/)
 
     const uint64_t wall_ms = GetTickCount64();
 
-    // Fail-closed if loading or protagonist-switch queries fail or report active.
-    bool loading = true;
-    if (!call_native_bool0(kNatIsLoadingScreenActive, loading) || loading) {
-        g_PlayClock.reset_wall_anchor(wall_ms);
-        reset_player_state(false);
+    // Pace observer ticks (~20 Hz during loading/settle, ~60 Hz during active gameplay)
+    // so loading screens never spin at 100+ Hz.
+    const bool in_load_or_settle =
+        g_was_loading || (g_loading_settle_until_ms != 0u && wall_ms < g_loading_settle_until_ms);
+    const uint64_t poll_interval_ms = in_load_or_settle ? kLoadingTickIntervalMs : kActiveTickIntervalMs;
+    if (g_last_tick_poll_ms != 0u && wall_ms >= g_last_tick_poll_ms &&
+        (wall_ms - g_last_tick_poll_ms) < poll_interval_ms) {
         return;
     }
+    g_last_tick_poll_ms = wall_ms;
+
+    // Post-loading settle window: stay completely off the Story Mode load-handoff frame
+    // and fade-in transition with zero native calls while remaining fail-closed vanilla.
+    if (g_loading_settle_until_ms != 0u && wall_ms < g_loading_settle_until_ms) {
+        g_PlayClock.reset_wall_anchor(wall_ms);
+        return;
+    }
+
+    // Fail-closed if loading or protagonist-switch queries fail or report active.
+    // Combine both loading checks BEFORE arming the settle window (short-circuit keeps
+    // kNatIsInitLoadingActive cold while loading is true and prevents settle-gate ping-pong).
+    bool loading = true;
+    bool init_loading = true;
+    const bool any_loading =
+        (!call_native_bool0(kNatIsLoadingScreenActive, loading) || loading) ||
+        (!call_native_bool0(kNatIsInitLoadingActive, init_loading) || init_loading);
+    if (any_loading) {
+        g_was_loading = true;
+        g_loading_settle_until_ms = 0u;
+        g_PlayClock.reset_wall_anchor(wall_ms);
+        if (!g_loading_reset_done || g_PlayerState.initialized.load(std::memory_order_relaxed)) {
+            reset_player_state(false);
+            g_loading_reset_done = true;
+        }
+        return;
+    }
+
+    if (g_was_loading) {
+        g_was_loading = false;
+        g_loading_settle_until_ms = wall_ms + kPostLoadingSettleMs;
+        g_PlayClock.reset_wall_anchor(wall_ms);
+        return;
+    }
+    g_loading_settle_until_ms = 0u;
+    g_loading_reset_done = false;
 
     bool switching = true;
     if (!call_native_bool0(kNatIsPlayerSwitchInProgress, switching) || switching) {
@@ -2038,12 +3209,16 @@ void VISE_CALL on_script_tick(void* /*user*/, double /*dt_seconds*/)
     int32_t pause_flags = 0;
     const bool paused = call_native_i32_0(kNatGetPauseStateFlags, pause_flags) && (pause_flags != 0);
     const uint64_t now_ms = g_PlayClock.tick(wall_ms, paused);
+    if (paused) {
+        return;
+    }
     const PolicyConfigSnapshot pol_cfg = snapshot_policy_config();
 
     // Query active player vehicle once per tick (reused by self-defense, threat/victim scan, and collision checks).
     vise::NativeHandle veh{};
     bool veh_valid = false;
     bool player_is_driver = false;
+    bool veh_has_other_driver = false;
     float player_veh_speed = 0.0f;
     int32_t cur_veh_hp = -1;
     bool have_veh_hp = false;
@@ -2060,22 +3235,53 @@ void VISE_CALL on_script_tick(void* /*user*/, double /*dt_seconds*/)
             if (call_native_bool_h(kNatDoesEntityExist, veh, veh_exists) && veh_exists) {
                 veh_valid = true;
                 have_veh_hp = call_native_i32_h(kNatGetEntityHealth, veh, cur_veh_hp);
+                float spd = 0.0f;
+                if (call_native_f32_h(kNatGetEntitySpeed, veh, spd) && std::isfinite(spd)) {
+                    player_veh_speed = spd;
+                }
                 vise::NativeHandle driver{};
                 if (call_native_handle_h(kNatGetDriverOfVehicle, veh, driver) && driver == ped) {
                     player_is_driver = true;
-                    float spd = 0.0f;
-                    if (call_native_f32_h(kNatGetEntitySpeed, veh, spd) && std::isfinite(spd)) {
-                        player_veh_speed = spd;
-                    }
+                } else if (driver.valid() && is_ped_alive(driver)) {
+                    veh_has_other_driver = true;
                 }
             }
         }
     }
     if (!veh_valid || veh != g_tracked_player_veh) {
         g_tracked_player_veh         = veh_valid ? veh : vise::NativeHandle{};
+        g_veh_entered_ms             = veh_valid ? now_ms : 0u;
         g_prev_veh_damager_handle    = {};
         g_prev_veh_damager_record_ms = 0u;
         g_prev_veh_hp                = -1;
+    }
+    if (veh_valid && (player_is_driver || !veh_has_other_driver)) {
+        g_last_player_veh            = veh;
+        g_last_player_veh_speed      = player_veh_speed;
+        g_last_player_veh_was_parked = (player_veh_speed < kVehVandalSpeedMinMps);
+    } else if (!veh_valid && g_last_player_veh.valid() && !g_last_player_veh_was_parked) {
+        bool lpv_exists = false;
+        if (!call_native_bool_h(kNatDoesEntityExist, g_last_player_veh, lpv_exists) || !lpv_exists) {
+            g_last_player_veh            = {};
+            g_last_player_veh_was_parked = false;
+            g_last_player_veh_speed      = 0.0f;
+        } else {
+            float lpv_spd = 0.0f;
+            if (call_native_f32_h(kNatGetEntitySpeed, g_last_player_veh, lpv_spd) &&
+                std::isfinite(lpv_spd) && lpv_spd < 0.5f) {
+                g_last_player_veh_was_parked = true;
+                g_last_player_veh_speed      = lpv_spd;
+            }
+        }
+    }
+    const int32_t pveh_dmg_win_ms =
+        veh_valid ? compute_vehicle_damage_window_ms(now_ms, g_veh_entered_ms, kScanDamageRecentMs) : 0;
+
+    if (!veh_valid && !in_cutscene) {
+        bool rag = false;
+        if (call_native_bool_h(kNatIsPedRagdoll, ped, rag) && rag) {
+            g_last_player_ragdoll_ms = now_ms;
+        }
     }
 
     const ResolveEntityHandleFn resolve_entity = g_resolve_entity_ptr.load(std::memory_order_acquire);
@@ -2085,16 +3291,42 @@ void VISE_CALL on_script_tick(void* /*user*/, double /*dt_seconds*/)
         !in_cutscene &&
         !(pol_cfg.disable_in_missions && in_mission);
 
+    // Rule 4: Clear transient combat/offense/attacker/threat state whenever entering or leaving
+    // missions, cutscenes, or live-toggling OFF so mission combat never leaks 45s hard_offense
+    // taint into freeroam.
+    if (gameplay_active != g_was_gameplay_active) {
+        clear_transient_combat_state();
+        g_was_gameplay_active = gameplay_active;
+    }
+
+    uint64_t player_vkey = 0u;
+    if (veh_valid && resolve_entity) {
+        void* pv_ptr = resolve_entity(&veh);
+        player_vkey = reinterpret_cast<uint64_t>(pv_ptr);
+        if (gameplay_active && player_vkey != 0u) {
+            const VehicleMotionSample* prev_pv = find_veh_motion(player_vkey);
+            const bool need_pv_sample =
+                !prev_pv ||
+                (now_ms >= prev_pv->seen_ms + 100u) ||
+                (player_veh_speed > prev_pv->peak_speed);
+            if (need_pv_sample) {
+                update_veh_motion_sample(veh, player_vkey, now_ms, true, player_veh_speed);
+            }
+        }
+    }
+
     // Read-only damager tracking against the player (and player's current vehicle) for self-defense.
     if (gameplay_active && pol_cfg.allow_self_defense && resolve_entity) {
         vise::NativeHandle partner_ped{};
         call_native_handle0(kNatGetPartnerPed, partner_ped);
         const bool hp_dropped = have_hp && g_prev_player_hp >= 0 && cur_hp < g_prev_player_hp;
-        observe_entity_damager(ped, ped, veh, veh_valid, partner_ped, player_ptr, now_ms, pol_cfg, resolve_entity,
+        observe_entity_damager(ped, false, ped, veh, veh_valid, player_is_driver, pveh_dmg_win_ms, player_vkey, player_veh_speed,
+                               partner_ped, player_ptr, now_ms, pol_cfg, resolve_entity,
                                g_prev_damager_handle, g_prev_damager_record_ms, hp_dropped);
         if (veh_valid) {
             const bool veh_hp_dropped = have_veh_hp && g_prev_veh_hp >= 0 && cur_veh_hp < g_prev_veh_hp;
-            observe_entity_damager(veh, ped, veh, veh_valid, partner_ped, player_ptr, now_ms, pol_cfg, resolve_entity,
+            observe_entity_damager(veh, true, ped, veh, veh_valid, player_is_driver, pveh_dmg_win_ms, player_vkey, player_veh_speed,
+                                   partner_ped, player_ptr, now_ms, pol_cfg, resolve_entity,
                                    g_prev_veh_damager_handle, g_prev_veh_damager_record_ms, veh_hp_dropped);
         }
     } else {
@@ -2110,16 +3342,17 @@ void VISE_CALL on_script_tick(void* /*user*/, double /*dt_seconds*/)
         g_prev_veh_hp = cur_veh_hp;
     }
 
-    // Bounded 8 Hz scan runs BEFORE observe_player_aim_targets so unprovoked muggers aiming at
+    // Bounded micro-batched scan runs BEFORE observe_player_aim_targets so unprovoked muggers aiming at
     // the clean player are registered as pre-hit aggressors before player defensive aim runs.
     if (gameplay_active && !(pol_cfg.protect_only_when_clean && wanted > 0)) {
         if (g_next_threat_scan_ms == 0u) {
-            // Stagger initial volume/itemset allocation + scan past Frame-0 Story Mode handoff.
-            g_next_threat_scan_ms = wall_ms + 250u;
+            // Stagger initial volume/itemset allocation + scan past Story Mode handoff frame.
+            g_next_threat_scan_ms = wall_ms + kInitialScanStaggerMs;
         } else if (wall_ms >= g_next_threat_scan_ms) {
-            g_next_threat_scan_ms = wall_ms + kThreatScanIntervalMs;
-            scan_active_threats(ped, veh, veh_valid, player_is_driver, player_veh_speed,
-                                player_ptr, now_ms, pol_cfg, resolve_entity);
+            const bool cycle_complete = scan_active_threats(
+                ped, veh, veh_valid, pveh_dmg_win_ms, player_vkey, player_is_driver, player_veh_speed,
+                player_ptr, now_ms, pol_cfg, resolve_entity);
+            g_next_threat_scan_ms = wall_ms + (cycle_complete ? kThreatScanIntervalMs : kThreatScanStepIntervalMs);
         }
     } else if ((g_scan_volume != -1 && g_scan_volume != 0) || (g_scan_itemset != 0 && g_scan_itemset != -1)) {
         destroy_scan_resources(true);
@@ -2135,50 +3368,59 @@ void VISE_CALL on_script_tick(void* /*user*/, double /*dt_seconds*/)
         g_PlayerState.aiming_at_innocent.store(false, std::memory_order_relaxed);
     }
 
-    // Track genuine player offenses (splitting hard unrelated offenses from combat/gunfire
-    // that may be legitimate self-defense or Good Samaritan defense against a confirmed threat).
-    bool offense      = false;
-    bool hard_offense = false;
-    bool flag         = false;
+    // Track genuine player offenses strictly during active freeroam gameplay (never during
+    // missions, cutscenes, or when toggled OFF, preventing post-mission hard_offense bleed).
+    if (gameplay_active) {
+        bool offense               = false;
+        const char* hard_reason    = nullptr;
+        bool flag                  = false;
 
-    if (call_native_bool_h(kNatIsPedJacking, ped, flag) && flag)
-        hard_offense = true;
-    if (!hard_offense && call_native_bool_h_i32(kNatIsTrespassingAnyArea, ped, 7, flag) && flag)
-        hard_offense = true;
+        if (call_native_bool_h(kNatIsPedJacking, ped, flag) && flag)
+            hard_reason = "tick_jacking";
+        if (!hard_reason && call_native_bool_h_i32(kNatIsTrespassingAnyArea, ped, 7, flag) && flag)
+            hard_reason = "tick_trespass";
 
-    // Reckless high-speed vehicle collision fallback (when actively driving above CollisionSpeedMps
-    // and no attacker recently damaged the player or player's car; <14 m/s ped strikes & vehicle
-    // vandalism are caught independently by scan_active_threats and Frame-0 SubmitCrime).
-    if (!hard_offense && veh_valid && player_is_driver &&
-        !g_PlayerState.has_any_recent_attacker(pol_cfg, now_ms)) {
-        if (call_native_bool_h(kNatHasEntityCollided, veh, flag) && flag) {
-            if (std::isfinite(player_veh_speed) &&
-                player_veh_speed > g_cfg.collision_speed_mps.load(std::memory_order_relaxed)) {
-                hard_offense = true;
+        // Reckless high-speed vehicle collision fallback (when actively driving above CollisionSpeedMps
+        // and no attacker recently damaged the player or player's car; <14 m/s ped strikes & vehicle
+        // vandalism are caught independently by scan_active_threats and Frame-0 SubmitCrime).
+        if (!hard_reason && veh_valid && player_is_driver &&
+            !g_PlayerState.has_any_recent_attacker(pol_cfg, now_ms)) {
+            if (call_native_bool_h(kNatHasEntityCollided, veh, flag) && flag) {
+                if (std::isfinite(player_veh_speed) &&
+                    player_veh_speed > g_cfg.collision_speed_mps.load(std::memory_order_relaxed)) {
+                    hard_reason = "tick_high_speed_coll";
+                }
             }
         }
-    }
 
-    if (hard_offense) {
-        g_PlayerState.record_hard_offense(now_ms);
-    } else {
-        if (!offense && call_native_bool_h(kNatIsPedShooting, ped, flag) && flag)
-            offense = true;
-        if (!offense && g_cfg.aim_counts_as_offense.load(std::memory_order_relaxed)) {
-            bool armed = false;
-            if (call_native_bool_h_i32(kNatIsPedArmed, ped, kArmedAnyMask, armed) &&
-                should_treat_target_as_weapon_aim(armed) &&
-                call_native_bool_i32(kNatIsPlayerFreeAiming, player_idx, flag) && flag) {
-                offense = true;
-            }
+        bool combat_action = false;
+        if (call_native_bool_h(kNatIsPedShooting, ped, flag) && flag)
+            combat_action = true;
+        if (!combat_action && call_native_bool_h(kNatIsPedInMeleeCombat, ped, flag) && flag)
+            combat_action = true;
+        if (!combat_action && call_native_bool_h_i32_i32(kNatIsPedPerformingMeleeAct, ped, -1, 0, flag) && flag)
+            combat_action = true;
+        if (combat_action) {
+            g_PlayerState.last_combat_action_ms.store(now_ms, std::memory_order_release);
         }
-        if (!offense && call_native_bool_h(kNatIsPedInMeleeCombat, ped, flag) && flag)
-            offense = true;
-        if (!offense && call_native_bool_h_i32_i32(kNatIsPedPerformingMeleeAct, ped, -1, 0, flag) && flag)
-            offense = true;
 
-        if (offense) {
-            g_PlayerState.last_offense_ms.store(now_ms, std::memory_order_release);
+        if (hard_reason != nullptr) {
+            record_hard_offense_logged(now_ms, hard_reason);
+        } else {
+            offense = combat_action;
+            if (!offense && g_cfg.aim_counts_as_offense.load(std::memory_order_relaxed)) {
+                bool armed = false;
+                if (call_native_bool_h_i32(kNatIsPedArmed, ped, kArmedAnyMask, armed) &&
+                    should_treat_target_as_weapon_aim(armed) &&
+                    call_native_bool_i32(kNatIsPlayerFreeAiming, player_idx, flag) && flag) {
+                    offense = true;
+                    g_PlayerState.last_combat_action_ms.store(now_ms, std::memory_order_release);
+                }
+            }
+
+            if (offense) {
+                g_PlayerState.last_offense_ms.store(now_ms, std::memory_order_release);
+            }
         }
     }
 
@@ -2283,6 +3525,13 @@ void __fastcall detour_submit_crime(void* report, void* extra)
         g_PlayerState, pol_cfg, victimless, victim_key, now_ms, crime_hash);
 
     if (decision == CrimeDecision::PassVanilla) {
+        if (g_cfg.debug_log.load(std::memory_order_relaxed)) {
+            log_line(VISE_LOG_DEBUG, false,
+                     "SubmitCrime pass-vanilla: hash=0x%08X victimless=%d victim=0x%llX src=%u evt=%u hard=%d",
+                     crime_hash, victimless ? 1 : 0, static_cast<unsigned long long>(victim_key),
+                     static_cast<unsigned>(report_source), event_type,
+                     g_PlayerState.has_recent_hard_offense(pol_cfg, now_ms) ? 1 : 0);
+        }
         orig(report, extra);
         return;
     }
@@ -2506,6 +3755,10 @@ bool rollback_registrations()
         g_nat_vise_is_mission_active.store(0u, std::memory_order_release);
         // Never invoke game natives during shutdown (off script-tick thread).
         reset_player_state(false);
+        g_last_tick_poll_ms       = 0u;
+        g_was_loading             = false;
+        g_loading_reset_done      = false;
+        g_loading_settle_until_ms = 0u;
         g_find_player_ped.store(nullptr, std::memory_order_release);
         g_resolve_entity_ptr.store(nullptr, std::memory_order_release);
         g_image_base.store(0u, std::memory_order_release);

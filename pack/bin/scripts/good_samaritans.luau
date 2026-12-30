@@ -37,6 +37,7 @@
 --   EVENT::_EVENT_RESET_PED_RESPONSES                   h->
 --   TASK::TASK_COMBAT_PED                               h,h,i32,i32,i32,i32->
 --   TASK::TASK_FLEE_PED                                 h,h,i32,u64->
+--   ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY              h,h,b,b->b   (arg3=bIgnoreVisionCone=false, arg4=bIgnoreSeeingRange=false)
 --   PED::IS_PED_USING_ANY_SCENARIO                      h,b->b
 --   TASK::IS_PED_ACTIVE_IN_SCENARIO                     h,b->b
 
@@ -49,7 +50,8 @@ local SCAN_INTERVAL_SEC = 0.25             -- World scan cadence during calm fre
 local INITIAL_SCAN_STAGGER_SEC = 0.125     -- Out-of-phase with fair_cops (0.25s) & calm_drivers (0.50s)
 local ACTIVE_SCAN_INTERVAL_SEC = 0.20      -- Faster false-aggro & escalation cadence during incidents
 local SCAN_RADIUS_M = 34.0                 -- Bounded sphere radius around player
-local MAX_SCAN_PEDS = 28                   -- Hard cap on peds inspected per scan
+local MAX_SCAN_PEDS = 28                   -- Hard cap on valid living human peds inspected per scan
+local MAX_SCAN_PED_ITEMS = 64              -- Bound raw ped itemset scan so player/partner/dead/animal entries don't starve scan
 local MAX_LOS_CHECKS_PER_SCAN = 10         -- Strict per-scan LOS cap (prevents crowded-street hitches)
 
 -- Tier 2: Security Guards & Bouncers
@@ -82,7 +84,7 @@ local ERROR_LOG_COOLDOWN_SEC = 10.0
 -- Verified GTA VI 1.0.2.1 constants
 local VOL_SPHERE_HASH = 0xE63A0D71         -- joaat("volSphere")
 local ENTITY_TYPE_PED = 1
-local POP_TYPE_MAX_AMBIENT = 5             -- <=5 ambient; >=6 permanent/mission/scripted
+local POP_TYPE_MAX_AMBIENT = 6             -- Binary-verified 1.0.2.1 (0x03C2FD10 LUT 0x06536C64): <=6 ambient; >=7 mission/scripted
 local ARMED_LETHAL = 6                     -- firearm (4) | projectile (2)
 -- Binary-verified 1.0.2.1 eAcquaintanceType (0x1412D1F00 / 0x141289761 / 0x144FE0296):
 -- 0 = None (default unset; NEVER allied!), 1 = Respect, 2 = Like, 3 = Ignore, 4 = Dislike, 5 = Hate.
@@ -119,6 +121,16 @@ local EMS_FIRE_REL_GROUPS: { [number]: boolean } = {
 	[0x94B5389D] = true, -- EMS
 	[0xE609BB4B] = true, -- PARAMEDIC
 	[0xE3D976F3] = true, -- ARMY
+}
+-- Live-verified 1.0.2.1 generic ambient civilian relationship groups.
+-- On live 1.0.2.1, ambient pedestrian group 0x68ECD9C6 returns one-way Respect (1) toward
+-- ambient driver/civilian group 0x6B0618A6 (while reverse is 0=None). Filtering generic
+-- civilian-to-civilian and one-way Respect prevents false alliance skips!
+local GENERIC_CIVILIAN_REL_GROUPS: { [number]: boolean } = {
+	[0x02B8FA80] = true, -- CIVMALE
+	[0x47033600] = true, -- CIVFEMALE
+	[0x68ECD9C6] = true, -- live-observed 1.0.2.1 ambient pedestrian civ group
+	[0x6B0618A6] = true, -- live-observed 1.0.2.1 ambient driver/civ group
 }
 
 -- Verified 1.0.2.1 combat attribute indices (PED::SET_PED_COMBAT_ATTRIBUTES; never calls
@@ -561,11 +573,58 @@ local function is_ped_ems_or_fire(model: string, rel_group: number): boolean
 	return false
 end
 
-local function is_ped_allied(ped_a: string, ped_b: string): boolean
+local function is_custom_rel_group(rel: number): boolean
+	return rel == gs_defender_rel or rel == gs_aggressor_rel or rel == gs_calm_rel
+end
+
+local function is_ped_allied(ped_a: string, ped_b: string, ped_b_orig_rel: number?, ped_a_rel: number?): boolean
+	-- If ped_b was moved into our custom gs_aggressor_rel group, engine GET_RELATIONSHIP_BETWEEN_PEDS
+	-- no longer reflects ped_b's original gang/faction alliance with accomplices. Check original
+	-- non-generic group match first using cached rel_group when available (zero extra native calls).
+	if
+		ped_b_orig_rel ~= nil
+		and ped_b_orig_rel ~= 0
+		and GENERIC_CIVILIAN_REL_GROUPS[ped_b_orig_rel] ~= true
+		and not is_custom_rel_group(ped_b_orig_rel)
+	then
+		local ra = ped_a_rel
+		if ra == nil or ra == 0 then
+			local ok_ra, ra_raw = safe_call("PED::GET_PED_RELATIONSHIP_GROUP_HASH", "h->u32", ped_a)
+			ra = if ok_ra and is_finite_number(ra_raw) then math.floor(ra_raw :: number) else 0
+		end
+		if ra == ped_b_orig_rel then
+			return true
+		end
+	end
+
 	local ok_rel, rel = safe_call("PED::GET_RELATIONSHIP_BETWEEN_PEDS", "h,h->i32", ped_a, ped_b)
-	if ok_rel and is_finite_number(rel) then
-		local r = math.floor(rel :: number)
-		return r >= REL_MIN_ALLIED and r <= REL_MAX_ALLIED
+	if not ok_rel or not is_finite_number(rel) then
+		return false
+	end
+	local r = math.floor(rel :: number)
+	if r < REL_MIN_ALLIED or r > REL_MAX_ALLIED then
+		return false
+	end
+	-- Like (2) is always a genuine alliance (never returned by generic ambient civs).
+	if r == REL_MAX_ALLIED then
+		return true
+	end
+	-- Respect (1): ignore GTA VI 1.0.2.1 generic civilian-to-civilian Respect (e.g. 0x68ECD9C6 ->
+	-- 0x6B0618A6 returns 1 while reverse is 0=None) while keeping real gang/faction & mutual allies.
+	local ok_ra, ra_raw = safe_call("PED::GET_PED_RELATIONSHIP_GROUP_HASH", "h->u32", ped_a)
+	local ok_rb, rb_raw = safe_call("PED::GET_PED_RELATIONSHIP_GROUP_HASH", "h->u32", ped_b)
+	local ra = if ok_ra and is_finite_number(ra_raw) then math.floor(ra_raw :: number) else 0
+	local rb = if ok_rb and is_finite_number(rb_raw) then math.floor(rb_raw :: number) else 0
+	if GENERIC_CIVILIAN_REL_GROUPS[ra] == true and GENERIC_CIVILIAN_REL_GROUPS[rb] == true then
+		return false
+	end
+	if ra ~= 0 and ra == rb and GENERIC_CIVILIAN_REL_GROUPS[ra] ~= true then
+		return true
+	end
+	local ok_rev, rev = safe_call("PED::GET_RELATIONSHIP_BETWEEN_PEDS", "h,h->i32", ped_b, ped_a)
+	if ok_rev and is_finite_number(rev) then
+		local rr = math.floor(rev :: number)
+		return rr >= REL_MIN_ALLIED and rr <= REL_MAX_ALLIED
 	end
 	return false
 end
@@ -573,9 +632,6 @@ end
 -- ============================================================================
 -- Custom Relationship Groups & Reusable Scan Resources (Strict Cleanup)
 -- ============================================================================
-local function is_custom_rel_group(rel: number): boolean
-	return rel == gs_defender_rel or rel == gs_aggressor_rel or rel == gs_calm_rel
-end
 
 local function restore_ped_rel_group(ped: string, orig_rel: number)
 	if not is_entity_alive(ped) then
@@ -1038,7 +1094,7 @@ local function run_false_aggro_shield(
 			if is_ped_targeting_player(sp.ped, player_ped, if inc ~= nil then inc.aggressor else nil) then
 				-- Never defuse a 2nd mugger/accomplice or someone who actually damaged the player!
 				local skip_real_threat = false
-				if inc ~= nil and is_ped_allied(sp.ped, inc.aggressor) then
+				if inc ~= nil and is_ped_allied(sp.ped, inc.aggressor, inc.agg_orig_rel, sp.rel_group) then
 					skip_real_threat = true
 				else
 					local ok_hd, hit_pl = safe_call(
@@ -1105,7 +1161,7 @@ local function run_false_aggro_shield(
 	end
 end
 
-local function is_eligible_civilian_defender(sp: ScannedPed, aggressor: string, agg_armed_lethal: boolean): boolean
+local function is_eligible_civilian_defender(sp: ScannedPed, aggressor: string, agg_armed_lethal: boolean, agg_orig_rel: number?): boolean
 	if not sp.is_ambient or sp.is_cop or sp.is_security or sp.is_ems_fire or sp.is_elderly then
 		return false
 	end
@@ -1147,14 +1203,14 @@ local function is_eligible_civilian_defender(sp: ScannedPed, aggressor: string, 
 		return false
 	end
 	-- Never recruit someone allied with the aggressor (e.g. gang mate)
-	if is_ped_allied(sp.ped, aggressor) then
+	if is_ped_allied(sp.ped, aggressor, agg_orig_rel, sp.rel_group) then
 		return false
 	end
 	return true
 end
 
-local function is_eligible_security_defender(sp: ScannedPed, aggressor: string): boolean
-	-- Allow venue/permanent security guards (pop_type >= 6) in freeroam while keeping story-mission,
+local function is_eligible_security_defender(sp: ScannedPed, aggressor: string, agg_orig_rel: number?): boolean
+	-- Allow venue/permanent security guards (pop_type >= 7) in freeroam while keeping story-mission,
 	-- cop, Contractor, provoked, and aggressor-allied exclusions strictly enforced!
 	if not sp.is_security or sp.is_cop then
 		return false
@@ -1176,7 +1232,7 @@ local function is_eligible_security_defender(sp: ScannedPed, aggressor: string):
 	if ok_rg and ragdoll == true then
 		return false
 	end
-	if is_ped_allied(sp.ped, aggressor) then
+	if is_ped_allied(sp.ped, aggressor, agg_orig_rel, sp.rel_group) then
 		return false
 	end
 	return true
@@ -1234,18 +1290,19 @@ local function recruit_for_incident(
 			break
 		end
 		local sp = entry.sp
-		if is_eligible_security_defender(sp, inc.aggressor) then
+		if is_eligible_security_defender(sp, inc.aggressor, inc.agg_orig_rel) then
 			local can_sense = false
 			if inc.agg_armed_lethal and entry.dist <= SECURITY_EARSHOT_DIST_M then
 				can_sense = true
 			elseif los_budget > 0 then
 				los_budget -= 1
-				local ok_s1, see_agg = safe_call("PED::_CAN_PED_SEE_TARGET_ENTITY", "h,h->b", sp.ped, inc.aggressor)
+				-- Binary-verified 1.0.2.1 (0x03C0D2C0->0x018E53E0): arg3=false enforces ped vision cone, arg4=false enforces seeing range.
+				local ok_s1, see_agg = safe_call("ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY", "h,h,b,b->b", sp.ped, inc.aggressor, false, false)
 				if ok_s1 and see_agg == true then
 					can_sense = true
 				elseif los_budget > 0 then
 					los_budget -= 1
-					local ok_s2, see_pl = safe_call("PED::_CAN_PED_SEE_TARGET_ENTITY", "h,h->b", sp.ped, player_ped)
+					local ok_s2, see_pl = safe_call("ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY", "h,h,b,b->b", sp.ped, player_ped, false, false)
 					can_sense = ok_s2 and see_pl == true
 				end
 			end
@@ -1264,13 +1321,13 @@ local function recruit_for_incident(
 			break
 		end
 		local sp = entry.sp
-		if is_eligible_civilian_defender(sp, inc.aggressor, inc.agg_armed_lethal) then
+		if is_eligible_civilian_defender(sp, inc.aggressor, inc.agg_armed_lethal, inc.agg_orig_rel) then
 			los_budget -= 1
-			local ok_s1, see_agg = safe_call("PED::_CAN_PED_SEE_TARGET_ENTITY", "h,h->b", sp.ped, inc.aggressor)
+			local ok_s1, see_agg = safe_call("ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY", "h,h,b,b->b", sp.ped, inc.aggressor, false, false)
 			local can_see = ok_s1 and see_agg == true
 			if not can_see and los_budget > 0 then
 				los_budget -= 1
-				local ok_s2, see_pl = safe_call("PED::_CAN_PED_SEE_TARGET_ENTITY", "h,h->b", sp.ped, player_ped)
+				local ok_s2, see_pl = safe_call("ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY", "h,h,b,b->b", sp.ped, player_ped, false, false)
 				can_see = ok_s2 and see_pl == true
 			end
 			if can_see then
@@ -1320,10 +1377,10 @@ local function observe_local_player_state(player_idx: number, player_ped: string
 		local_provoked[target_h] = elapsed_sec + LOCAL_PROVOKED_TTL_SEC
 	end
 
-	check_aim_native("PLAYER::GET_ENTITY_PLAYER_IS_FREE_AIMING_AT")
-	-- Unarmed LT focuses/greets peds; only treat GET_PLAYER_TARGET_ENTITY as aim-hostility when armed (mask 7 = melee|proj|firearm).
+	-- Unarmed LT focuses/greets peds; only treat free-aim & target-entity as aim-hostility when armed (mask 7 = melee|proj|firearm).
 	local ok_arm, player_armed = safe_call("WEAPON::IS_PED_ARMED", "h,i32->b", player_ped, 7)
 	if ok_arm and player_armed == true then
+		check_aim_native("PLAYER::GET_ENTITY_PLAYER_IS_FREE_AIMING_AT")
 		check_aim_native("PLAYER::GET_PLAYER_TARGET_ENTITY")
 	end
 
@@ -1395,16 +1452,16 @@ local function is_valid_unprovoked_aggressor(
 	return true
 end
 
-local function classify_unscanned_ped_role(ped: string): (boolean, boolean)
+local function classify_unscanned_ped_role(ped: string): (boolean, boolean, number)
 	local ok_rg, rg_raw = safe_call("PED::GET_PED_RELATIONSHIP_GROUP_HASH", "h->u32", ped)
 	local rel_group = if ok_rg and is_finite_number(rg_raw) then math.floor(rg_raw :: number) else 0
 	local ok_m, m_raw = safe_call("ENTITY::GET_ENTITY_MODEL", "h->u64", ped)
 	local model = if ok_m and type(m_raw) == "string" then string.upper(m_raw :: string) else ""
 	local is_cop = is_ped_cop_or_law(ped, model, rel_group)
 	if is_cop then
-		return true, false
+		return true, false, rel_group
 	end
-	return false, is_ped_security_guard(model, rel_group)
+	return false, is_ped_security_guard(model, rel_group), rel_group
 end
 
 local function detect_unprovoked_aggressor(
@@ -1413,7 +1470,7 @@ local function detect_unprovoked_aggressor(
 	player_veh: string?,
 	scanned: { ScannedPed },
 	by_ped: { [string]: ScannedPed }
-): (string?, boolean, boolean)
+): (string?, boolean, boolean, number)
 	local ib_fresh = is_ib_state_fresh()
 	-- 1. Prefer InnocentBystander.asi's verified unprovoked aggressor list when fresh.
 	--    Prioritize non-security aggressors (and actual recent damagers) over reactive security guards
@@ -1422,16 +1479,18 @@ local function detect_unprovoked_aggressor(
 		local best_non_sec: string? = nil
 		local best_non_sec_armed = false
 		local best_non_sec_hit = false
+		local best_non_sec_rel = 0
 		local fallback_sec: string? = nil
 		local fallback_sec_armed = false
+		local fallback_sec_rel = 0
 
 		for agg_h in ib_aggressors do
 			local sp = by_ped[agg_h]
-			local is_cop: boolean, is_sec: boolean
+			local is_cop: boolean, is_sec: boolean, agg_rel: number
 			if sp ~= nil then
-				is_cop, is_sec = sp.is_cop, sp.is_security
+				is_cop, is_sec, agg_rel = sp.is_cop, sp.is_security, sp.rel_group
 			else
-				is_cop, is_sec = classify_unscanned_ped_role(agg_h)
+				is_cop, is_sec, agg_rel = classify_unscanned_ped_role(agg_h)
 			end
 			if is_valid_unprovoked_aggressor(agg_h, player_ped, partner_ped, is_cop, is_sec, sp) then
 				local armed = if sp ~= nil then sp.armed_lethal else false
@@ -1453,19 +1512,21 @@ local function detect_unprovoked_aggressor(
 						best_non_sec = agg_h
 						best_non_sec_armed = armed
 						best_non_sec_hit = hit
+						best_non_sec_rel = agg_rel
 					end
 				elseif fallback_sec == nil or agg_h < fallback_sec then
 					fallback_sec = agg_h
 					fallback_sec_armed = armed
+					fallback_sec_rel = agg_rel
 				end
 			end
 		end
 
 		if best_non_sec ~= nil then
-			return best_non_sec, best_non_sec_armed, false
+			return best_non_sec, best_non_sec_armed, false, best_non_sec_rel
 		end
 		if fallback_sec ~= nil then
-			return fallback_sec, fallback_sec_armed, true
+			return fallback_sec, fallback_sec_armed, true, fallback_sec_rel
 		end
 	end
 
@@ -1511,11 +1572,11 @@ local function detect_unprovoked_aggressor(
 	end
 	if damager ~= nil then
 		local sp = by_ped[damager]
-		local is_cop: boolean, is_sec: boolean
+		local is_cop: boolean, is_sec: boolean, agg_rel: number
 		if sp ~= nil then
-			is_cop, is_sec = sp.is_cop, sp.is_security
+			is_cop, is_sec, agg_rel = sp.is_cop, sp.is_security, sp.rel_group
 		else
-			is_cop, is_sec = classify_unscanned_ped_role(damager)
+			is_cop, is_sec, agg_rel = classify_unscanned_ped_role(damager)
 		end
 		if is_valid_unprovoked_aggressor(damager, player_ped, partner_ped, is_cop, is_sec, sp) then
 			local armed = if sp ~= nil then sp.armed_lethal else false
@@ -1523,7 +1584,7 @@ local function detect_unprovoked_aggressor(
 				local ok_al, al = safe_call("WEAPON::IS_PED_ARMED", "h,i32->b", damager, ARMED_LETHAL)
 				armed = ok_al and al == true
 			end
-			return damager, armed, is_sec
+			return damager, armed, is_sec, agg_rel
 		end
 	end
 
@@ -1562,13 +1623,13 @@ local function detect_unprovoked_aggressor(
 					end
 				end
 				if threatening then
-					return sp.ped, sp.armed_lethal, sp.is_security
+					return sp.ped, sp.armed_lethal, sp.is_security, sp.rel_group
 				end
 			end
 		end
 	end
 
-	return nil, false, false
+	return nil, false, false, 0
 end
 
 -- ============================================================================
@@ -1595,9 +1656,12 @@ local function collect_nearby_peds(
 	if ok_fill and is_finite_number(found) and (found :: number) > 0 then
 		local ok_sz, sz_raw = safe_call("ITEMSETS::GET_ITEMSET_SIZE", "i32->i32", iset)
 		local total = if ok_sz and is_finite_number(sz_raw) then math.floor(sz_raw :: number) else math.floor(found :: number)
-		local limit = math.min(total, MAX_SCAN_PEDS)
+		local raw_limit = math.min(total, MAX_SCAN_PED_ITEMS)
 
-		for i = 0, limit - 1 do
+		for i = 0, raw_limit - 1 do
+			if #list >= MAX_SCAN_PEDS then
+				break
+			end
 			local ok_it, item = safe_call("ITEMSETS::GET_INDEXED_ITEM_IN_ITEMSET", "i32,i32->i32", i, iset)
 			if ok_it and is_finite_number(item) and (item :: number) ~= 0 then
 				local ok_e, ped_raw = safe_call("MISC::_GET_ENTITY_FROM_ITEM", "i32->h", math.floor(item :: number))
@@ -1947,7 +2011,7 @@ local function scan_world(player_idx: number, player_ped: string)
 		return
 	end
 
-	local agg_h, agg_armed, agg_is_sec = detect_unprovoked_aggressor(player_ped, partner_ped, player_veh, scanned, by_ped)
+	local agg_h, agg_armed, agg_is_sec, agg_orig_rel = detect_unprovoked_aggressor(player_ped, partner_ped, player_veh, scanned, by_ped)
 	if agg_h == nil then
 		-- Solves @TheOnlyDSC one-shot fast-kill case: mugger died in <0.25s before we started an
 		-- incident, while IB still confirms clean self-defense -> run False-Aggro Shield NOW!
@@ -1974,7 +2038,7 @@ local function scan_world(player_idx: number, player_ped: string)
 		id = next_incident_id,
 		aggressor = agg_h,
 		agg_is_security = agg_is_sec,
-		agg_orig_rel = 0,
+		agg_orig_rel = if not is_custom_rel_group(agg_orig_rel) then agg_orig_rel else 0,
 		agg_rel_applied = false,
 		agg_armed_lethal = agg_armed,
 		started_sec = elapsed_sec,
@@ -2106,6 +2170,14 @@ if vise and vise.events and vise.events.on then
 		if type(payload) ~= "table" then
 			return
 		end
+		if payload.enabled == false then
+			ib_clean_victim = false
+			ib_hard_offense = false
+			ib_updated_sec = -1000.0
+			ib_aggressors = {}
+			ib_provoked = {}
+			return
+		end
 		ib_clean_victim = payload.clean_victim == true
 		ib_hard_offense = payload.hard_offense == true
 		ib_updated_sec = elapsed_sec
@@ -2211,7 +2283,7 @@ end
 
 log_info(
 	string.format(
-		"loaded (security=%d%% cap=%d, civilians=%d%% cap=%d, false_aggro_shield=%.0fm, scan=%.2fs)",
+		"loaded v1.1.1 (security=%d%% cap=%d, civilians=%d%% cap=%d, false_aggro_shield=%.0fm, scan=%.2fs)",
 		SECURITY_INTERVENE_PCT,
 		MAX_SECURITY_DEFENDERS,
 		CIVILIAN_INTERVENE_PCT,

@@ -1,32 +1,35 @@
-// CutscenePhotoCam.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (v3.4.0)
+// CutscenePhotoCam.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (v3.5.1)
 //
 // Turns GTA VI's native Photo Mode into a true zero-jump free camera EVERYWHERE —
 // normal gameplay (on-foot and in-vehicle) AND cutscenes, load-in city cinematics,
 // scripted scenes, and cinematic cameras — while preserving 100% of native Photo Mode
 // features (Lens/FOV, DOF/Aperture/Focus, Roll, Filters, Lightbox/Positioned Light
 // editing, Hide HUD, Capture, Reset Camera, live Free Cam <-> vanilla Orbit Cam
-// switching in normal gameplay Photo Mode, and crisp DLSS + Ray Reconstruction + Raw
-// Reflections + Frame Generation while moving):
+// switching in normal gameplay Photo Mode, Photo-Mode-ONLY Time & Weather scrubbing
+// with guaranteed bit-exact restore on exit, and crisp DLSS + Ray Reconstruction +
+// Raw Reflections + Frame Generation while moving):
 //
 //   1. camPhotoModeDirector::UpdateState (RVA 0x03223910):
 //      Unlocks capability flags so EnsureCamera always instantiates full Photo Mode camera
 //      0x12FB39D9 (instead of fixed 0x7FCBDB51) across both normal gameplay (when
 //      GameplayFreeCam=1) and Cutscene (0x80) / Script (0x40) / Cinematic (0x20) directors,
-//      while keeping fixed-preview UI screens (photo_flags & 0x10) untouched.
+//      while keeping fixed-preview UI screens (photo_flags & 0x10) untouched and triggering
+//      guaranteed Time & Weather snapshot restore BEFORE script ticks resume on exit.
 //   2. PhotoCam_0x12FB39D9::Update (RVA 0x03222D50):
-//      Active for every unlocked Photo Mode free-cam session:
+//      Active for every unlocked Photo Mode free-cam session (plus Photo-Mode-ONLY Time &
+//      Weather scrubbing across BOTH Free Cam and Vanilla Orbit Cam):
 //        - Temporarily sets [cam + 0xC4] (camFrame::m_Flags) |= 0x04 ONLY during orig(cam)
-//          so 0x03222E06 skips player-ped orbit tether / collision pull-in / rewind, then
-//          immediately clears the cut bits (0x0C) on normal moving/idle frames! Leaving
-//          camFrame::FLAG_HAS_CUT_POSITION (0x04) set after orig(cam) caused CViewport::
-//          SetFromCamFrame (0x00874F5D / 0x008753C3) and 0x00347E57 to invalidate prev-view
-//          motion vectors and assert DLSSNR.Reset on every moving frame (root cause of
-//          DLSS/Ray Reconstruction blur/grain during Free Cam motion).
+//          when NOT editing a Lightbox (pre_light_editing == false) so 0x03222E06 skips
+//          player-ped orbit tether / collision pull-in / rewind, then clears ONLY the 0x04
+//          bit we injected on normal moving/idle frames while NEVER stripping bit 0x08
+//          (FLAG_HAS_CUT_ORIENTATION / SetOrbitOrient). Keeps DLSS/Ray Reconstruction/FG
+//          temporal motion vectors intact while letting Lightbox rotate/aim run natively.
 //        - Supports live Free Cam <-> vanilla Orbit Cam toggle during normal gameplay Photo
 //          Mode via ToggleKey (End) or configurable PadModeToggle (default BACK/View on
-//          clean-release when Start/LB/RB are NOT held — zero chord race with VODKA
-//          LB+RB+Back or Moonlight Back+Start, and leaving L3=Reset Camera & R3=Warp Light
-//          100% untouched), with 0.00 m / 0.00 deg live-frame recapture on Orbit -> Free.
+//          clean-release when Start/LB/RB are NOT held and no BACK+env scrub fired — zero
+//          chord race with VODKA LB+RB+Back or Moonlight Back+Start, and leaving L3=Reset
+//          Camera & R3=Warp Light 100% untouched), with 0.00 m / 0.00 deg live-frame
+//          recapture on Orbit -> Free.
 //        - Honors Positioned Light / Lightbox editing ([g_PhotoStudioLightingMgr + 0x58]),
 //          modal AlertScreen, and director camera-move lock refcount ([dir + 0x430]) across
 //          BOTH gameplay AND cutscene Photo Mode, freezing Free Cam at its exact pose on
@@ -44,10 +47,20 @@
 //          (0.35x), native Reset Camera (L3 / Ctrl via [dir+0x436] & 0x08) snaps back to
 //          exact entry pose (zero raw Arrows/E/R/Q bindings.ini clashes!), clamped to a
 //          generous sphere (FreeCamRadius=60m) centered on the exact entry camera position.
+//        - Photo-Mode-ONLY Time & Weather scrubbing (zero bleed outside Photo Mode):
+//          Controller BACK + RT/LT (time), BACK + LS Left/Right (weather preset), BACK +
+//          LS Down hold (reset); Keyboard ,/. (time, Shift=+-60m), -/= (weather), / (reset).
+//          Lazy snapshot captured ONLY on first scrub; exact restore on all 6 exit triggers.
 //   3. camPhotoModeSettingsBehavior::OnActivate (RVA 0x0425CBA0):
 //      Ensures [minFov, maxFov] always encloses the exact entry live FOV and raises narrow
 //      telephoto maxFov caps to at least MinWideFovDeg (75 deg), re-normalizing params[4]
 //      so entry stays at exact live FOV (0.00 deg jump) while allowing zooming narrower & wider.
+//   4. CWeather::Update (RVA 0x00B0C990):
+//      100% untouched pass-through when g_weather_refresh_frames <= 0; when Photo Mode
+//      weather scrubbing or restore pulses a refresh, temporarily clears the 3 pause bytes
+//      and sets weather-frozen [0x0AB461D0]=1 strictly around orig() so volumetric clouds,
+//      fog, rain, wetness, and sky dome update visually while Photo Mode stays paused, then
+//      immediately restores all 4 exact saved bytes.
 //
 // Zero DX12 swapchain hooks, zero overlay UI, 100% runtime-only (zero save writes),
 // fail-closed on any build/signature mismatch, clean unload on shutdown.
@@ -81,7 +94,7 @@
 namespace {
 
 constexpr const char* kPluginName    = "CutscenePhotoCam";
-constexpr const char* kPluginVersion = "3.4.0";
+constexpr const char* kPluginVersion = "3.5.1";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 constexpr float kPi     = 3.14159265358979323846f;
@@ -111,6 +124,7 @@ constexpr uint64_t kRvaUpdateState          = 0x03223910ull; // camPhotoModeDire
 constexpr uint64_t kRvaEnsureCamera         = 0x03223F60ull; // camPhotoModeDirector::CreateCameraSelect
 constexpr uint64_t kRvaPhotoCamUpdate       = 0x03222D50ull; // PhotoCam_0x12FB39D9::Update
 constexpr uint64_t kRvaSettingsOnActivate   = 0x0425CBA0ull; // camPhotoModeSettingsBehavior::OnActivate
+constexpr uint64_t kRvaWeatherUpdate        = 0x00B0C990ull; // CWeather::Update
 constexpr uint64_t kRvaGetPhotoModeDirector = 0x04E6BE00ull; // returns [base + 0x098C14C8]
 constexpr uint64_t kRvaGetActiveDirector    = 0x050EA1C0ull; // returns [base + 0x098C14E8]
 constexpr uint64_t kRvaIsPhotoPauseActive   = 0x00885D90ull; // reads [base + 0x0A02CF1C] & 0x20
@@ -120,10 +134,41 @@ constexpr uint64_t kRvaSetLightEditingField = 0x01419670ull; // writes byte [g_P
 constexpr uint64_t kRvaPhotoModeDirectorPtr = 0x098C14C8ull;
 constexpr uint64_t kRvaActiveDirectorPtr    = 0x098C14E8ull;
 constexpr uint64_t kRvaPhotoModeFlags       = 0x0A02CF1Cull;
-constexpr uint64_t kRvaPhotoLightMgrPtr     = 0x0A02D000ull; // g_PhotoStudioLightingMgr* (+0x58 u8 editing, +0x5C i32 activeIdx)
+constexpr uint64_t kRvaPhotoLightMgrPtr     = 0x0A02D000ull; // g_PhotoStudioLightingMgr* (+0x28 entries, +0x30 u16 count, +0x58 u8 editing, +0x5C i32 activeIdx)
+constexpr size_t   kOffPhotoLightEntries    = 0x28u;
+constexpr size_t   kOffPhotoLightCount      = 0x30u; // uint16_t RAGE atArray count (verified at 0x03185736)
 constexpr size_t   kOffPhotoLightEditing    = 0x58u;
+constexpr size_t   kOffPhotoLightActiveIdx  = 0x5Cu;
+constexpr size_t   kSizePhotoLightEntry     = 0x90u;
+constexpr size_t   kOffLightEntryPos        = 0x10u;
+constexpr size_t   kOffLightEntryDir        = 0x20u;
+constexpr int32_t  kMaxPhotoLightEntries    = 64;
 constexpr uint64_t kRvaAlertScreenMgrPtr    = 0x09E24DF8ull; // g_AlertScreenMgr* (+0x14 u32 active)
 constexpr size_t   kOffAlertScreenActive    = 0x14u;
+
+// Verified 1.0.2.1 Clock, Weather, and Pause globals (Photo-Mode-ONLY Time & Weather scrub).
+constexpr uint64_t kRvaClockHour              = 0x0AB5CDD0ull; // int32_t [0..23]
+constexpr uint64_t kRvaClockMin               = 0x0AB5CDD4ull; // int32_t [0..59]
+constexpr uint64_t kRvaClockSec               = 0x0AB5CDD8ull; // int32_t [0..59]
+constexpr uint64_t kRvaClockMs                = 0x0AB5CDDCull; // int32_t [0..999]
+constexpr uint64_t kRvaWeatherCount           = 0x0AB45E80ull; // uint32_t weather entry count
+constexpr uint64_t kRvaWeatherTablePtr        = 0x0AB45EB8ull; // WeatherEntry* (stride 0x38, +0x00 joaat hash)
+constexpr size_t   kSizeWeatherEntry          = 0x38u;
+constexpr uint32_t kMaxWeatherTableScan       = 512u;
+constexpr uint64_t kRvaWeatherPrevIdx         = 0x0AB46190ull; // int32_t
+constexpr uint64_t kRvaWeatherNextIdx         = 0x0AB46194ull; // int32_t
+constexpr uint64_t kRvaWeatherInterp          = 0x0AB46198ull; // float
+// NOTE (v3.5.1): Intentionally do NOT snapshot/restore prev-frame cache (0x0AB4619C..0x0AB461A4)
+// so CWeather::Update detects prev_frame != current on restore and fires native weather-change callbacks.
+constexpr uint64_t kRvaWeatherPersist         = 0x0AB461ACull; // uint8_t
+constexpr uint64_t kRvaWeatherExtraIdx        = 0x0AB461B0ull; // int32_t
+constexpr uint64_t kRvaWeatherExtraState      = 0x0AB461B4ull; // uint32_t[6] (0x0AB461B4..0x0AB461CB)
+constexpr uint64_t kRvaWeatherOverrideIdx     = 0x0AB461CCull; // int32_t
+constexpr uint64_t kRvaWeatherFrozen          = 0x0AB461D0ull; // uint8_t
+constexpr uint64_t kRvaWeatherForceIdx        = 0x0AB46418ull; // int32_t
+constexpr uint64_t kRvaWeatherPauseByte0      = 0x0ABBE2E0ull; // uint8_t checked at CWeather::Update +0x06
+constexpr uint64_t kRvaWeatherPauseByte1      = 0x07446278ull; // uint8_t checked via 0x04F7B6A0
+constexpr uint64_t kRvaWeatherPauseByte2      = 0x0ABBE2E1ull; // uint8_t checked at CWeather::Update +0x20
 
 // Verified camPhotoModeDirector member offsets (1.0.2.1).
 constexpr size_t kOffDirectorState        = 0x258u; // int32_t (1=active, 3=inactive)
@@ -208,6 +253,81 @@ constexpr std::array<uint8_t, 14> kSigSetLightEditing = {
 constexpr std::array<uint8_t, 4> kSigSetLightEditingField = {
     0x88, 0x51, 0x58, 0xC3
 };
+constexpr std::array<uint8_t, 16> kSigWeatherUpdate = {
+    0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x80, 0x3D,
+    0x43, 0x19, 0x0B, 0x0A, 0x00, 0x0F, 0x85, 0xA8
+};
+
+// Curated GTA VI 1.0.2.1 weather presets (resolved dynamically by JOAAT hash from g_WeatherTable,
+// never hardcoded indices). First 12 are default; last 4 enabled only when IncludeExtremeWeather=1.
+struct WeatherPresetDef {
+    const char* name;
+    uint32_t    hash;
+    bool        extreme;
+};
+
+constexpr std::array<WeatherPresetDef, 16> kWeatherPresetDefs = {{
+    { "Clear",          0xF5A87B65u, false },
+    { "Sunny",          0x614A1F91u, false },
+    { "Clouds",         0x30FDAF5Cu, false },
+    { "Overcast",       0xBB898D2Du, false },
+    { "Dark Overcast",  0x19D4F1D9u, false },
+    { "Misty",          0x5974E8E5u, false },
+    { "Fog",            0xD61BDE01u, false },
+    { "Drizzle",        0x995C7F44u, false },
+    { "Shower",         0xE72679D5u, false },
+    { "Rain",           0x54A69840u, false },
+    { "Thunder",        0xB677829Fu, false },
+    { "Thunderstorm",   0x7C1C4A13u, false },
+    { "Tropical Storm", 0x06695AA4u, true  },
+    { "Hurricane",      0x320D0951u, true  },
+    { "Sandstorm",      0xB17F6111u, true  },
+    { "Hail",           0x75A9E268u, true  },
+}};
+
+struct ResolvedWeatherPreset {
+    const char* name  = nullptr;
+    uint32_t    hash  = 0u;
+    int32_t     index = -1;
+};
+
+struct ClockHMSM {
+    int32_t hour = 0;
+    int32_t min  = 0;
+    int32_t sec  = 0;
+    int32_t ms   = 0;
+};
+
+struct PhotoEnvSnapshot {
+    int32_t  clock_hour              = 0;
+    int32_t  clock_min               = 0;
+    int32_t  clock_sec               = 0;
+    int32_t  clock_ms                = 0;
+    int32_t  weather_prev_idx        = 0;
+    int32_t  weather_next_idx        = 0;
+    float    weather_interp          = 0.0f;
+    uint8_t  weather_persist         = 0u;
+    int32_t  weather_extra_idx       = -1;
+    uint32_t weather_extra_state[6]  = {};
+    int32_t  weather_override_idx    = -1;
+    uint8_t  weather_frozen          = 0u;
+    int32_t  weather_force_idx       = -1;
+};
+
+struct EnvInputState {
+    uint64_t last_qpc               = 0u;
+    int      pad_time_dir           = 0;
+    float    pad_time_hold_sec      = 0.0f;
+    int      pad_weather_dir        = 0;
+    float    pad_weather_repeat_sec = 0.0f;
+    float    pad_reset_hold_sec     = 0.0f;
+    bool     pad_reset_fired        = false;
+    int      kb_time_dir            = 0;
+    float    kb_time_hold_sec       = 0.0f;
+    int      kb_weather_dir         = 0;
+    float    kb_weather_repeat_sec  = 0.0f;
+    bool     kb_reset_was_down      = false;
+};
 
 // Minimal XInput structs (resolved dynamically so zero extra import dependencies).
 struct XInputGamepad {
@@ -237,6 +357,7 @@ constexpr uint16_t kPadDefaultModeToggle = kPadBack;
 using UpdateStateFn        = void(__fastcall*)(void* dir);
 using PhotoCamUpdateFn     = void(__fastcall*)(void* cam);
 using SettingsOnActivateFn = void(__fastcall*)(void* beh);
+using WeatherUpdateFn      = void(__fastcall*)();
 using IsAFn                = uint8_t(__fastcall*)(const void* obj, uint32_t class_hash);
 using XInputGetStateFn     = uint32_t(WINAPI*)(uint32_t dwUserIndex, XInputState* pState);
 
@@ -270,9 +391,12 @@ struct FreeCamState {
     bool     set_flag_0x04      = false;
 };
 
+constexpr uint64_t kPadBackTapMaxMs = 350u; // max clean tap duration for BACK when EnableEnvScrub=1
+
 struct PadToggleReleaseState {
-    bool armed        = false; // target combo pressed cleanly without forbidden chord modifiers
-    bool contaminated = false; // forbidden chord button seen before full release
+    bool     armed        = false; // target combo pressed cleanly without forbidden chord modifiers
+    bool     contaminated = false; // forbidden chord button or env scrub seen before full release
+    uint64_t press_ms     = 0u;    // GetTickCount64() timestamp when armed (caps long BACK holds)
 };
 
 // Global hook/lifecycle state.
@@ -280,18 +404,27 @@ vise::Host    g_host{};
 vise_handle_t g_hook_update_state{};
 vise_handle_t g_hook_photo_cam_update{};
 vise_handle_t g_hook_settings_activate{};
+vise_handle_t g_hook_weather_update{};
+vise_handle_t g_tick_handle{};
 
 UpdateStateFn        g_orig_update_state      = nullptr;
 PhotoCamUpdateFn     g_orig_photo_cam_update  = nullptr;
 SettingsOnActivateFn g_orig_settings_activate = nullptr;
+WeatherUpdateFn      g_orig_weather_update    = nullptr;
 XInputGetStateFn     g_xinput_get_state       = nullptr;
 
 std::atomic<bool>     g_shutting_down{false};
 std::atomic<uint32_t> g_hook_in_flight{0u};
+std::atomic<uint32_t> g_tick_in_flight{0u};
 
 struct ActiveHookScope {
     ActiveHookScope() noexcept  { g_hook_in_flight.fetch_add(1u, std::memory_order_acq_rel); }
     ~ActiveHookScope() noexcept { g_hook_in_flight.fetch_sub(1u, std::memory_order_release); }
+};
+
+struct ActiveTickScope {
+    ActiveTickScope() noexcept  { g_tick_in_flight.fetch_add(1u, std::memory_order_acq_rel); }
+    ~ActiveTickScope() noexcept { g_tick_in_flight.fetch_sub(1u, std::memory_order_release); }
 };
 
 std::atomic<uint64_t> g_image_base{0u};
@@ -310,8 +443,34 @@ std::atomic<bool>     g_debug_log{false};
 std::atomic<int>      g_toggle_vk{VK_END};
 std::atomic<uint16_t> g_pad_mode_toggle_mask{kPadDefaultModeToggle};
 
+// [Environment] Photo-Mode-ONLY Time & Weather scrubbing configuration.
+std::atomic<bool>  g_enable_env_scrub{true};
+std::atomic<float> g_time_scrub_hours_per_sec{3.0f};
+std::atomic<int>   g_time_step_minutes{15};
+std::atomic<bool>  g_include_extreme_weather{false};
+
 std::atomic<bool> g_xinput_resolve_tried{false};
 std::atomic<bool> g_light_mgr_verified{false};
+std::atomic<bool> g_env_globals_verified{false};
+
+// Photo-Mode-ONLY Time & Weather runtime state (lazy snapshot, atomic idempotent restore).
+std::atomic<int32_t>  g_weather_refresh_frames{0};
+std::atomic<bool>     g_env_dirty{false};
+std::atomic<void*>    g_env_last_cam{nullptr};
+std::mutex            g_env_mutex;
+PhotoEnvSnapshot      g_env_snapshot{};
+double                g_env_time_minutes   = 0.0;
+bool                  g_env_time_active    = false;
+int32_t               g_env_weather_cursor = -1;
+std::array<ResolvedWeatherPreset, 16> g_weather_presets{};
+size_t                g_weather_preset_count  = 0u;
+uint64_t              g_weather_table_cached  = 0u;
+uint32_t              g_weather_count_cached  = 0u;
+EnvInputState         g_env_input{};
+uint64_t              g_last_lightbox_diag_ms = 0u;
+uint64_t              g_last_time_log_ms      = 0u;
+std::atomic<uint64_t> g_env_scrub_count{0u};
+std::atomic<uint64_t> g_env_restore_count{0u};
 
 // State accessed on the game's camera update thread (shared fields synchronized via atomics/mutex).
 std::atomic<void*> g_photo_dir{nullptr};
@@ -623,6 +782,12 @@ void load_config(const std::wstring& ini_path)
     const float min_wide_fov   = read_ini_float(ini_path, L"General", L"MinWideFovDeg", 75.0f, 40.0f, 110.0f);
     const bool  debug_log      = GetPrivateProfileIntW(L"General", L"DebugLog", 0, ini_path.c_str()) != 0;
 
+    const bool  enable_env_scrub   = GetPrivateProfileIntW(L"Environment", L"EnableEnvScrub", 1, ini_path.c_str()) != 0;
+    const float time_scrub_hps     = read_ini_float(ini_path, L"Environment", L"TimeScrubHoursPerSec", 3.0f, 0.25f, 24.0f);
+    const int   time_step_min_raw  = GetPrivateProfileIntW(L"Environment", L"TimeStepMinutes", 15, ini_path.c_str());
+    const int   time_step_min      = std::clamp(time_step_min_raw, 1, 180);
+    const bool  include_extreme_wx = GetPrivateProfileIntW(L"Environment", L"IncludeExtremeWeather", 0, ini_path.c_str()) != 0;
+
     wchar_t key_w[64] = {};
     GetPrivateProfileStringW(L"General", L"ToggleKey", L"END", key_w, static_cast<DWORD>(std::size(key_w)), ini_path.c_str());
     char key_utf8[64] = {};
@@ -650,13 +815,19 @@ void load_config(const std::wstring& ini_path)
     g_debug_log.store(debug_log, std::memory_order_relaxed);
     g_toggle_vk.store(vk, std::memory_order_relaxed);
     g_pad_mode_toggle_mask.store(pad_mask, std::memory_order_relaxed);
+    g_enable_env_scrub.store(enable_env_scrub, std::memory_order_relaxed);
+    g_time_scrub_hours_per_sec.store(time_scrub_hps, std::memory_order_relaxed);
+    g_time_step_minutes.store(time_step_min, std::memory_order_relaxed);
+    g_include_extreme_weather.store(include_extreme_wx, std::memory_order_relaxed);
 
     log_line(VISE_LOG_INFO, true,
-             "config: Enabled=%d GameplayFreeCam=%d OverrideScriptLocks=%d PreservePose=%d FreeCamRadius=%.1fm Speed=%.1fm/s LookSpeed=%.2frad/s MinWideFov=%.1f DebugLog=%d ToggleKey=%s (vk=0x%02X) PadModeToggle=%s (0x%04X)",
+             "config: Enabled=%d GameplayFreeCam=%d OverrideScriptLocks=%d PreservePose=%d FreeCamRadius=%.1fm Speed=%.1fm/s LookSpeed=%.2frad/s MinWideFov=%.1f DebugLog=%d ToggleKey=%s (vk=0x%02X) PadModeToggle=%s (0x%04X) EnvScrub=%d TimeHps=%.2f TimeStep=%dm ExtremeWx=%d",
              enabled ? 1 : 0, gameplay_fc ? 1 : 0, override_locks ? 1 : 0, preserve_pose ? 1 : 0,
              static_cast<double>(radius_m), static_cast<double>(speed_mps), static_cast<double>(look_speed_rps),
              static_cast<double>(min_wide_fov),
-             debug_log ? 1 : 0, key_label.c_str(), vk, pad_label.c_str(), static_cast<unsigned>(pad_mask));
+             debug_log ? 1 : 0, key_label.c_str(), vk, pad_label.c_str(), static_cast<unsigned>(pad_mask),
+             enable_env_scrub ? 1 : 0, static_cast<double>(time_scrub_hps), time_step_min,
+             include_extreme_wx ? 1 : 0);
 }
 
 // ---- Memory, XInput & signature verification --------------------------------------------------
@@ -989,13 +1160,18 @@ void* get_live_photo_dir();
 bool is_alert_screen_active();
 bool is_positioned_light_editing_active();
 bool is_dir_move_locked(const uint8_t* dir, int32_t& out_ref2) noexcept;
+bool restore_env_snapshot_if_dirty(const char* reason);
+void reset_env_input_state();
 
 // Clean-release trigger for PadModeToggle (eliminates rising-edge chord race with
-// VODKA LB+RB+Back and Moonlight Back+Start when PadModeToggle=BACK or START).
+// VODKA LB+RB+Back and Moonlight Back+Start when PadModeToggle=BACK or START, and caps
+// hold duration at 350ms when BACK also acts as the Photo Mode Time/Weather modifier).
 bool update_pad_toggle_release(
     PadToggleReleaseState& st,
     uint16_t               buttons,
-    uint16_t               pad_mask) noexcept
+    uint16_t               pad_mask,
+    uint64_t               now_ms,
+    bool                   enforce_tap_max_ms) noexcept
 {
     if (pad_mask == 0u) {
         st = {};
@@ -1015,18 +1191,24 @@ bool update_pad_toggle_release(
     if (bad_down) {
         st.armed        = false;
         st.contaminated = true;
+        st.press_ms     = 0u;
         return false;
     }
     if (mask_down) {
-        if (!st.contaminated) {
-            st.armed = true;
+        if (!st.contaminated && !st.armed) {
+            st.armed    = true;
+            st.press_ms = now_ms;
         }
         return false;
     }
     if (!any_mask_down) {
-        const bool fire = st.armed && !st.contaminated;
+        bool fire = st.armed && !st.contaminated;
+        if (fire && enforce_tap_max_ms) {
+            fire = (st.press_ms > 0u) && (now_ms >= st.press_ms) && ((now_ms - st.press_ms) <= kPadBackTapMaxMs);
+        }
         st.armed        = false;
         st.contaminated = false;
+        st.press_ms     = 0u;
         return fire;
     }
     return false;
@@ -1046,19 +1228,23 @@ void poll_toggle_hotkey()
         s_last_summary_ms = now;
     } else if ((now - s_last_summary_ms) >= 300000u) {
         s_last_summary_ms = now;
-        const uint64_t u = g_unlock_count.load(std::memory_order_relaxed);
-        const uint64_t f = g_freecam_frames.load(std::memory_order_relaxed);
-        const uint64_t t = g_mode_toggles.load(std::memory_order_relaxed);
-        const uint64_t l = g_light_lock_frames.load(std::memory_order_relaxed);
-        const uint64_t tot = u + f + t + l;
+        const uint64_t u  = g_unlock_count.load(std::memory_order_relaxed);
+        const uint64_t f  = g_freecam_frames.load(std::memory_order_relaxed);
+        const uint64_t t  = g_mode_toggles.load(std::memory_order_relaxed);
+        const uint64_t l  = g_light_lock_frames.load(std::memory_order_relaxed);
+        const uint64_t es = g_env_scrub_count.load(std::memory_order_relaxed);
+        const uint64_t er = g_env_restore_count.load(std::memory_order_relaxed);
+        const uint64_t tot = u + f + t + l + es + er;
         if (tot != s_last_sum_total) {
             s_last_sum_total = tot;
             log_line(VISE_LOG_INFO, false,
-                     "periodic summary: unlocks=%llu freecam_frames=%llu mode_toggles=%llu light_lock_frames=%llu",
+                     "periodic summary: unlocks=%llu freecam_frames=%llu mode_toggles=%llu light_lock_frames=%llu env_scrubs=%llu env_restores=%llu",
                      static_cast<unsigned long long>(u),
                      static_cast<unsigned long long>(f),
                      static_cast<unsigned long long>(t),
-                     static_cast<unsigned long long>(l));
+                     static_cast<unsigned long long>(l),
+                     static_cast<unsigned long long>(es),
+                     static_cast<unsigned long long>(er));
         }
     }
 
@@ -1088,6 +1274,10 @@ void poll_toggle_hotkey()
             } else if (act == ToggleKeyAction::TogglePluginEnabled) {
                 const bool next = !g_enabled.load(std::memory_order_relaxed);
                 g_enabled.store(next, std::memory_order_relaxed);
+                if (!next) {
+                    (void)restore_env_snapshot_if_dirty("live_disable");
+                    reset_env_input_state();
+                }
                 log_line(VISE_LOG_INFO, true, "live toggle -> %s", next ? "ENABLED" : "DISABLED");
             } else if (in_any_photo_mode && !ui_locked && g_debug_log.load(std::memory_order_relaxed)) {
                 log_line(VISE_LOG_DEBUG, false,
@@ -1114,11 +1304,18 @@ void poll_toggle_hotkey()
                 combined_buttons |= pad.Gamepad.wButtons;
             }
         }
-        if (update_pad_toggle_release(g_pad_toggle_state, combined_buttons, pad_mask)) {
+        const bool cap_tap_ms = g_enable_env_scrub.load(std::memory_order_relaxed) && (pad_mask == kPadBack);
+        if (update_pad_toggle_release(g_pad_toggle_state, combined_buttons, pad_mask, now, cap_tap_ms)) {
             toggle_gameplay_photo_mode("gamepad");
         }
-    } else {
+    } else if (!in_any_photo_mode) {
         g_pad_toggle_state = {};
+    } else {
+        // Keep contaminated=true while temporarily locked (AlertScreen / Lightbox / move-lock)
+        // inside Photo Mode so releasing BACK after leaving a modal never fires a toggle.
+        g_pad_toggle_state.armed        = false;
+        g_pad_toggle_state.contaminated = true;
+        g_pad_toggle_state.press_ms     = 0u;
     }
 }
 
@@ -1244,6 +1441,657 @@ void reset_freecam_state()
     g_input_lock_logged = false;
 }
 
+// ---- Item 5: Post-Update camFrame::m_Flags preservation & Lightbox telemetry ------------------
+
+// Computes post-orig(cam) camFrame::m_Flags ([cam + 0xC4]).
+// - Preserves DLSS/Ray Reconstruction/FG temporal motion vectors on normal moving frames by
+//   clearing ONLY kCamFlagHasCutPos (0x04) that we injected before orig(cam).
+// - NEVER strips kCamFlagHasCutOrient (0x08 / SetOrbitOrient) when light_editing == true,
+//   when (orig_upd_flags & 0x08) != 0, or when ((post_upd_flags & 0x08) != 0 && !did_reset).
+// - Asserts kCamFlagCutMask (0x0C) on single-frame Reset Camera teleports (did_reset).
+[[nodiscard]] inline constexpr uint16_t compute_post_cam_update_flags(
+    uint16_t orig_upd_flags,
+    uint16_t post_upd_flags,
+    bool     injected_cut_pos,
+    bool     light_editing,
+    bool     did_reset,
+    bool     is_entry_frame,
+    bool     is_live_reentry_from_orbit) noexcept
+{
+    if (did_reset) {
+        return static_cast<uint16_t>(post_upd_flags | kCamFlagCutMask);
+    }
+    uint16_t out = post_upd_flags;
+    if (is_entry_frame && !is_live_reentry_from_orbit) {
+        if (injected_cut_pos) {
+            out = static_cast<uint16_t>(out & ~kCamFlagHasCutPos);
+        }
+        out = static_cast<uint16_t>(out | (orig_upd_flags & kCamFlagCutMask));
+        return out;
+    }
+    if (injected_cut_pos) {
+        out = static_cast<uint16_t>(out & ~kCamFlagHasCutPos);
+    }
+    if (light_editing && (orig_upd_flags & kCamFlagHasCutOrient) != 0u) {
+        out = static_cast<uint16_t>(out | kCamFlagHasCutOrient);
+    }
+    return out;
+}
+
+// Throttled (~4 Hz) DebugLog=1 Lightbox diagnostic telemetry (zero VirtualQuery, bounded snprintf).
+void maybe_log_lightbox_telemetry(
+    uint64_t cam_addr,
+    uint16_t pre_flags,
+    uint16_t post_flags,
+    bool     light_editing,
+    bool     in_freecam)
+{
+    if (!g_debug_log.load(std::memory_order_relaxed) ||
+        !g_light_mgr_verified.load(std::memory_order_relaxed)) {
+        return;
+    }
+
+    const uint64_t now_ms = GetTickCount64();
+    if (now_ms >= g_last_lightbox_diag_ms && (now_ms - g_last_lightbox_diag_ms) < 250u) {
+        return;
+    }
+
+    const uint64_t image_base = g_image_base.load(std::memory_order_acquire);
+    if (image_base == 0u)
+        return;
+
+    uint64_t light_mgr = 0u;
+    if (!safe_read_pod(image_base + kRvaPhotoLightMgrPtr, light_mgr) || light_mgr == 0u)
+        return;
+
+    int32_t active_idx = -1;
+    (void)safe_read_pod(light_mgr + kOffPhotoLightActiveIdx, active_idx);
+    if (!light_editing && active_idx < 0)
+        return;
+
+    g_last_lightbox_diag_ms = now_ms;
+
+    float orbit_yaw = 0.0f;
+    float orbit_pitch = 0.0f;
+    (void)safe_read_pod(cam_addr + kOffCamOrbitYaw, orbit_yaw);
+    (void)safe_read_pod(cam_addr + kOffCamOrbitPitch, orbit_pitch);
+
+    char msg[384] = {};
+    size_t pos = 0u;
+    auto append_fmt = [&](const char* fmt, ...) {
+        if (pos + 1u >= sizeof(msg))
+            return;
+        va_list ap;
+        va_start(ap, fmt);
+        const int n = std::vsnprintf(msg + pos, sizeof(msg) - pos, fmt, ap);
+        va_end(ap);
+        if (n > 0) {
+            const size_t rem = sizeof(msg) - 1u - pos;
+            pos += (static_cast<size_t>(n) < rem) ? static_cast<size_t>(n) : rem;
+        }
+    };
+
+    append_fmt("lightbox diag (%s): lightEdit=%d activeIdx=%d preC4=0x%04X postC4=0x%04X orbit=(%.4f,%.4f)",
+               in_freecam ? "free" : "orbit",
+               light_editing ? 1 : 0,
+               active_idx,
+               static_cast<unsigned>(pre_flags),
+               static_cast<unsigned>(post_flags),
+               static_cast<double>(orbit_yaw),
+               static_cast<double>(orbit_pitch));
+
+    uint16_t entry_count = 0u;
+    (void)safe_read_pod(light_mgr + kOffPhotoLightCount, entry_count);
+    if (active_idx >= 0 &&
+        active_idx < static_cast<int32_t>(entry_count) &&
+        active_idx < kMaxPhotoLightEntries) {
+        uint64_t entries_ptr = 0u;
+        const size_t need_bytes = static_cast<size_t>(active_idx + 1) * kSizePhotoLightEntry;
+        if (safe_read_pod(light_mgr + kOffPhotoLightEntries, entries_ptr) &&
+            is_canonical_user_addr(entries_ptr, need_bytes)) {
+            const uint64_t entry_addr = entries_ptr + static_cast<uint64_t>(active_idx) * kSizePhotoLightEntry;
+            float lpos[3] = {};
+            float ldir[3] = {};
+            if (safe_read_pod(entry_addr + kOffLightEntryPos, lpos) &&
+                safe_read_pod(entry_addr + kOffLightEntryDir, ldir)) {
+                append_fmt(" pos=(%.2f,%.2f,%.2f) dir=(%.3f,%.3f,%.3f)",
+                           static_cast<double>(lpos[0]), static_cast<double>(lpos[1]), static_cast<double>(lpos[2]),
+                           static_cast<double>(ldir[0]), static_cast<double>(ldir[1]), static_cast<double>(ldir[2]));
+            }
+        }
+    }
+
+    log_line(VISE_LOG_DEBUG, false, "%s", msg);
+}
+
+// ---- Item 7: Photo-Mode-ONLY Time & Weather Scrubbing (zero bleed outside Photo Mode) ---------
+
+[[nodiscard]] inline double wrap_day_minutes(double total_minutes) noexcept
+{
+    if (!std::isfinite(total_minutes))
+        return 0.0;
+    double m = std::fmod(total_minutes, 1440.0);
+    if (m < 0.0)
+        m += 1440.0;
+    if (m >= 1440.0)
+        m = 0.0;
+    return m;
+}
+
+[[nodiscard]] inline ClockHMSM minutes_to_clock_hmsm(double total_minutes) noexcept
+{
+    const double m = wrap_day_minutes(total_minutes);
+    const double total_ms_d = std::floor(m * 60000.0 + 0.5);
+    int64_t total_ms = static_cast<int64_t>(total_ms_d) % 86400000LL;
+    if (total_ms < 0)
+        total_ms += 86400000LL;
+    ClockHMSM out{};
+    out.hour = static_cast<int32_t>(total_ms / 3600000LL);
+    total_ms %= 3600000LL;
+    out.min  = static_cast<int32_t>(total_ms / 60000LL);
+    total_ms %= 60000LL;
+    out.sec  = static_cast<int32_t>(total_ms / 1000LL);
+    out.ms   = static_cast<int32_t>(total_ms % 1000LL);
+    return out;
+}
+
+[[nodiscard]] inline double clock_hmsm_to_minutes(const ClockHMSM& c) noexcept
+{
+    const int32_t h  = std::clamp(c.hour, 0, 23);
+    const int32_t mi = std::clamp(c.min,  0, 59);
+    const int32_t s  = std::clamp(c.sec,  0, 59);
+    const int32_t ms = std::clamp(c.ms,   0, 999);
+    return static_cast<double>(h) * 60.0 +
+           static_cast<double>(mi) +
+           static_cast<double>(s) / 60.0 +
+           static_cast<double>(ms) / 60000.0;
+}
+
+void reset_env_input_state()
+{
+    g_env_input = EnvInputState{};
+}
+
+bool resolve_weather_presets_if_needed()
+{
+    const uint64_t image_base = g_image_base.load(std::memory_order_acquire);
+    if (image_base == 0u || !g_env_globals_verified.load(std::memory_order_relaxed))
+        return false;
+
+    uint32_t count = 0u;
+    uint64_t table_ptr = 0u;
+    if (!safe_read_pod(image_base + kRvaWeatherCount, count) ||
+        !safe_read_pod(image_base + kRvaWeatherTablePtr, table_ptr) ||
+        count == 0u || table_ptr == 0u) {
+        return false;
+    }
+
+    const uint32_t scan_count = std::min(count, kMaxWeatherTableScan);
+    if (!is_canonical_user_addr(table_ptr, static_cast<size_t>(scan_count) * kSizeWeatherEntry))
+        return false;
+
+    if (g_weather_preset_count > 0u &&
+        table_ptr == g_weather_table_cached &&
+        scan_count == g_weather_count_cached) {
+        return true;
+    }
+
+    const bool include_extreme = g_include_extreme_weather.load(std::memory_order_relaxed);
+    std::array<int32_t, kWeatherPresetDefs.size()> matched_idx{};
+    matched_idx.fill(-1);
+
+    for (uint32_t i = 0u; i < scan_count; ++i) {
+        uint32_t hash = 0u;
+        if (!safe_read_pod(table_ptr + static_cast<uint64_t>(i) * kSizeWeatherEntry, hash))
+            continue;
+        for (size_t k = 0u; k < kWeatherPresetDefs.size(); ++k) {
+            if (matched_idx[k] >= 0)
+                continue;
+            if (kWeatherPresetDefs[k].extreme && !include_extreme)
+                continue;
+            if (hash == kWeatherPresetDefs[k].hash) {
+                matched_idx[k] = static_cast<int32_t>(i);
+                break;
+            }
+        }
+    }
+
+    size_t out_count = 0u;
+    for (size_t k = 0u; k < kWeatherPresetDefs.size(); ++k) {
+        if (matched_idx[k] >= 0) {
+            g_weather_presets[out_count++] = ResolvedWeatherPreset{
+                kWeatherPresetDefs[k].name,
+                kWeatherPresetDefs[k].hash,
+                matched_idx[k]
+            };
+        }
+    }
+
+    g_weather_preset_count = out_count;
+    if (out_count > 0u) {
+        g_weather_table_cached = table_ptr;
+        g_weather_count_cached = scan_count;
+        log_line(VISE_LOG_INFO, g_debug_log.load(std::memory_order_relaxed),
+                 "resolved %zu weather presets dynamically from g_WeatherTable (count=%u, extreme=%d)",
+                 out_count, static_cast<unsigned>(scan_count), include_extreme ? 1 : 0);
+    }
+    return out_count > 0u;
+}
+
+bool capture_env_snapshot_if_clean(void* cam)
+{
+    if (g_env_dirty.load(std::memory_order_acquire))
+        return true;
+
+    const uint64_t image_base = g_image_base.load(std::memory_order_acquire);
+    if (image_base == 0u || !g_env_globals_verified.load(std::memory_order_relaxed))
+        return false;
+
+    std::lock_guard<std::mutex> lock(g_env_mutex);
+    if (g_env_dirty.load(std::memory_order_relaxed))
+        return true;
+
+    PhotoEnvSnapshot snap{};
+    const bool ok =
+        safe_read_pod(image_base + kRvaClockHour,          snap.clock_hour) &&
+        safe_read_pod(image_base + kRvaClockMin,           snap.clock_min) &&
+        safe_read_pod(image_base + kRvaClockSec,           snap.clock_sec) &&
+        safe_read_pod(image_base + kRvaClockMs,            snap.clock_ms) &&
+        safe_read_pod(image_base + kRvaWeatherPrevIdx,     snap.weather_prev_idx) &&
+        safe_read_pod(image_base + kRvaWeatherNextIdx,     snap.weather_next_idx) &&
+        safe_read_pod(image_base + kRvaWeatherInterp,      snap.weather_interp) &&
+        safe_read_pod(image_base + kRvaWeatherPersist,     snap.weather_persist) &&
+        safe_read_pod(image_base + kRvaWeatherExtraIdx,    snap.weather_extra_idx) &&
+        safe_read_pod(image_base + kRvaWeatherExtraState,  snap.weather_extra_state) &&
+        safe_read_pod(image_base + kRvaWeatherOverrideIdx, snap.weather_override_idx) &&
+        safe_read_pod(image_base + kRvaWeatherFrozen,      snap.weather_frozen) &&
+        safe_read_pod(image_base + kRvaWeatherForceIdx,    snap.weather_force_idx);
+    if (!ok)
+        return false;
+
+    g_env_snapshot = snap;
+    g_env_last_cam.store(cam, std::memory_order_release);
+    g_env_dirty.store(true, std::memory_order_release);
+
+    log_line(VISE_LOG_INFO, g_debug_log.load(std::memory_order_relaxed),
+             "env snapshot captured: clock=%02d:%02d:%02d.%03d weather=(prev=%d next=%d interp=%.2f ovr=%d)",
+             snap.clock_hour, snap.clock_min, snap.clock_sec, snap.clock_ms,
+             snap.weather_prev_idx, snap.weather_next_idx,
+             static_cast<double>(snap.weather_interp), snap.weather_override_idx);
+    return true;
+}
+
+bool restore_env_snapshot_if_dirty(const char* reason)
+{
+    if (!g_env_dirty.exchange(false, std::memory_order_acq_rel))
+        return false;
+
+    PhotoEnvSnapshot snap{};
+    {
+        std::lock_guard<std::mutex> lock(g_env_mutex);
+        snap                 = g_env_snapshot;
+        g_env_time_active    = false;
+        g_env_time_minutes   = 0.0;
+        g_env_weather_cursor = -1;
+    }
+    g_env_last_cam.store(nullptr, std::memory_order_release);
+
+    const uint64_t image_base = g_image_base.load(std::memory_order_acquire);
+    if (image_base != 0u && g_env_globals_verified.load(std::memory_order_relaxed)) {
+        (void)safe_write_pod(image_base + kRvaClockHour,          snap.clock_hour);
+        (void)safe_write_pod(image_base + kRvaClockMin,           snap.clock_min);
+        (void)safe_write_pod(image_base + kRvaClockSec,           snap.clock_sec);
+        (void)safe_write_pod(image_base + kRvaClockMs,            snap.clock_ms);
+        (void)safe_write_pod(image_base + kRvaWeatherPrevIdx,     snap.weather_prev_idx);
+        (void)safe_write_pod(image_base + kRvaWeatherNextIdx,     snap.weather_next_idx);
+        (void)safe_write_pod(image_base + kRvaWeatherInterp,      snap.weather_interp);
+        (void)safe_write_pod(image_base + kRvaWeatherPersist,     snap.weather_persist);
+        (void)safe_write_pod(image_base + kRvaWeatherExtraIdx,    snap.weather_extra_idx);
+        (void)safe_write_pod(image_base + kRvaWeatherExtraState,  snap.weather_extra_state);
+        (void)safe_write_pod(image_base + kRvaWeatherOverrideIdx, snap.weather_override_idx);
+        (void)safe_write_pod(image_base + kRvaWeatherFrozen,      snap.weather_frozen);
+        (void)safe_write_pod(image_base + kRvaWeatherForceIdx,    snap.weather_force_idx);
+
+        // Pulse CWeather::Update pause-bypass ONLY if Photo Mode pause is still active
+        // (e.g. in-Photo-Mode user reset or live disable). On normal Photo Mode exit the game
+        // is already unpausing, so CWeather::Update evaluates naturally without zeroing pause bytes.
+        uint8_t photo_flags = 0u;
+        if (!g_shutting_down.load(std::memory_order_acquire) &&
+            safe_read_pod(image_base + kRvaPhotoModeFlags, photo_flags) &&
+            (photo_flags & 0x20u) != 0u) {
+            g_weather_refresh_frames.store(2, std::memory_order_release);
+        }
+    }
+
+    g_env_restore_count.fetch_add(1u, std::memory_order_relaxed);
+    log_line(VISE_LOG_INFO, g_debug_log.load(std::memory_order_relaxed),
+             "env snapshot restored (%s): clock=%02d:%02d:%02d.%03d weather=(prev=%d next=%d interp=%.2f ovr=%d)",
+             reason ? reason : "unknown",
+             snap.clock_hour, snap.clock_min, snap.clock_sec, snap.clock_ms,
+             snap.weather_prev_idx, snap.weather_next_idx,
+             static_cast<double>(snap.weather_interp), snap.weather_override_idx);
+    return true;
+}
+
+void apply_env_time_delta(void* cam, double delta_minutes, bool is_step_log)
+{
+    if (!std::isfinite(delta_minutes) || std::fabs(delta_minutes) < 1e-6)
+        return;
+
+    const uint64_t image_base = g_image_base.load(std::memory_order_acquire);
+    if (image_base == 0u || !capture_env_snapshot_if_clean(cam))
+        return;
+
+    ClockHMSM out{};
+    {
+        std::lock_guard<std::mutex> lock(g_env_mutex);
+        if (!g_env_time_active) {
+            ClockHMSM cur{};
+            if (safe_read_pod(image_base + kRvaClockHour, cur.hour) &&
+                safe_read_pod(image_base + kRvaClockMin,  cur.min) &&
+                safe_read_pod(image_base + kRvaClockSec,  cur.sec) &&
+                safe_read_pod(image_base + kRvaClockMs,   cur.ms)) {
+                g_env_time_minutes = clock_hmsm_to_minutes(cur);
+            } else {
+                g_env_time_minutes = clock_hmsm_to_minutes(ClockHMSM{
+                    g_env_snapshot.clock_hour, g_env_snapshot.clock_min,
+                    g_env_snapshot.clock_sec,  g_env_snapshot.clock_ms
+                });
+            }
+            g_env_time_active = true;
+        }
+        g_env_time_minutes = wrap_day_minutes(g_env_time_minutes + delta_minutes);
+        out = minutes_to_clock_hmsm(g_env_time_minutes);
+    }
+
+    (void)safe_write_pod(image_base + kRvaClockHour, out.hour);
+    (void)safe_write_pod(image_base + kRvaClockMin,  out.min);
+    (void)safe_write_pod(image_base + kRvaClockSec,  out.sec);
+    (void)safe_write_pod(image_base + kRvaClockMs,   out.ms);
+
+    g_env_scrub_count.fetch_add(1u, std::memory_order_relaxed);
+    const uint64_t now_ms = GetTickCount64();
+    if (is_step_log || now_ms < g_last_time_log_ms || (now_ms - g_last_time_log_ms) >= 500u) {
+        g_last_time_log_ms = now_ms;
+        log_line(VISE_LOG_INFO, g_debug_log.load(std::memory_order_relaxed),
+                 "env time -> %02d:%02d:%02d", out.hour, out.min, out.sec);
+    }
+}
+
+void apply_env_weather_step(void* cam, int direction)
+{
+    if (direction == 0)
+        return;
+    const uint64_t image_base = g_image_base.load(std::memory_order_acquire);
+    if (image_base == 0u || !resolve_weather_presets_if_needed() || g_weather_preset_count == 0u)
+        return;
+    if (!capture_env_snapshot_if_clean(cam))
+        return;
+
+    const int32_t n = static_cast<int32_t>(g_weather_preset_count);
+    int32_t next_cursor = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_env_mutex);
+        if (g_env_weather_cursor < 0 || g_env_weather_cursor >= n) {
+            int32_t cur_prev = -1;
+            int32_t cur_next = -1;
+            float   cur_interp = 0.0f;
+            (void)safe_read_pod(image_base + kRvaWeatherPrevIdx, cur_prev);
+            (void)safe_read_pod(image_base + kRvaWeatherNextIdx, cur_next);
+            (void)safe_read_pod(image_base + kRvaWeatherInterp,  cur_interp);
+            const int32_t live_idx = (std::isfinite(cur_interp) && cur_interp >= 0.5f && cur_next >= 0) ? cur_next : cur_prev;
+            int32_t matched = -1;
+            for (int32_t k = 0; k < n; ++k) {
+                if (g_weather_presets[static_cast<size_t>(k)].index == live_idx) {
+                    matched = k;
+                    break;
+                }
+            }
+            if (matched >= 0) {
+                next_cursor = (matched + (direction > 0 ? 1 : (n - 1))) % n;
+            } else {
+                next_cursor = (direction > 0) ? 0 : (n - 1);
+            }
+        } else {
+            next_cursor = (g_env_weather_cursor + (direction > 0 ? 1 : (n - 1))) % n;
+        }
+        g_env_weather_cursor = next_cursor;
+    }
+
+    const ResolvedWeatherPreset& preset = g_weather_presets[static_cast<size_t>(next_cursor)];
+    const int32_t idx        = preset.index;
+    const float   zero_f     = 0.0f;
+    const int32_t neg_one    = -1;
+    const uint8_t persist_on = 1u;
+
+    (void)safe_write_pod(image_base + kRvaWeatherPrevIdx,     idx);
+    (void)safe_write_pod(image_base + kRvaWeatherNextIdx,     idx);
+    (void)safe_write_pod(image_base + kRvaWeatherInterp,      zero_f);
+    (void)safe_write_pod(image_base + kRvaWeatherOverrideIdx, idx);
+    (void)safe_write_pod(image_base + kRvaWeatherExtraIdx,    neg_one);
+    (void)safe_write_pod(image_base + kRvaWeatherForceIdx,    neg_one);
+    (void)safe_write_pod(image_base + kRvaWeatherPersist,     persist_on);
+
+    g_weather_refresh_frames.store(3, std::memory_order_release);
+    g_env_scrub_count.fetch_add(1u, std::memory_order_relaxed);
+    log_line(VISE_LOG_INFO, g_debug_log.load(std::memory_order_relaxed),
+             "env weather -> %s (%d/%d, idx=%d, hash=0x%08X)",
+             preset.name ? preset.name : "?",
+             next_cursor + 1, n, idx, static_cast<unsigned>(preset.hash));
+}
+
+// Polls Photo-Mode-ONLY Time & Weather controls across BOTH Free Cam and Vanilla Orbit Cam.
+// Returns true in *out_back_mod_held when controller BACK is held as the env scrub modifier
+// so Free Cam suppresses camera move/look while BACK+RT/LT/LS is active.
+void poll_photo_env_scrub(void* cam, bool allowed, bool* out_back_mod_held)
+{
+    if (out_back_mod_held)
+        *out_back_mod_held = false;
+
+    if (!allowed || !cam ||
+        !g_enabled.load(std::memory_order_relaxed) ||
+        !g_enable_env_scrub.load(std::memory_order_relaxed) ||
+        !g_env_globals_verified.load(std::memory_order_relaxed)) {
+        reset_env_input_state();
+        return;
+    }
+
+    LARGE_INTEGER now_qpc{};
+    QueryPerformanceCounter(&now_qpc);
+    const uint64_t now_u = static_cast<uint64_t>(now_qpc.QuadPart);
+    float dt = 1.0f / 60.0f;
+    if (g_qpc_inv_freq > 0.0 && g_env_input.last_qpc > 0u && now_u > g_env_input.last_qpc) {
+        dt = static_cast<float>(static_cast<double>(now_u - g_env_input.last_qpc) * g_qpc_inv_freq);
+        dt = std::clamp(dt, 0.0005f, 0.10f);
+    }
+    g_env_input.last_qpc = now_u;
+
+    const double hours_per_sec = static_cast<double>(g_time_scrub_hours_per_sec.load(std::memory_order_relaxed));
+    const double step_minutes  = static_cast<double>(g_time_step_minutes.load(std::memory_order_relaxed));
+
+    // 1. Controller (System32 XInput slots 0..3 + Moonlight-safe foreground check):
+    //    Hold BACK (strictly when !Start && !LB && !RB) as modifier:
+    //      BACK + RT/LT       : Time forward/back (tap +-TimeStepMinutes, hold >0.25s smooth scrub)
+    //      BACK + LS R / L    : Weather next/prev preset (|lx| > 0.55, edge + 0.35s repeat)
+    //      BACK + LS Down     : Reset Time & Weather (ly < -0.55 held >= 0.40s, one-shot)
+    //    Any env input while BACK is held marks g_pad_toggle_state.contaminated = true so
+    //    releasing BACK NEVER fires the Free<->Orbit toggle.
+    if (is_gamepad_allowed()) {
+        resolve_xinput();
+        const auto xinput_fn = std::atomic_ref<XInputGetStateFn>(g_xinput_get_state).load(std::memory_order_acquire);
+        uint16_t combined_buttons = 0u;
+        float rt_max = 0.0f;
+        float lt_max = 0.0f;
+        float lx_best = 0.0f;
+        float ly_best = 0.0f;
+
+        if (xinput_fn) {
+            for (uint32_t slot = 0u; slot < 4u; ++slot) {
+                XInputState pad{};
+                if (xinput_fn(slot, &pad) != 0u)
+                    continue;
+                combined_buttons |= pad.Gamepad.wButtons;
+                if (pad.Gamepad.bRightTrigger > kTriggerDeadzone) {
+                    const float v = static_cast<float>(pad.Gamepad.bRightTrigger - kTriggerDeadzone) /
+                                    static_cast<float>(255u - kTriggerDeadzone);
+                    rt_max = std::max(rt_max, std::clamp(v, 0.0f, 1.0f));
+                }
+                if (pad.Gamepad.bLeftTrigger > kTriggerDeadzone) {
+                    const float v = static_cast<float>(pad.Gamepad.bLeftTrigger - kTriggerDeadzone) /
+                                    static_cast<float>(255u - kTriggerDeadzone);
+                    lt_max = std::max(lt_max, std::clamp(v, 0.0f, 1.0f));
+                }
+                const float lx = std::clamp(static_cast<float>(pad.Gamepad.sThumbLX) / 32767.0f, -1.0f, 1.0f);
+                const float ly = std::clamp(static_cast<float>(pad.Gamepad.sThumbLY) / 32767.0f, -1.0f, 1.0f);
+                if (std::fabs(lx) > std::fabs(lx_best)) lx_best = lx;
+                if (std::fabs(ly) > std::fabs(ly_best)) ly_best = ly;
+            }
+        }
+
+        const bool back_clean = ((combined_buttons & kPadBack) != 0u) &&
+                                ((combined_buttons & (kPadStart | kPadLeftShoulder | kPadRightShoulder)) == 0u);
+        if (out_back_mod_held)
+            *out_back_mod_held = back_clean;
+
+        if (back_clean) {
+            const int time_dir = (rt_max > 0.0f ? 1 : 0) - (lt_max > 0.0f ? 1 : 0);
+            const float time_mag = (time_dir > 0) ? rt_max : ((time_dir < 0) ? lt_max : 0.0f);
+            if (time_dir != 0) {
+                g_pad_toggle_state.armed        = false;
+                g_pad_toggle_state.contaminated = true;
+                if (time_dir != g_env_input.pad_time_dir) {
+                    apply_env_time_delta(cam, static_cast<double>(time_dir) * step_minutes, true);
+                    g_env_input.pad_time_dir      = time_dir;
+                    g_env_input.pad_time_hold_sec = 0.0f;
+                } else {
+                    g_env_input.pad_time_hold_sec += dt;
+                    if (g_env_input.pad_time_hold_sec > 0.25f) {
+                        const double delta_m = static_cast<double>(time_dir) *
+                                               static_cast<double>(apply_response_curve(time_mag)) *
+                                               (hours_per_sec * 60.0) * static_cast<double>(dt);
+                        apply_env_time_delta(cam, delta_m, false);
+                    }
+                }
+            } else {
+                g_env_input.pad_time_dir      = 0;
+                g_env_input.pad_time_hold_sec = 0.0f;
+            }
+
+            const int wx_dir = (lx_best > 0.55f) ? 1 : ((lx_best < -0.55f) ? -1 : 0);
+            if (wx_dir != 0) {
+                g_pad_toggle_state.armed        = false;
+                g_pad_toggle_state.contaminated = true;
+                if (wx_dir != g_env_input.pad_weather_dir) {
+                    apply_env_weather_step(cam, wx_dir);
+                    g_env_input.pad_weather_dir        = wx_dir;
+                    g_env_input.pad_weather_repeat_sec = 0.35f;
+                } else {
+                    g_env_input.pad_weather_repeat_sec -= dt;
+                    if (g_env_input.pad_weather_repeat_sec <= 0.0f) {
+                        apply_env_weather_step(cam, wx_dir);
+                        g_env_input.pad_weather_repeat_sec = 0.35f;
+                    }
+                }
+            } else {
+                g_env_input.pad_weather_dir        = 0;
+                g_env_input.pad_weather_repeat_sec = 0.0f;
+            }
+
+            if (ly_best < -0.55f && std::fabs(lx_best) <= 0.55f) {
+                g_pad_toggle_state.armed        = false;
+                g_pad_toggle_state.contaminated = true;
+                if (!g_env_input.pad_reset_fired) {
+                    g_env_input.pad_reset_hold_sec += dt;
+                    if (g_env_input.pad_reset_hold_sec >= 0.40f) {
+                        (void)restore_env_snapshot_if_dirty("user_reset_pad");
+                        g_env_input.pad_reset_fired = true;
+                    }
+                }
+            } else {
+                g_env_input.pad_reset_hold_sec = 0.0f;
+                g_env_input.pad_reset_fired    = false;
+            }
+        } else {
+            g_env_input.pad_time_dir           = 0;
+            g_env_input.pad_time_hold_sec      = 0.0f;
+            g_env_input.pad_weather_dir        = 0;
+            g_env_input.pad_weather_repeat_sec = 0.0f;
+            g_env_input.pad_reset_hold_sec     = 0.0f;
+            g_env_input.pad_reset_fired        = false;
+        }
+    } else {
+        g_env_input.pad_time_dir           = 0;
+        g_env_input.pad_time_hold_sec      = 0.0f;
+        g_env_input.pad_weather_dir        = 0;
+        g_env_input.pad_weather_repeat_sec = 0.0f;
+        g_env_input.pad_reset_hold_sec     = 0.0f;
+        g_env_input.pad_reset_fired        = false;
+    }
+
+    // 2. Keyboard (strictly foreground main game window):
+    //      , / . (VK_OEM_COMMA / VK_OEM_PERIOD) : Time -step / +step (Shift = +-60m; hold >0.30s smooth)
+    //      - / = (VK_OEM_MINUS / VK_OEM_PLUS)   : Weather prev / next preset (edge + 0.35s repeat)
+    //      /     (VK_OEM_2)                     : Reset Time & Weather to entry snapshot
+    if (is_game_foreground()) {
+        const bool comma_down = (GetAsyncKeyState(VK_OEM_COMMA)  & 0x8000) != 0;
+        const bool dot_down   = (GetAsyncKeyState(VK_OEM_PERIOD) & 0x8000) != 0;
+        const bool minus_down = (GetAsyncKeyState(VK_OEM_MINUS)  & 0x8000) != 0;
+        const bool plus_down  = (GetAsyncKeyState(VK_OEM_PLUS)   & 0x8000) != 0;
+        const bool slash_down = (GetAsyncKeyState(VK_OEM_2)      & 0x8000) != 0;
+        const bool shift_down = (GetAsyncKeyState(VK_SHIFT)      & 0x8000) != 0;
+
+        const int kb_time_dir = (dot_down ? 1 : 0) - (comma_down ? 1 : 0);
+        if (kb_time_dir != 0) {
+            if (kb_time_dir != g_env_input.kb_time_dir) {
+                const double step = shift_down ? 60.0 : step_minutes;
+                apply_env_time_delta(cam, static_cast<double>(kb_time_dir) * step, true);
+                g_env_input.kb_time_dir      = kb_time_dir;
+                g_env_input.kb_time_hold_sec = 0.0f;
+            } else {
+                g_env_input.kb_time_hold_sec += dt;
+                if (g_env_input.kb_time_hold_sec > 0.30f) {
+                    const double mult = shift_down ? 2.0 : 1.0;
+                    const double delta_m = static_cast<double>(kb_time_dir) *
+                                           (hours_per_sec * 60.0) * mult * static_cast<double>(dt);
+                    apply_env_time_delta(cam, delta_m, false);
+                }
+            }
+        } else {
+            g_env_input.kb_time_dir      = 0;
+            g_env_input.kb_time_hold_sec = 0.0f;
+        }
+
+        const int kb_wx_dir = (plus_down ? 1 : 0) - (minus_down ? 1 : 0);
+        if (kb_wx_dir != 0) {
+            if (kb_wx_dir != g_env_input.kb_weather_dir) {
+                apply_env_weather_step(cam, kb_wx_dir);
+                g_env_input.kb_weather_dir        = kb_wx_dir;
+                g_env_input.kb_weather_repeat_sec = 0.35f;
+            } else {
+                g_env_input.kb_weather_repeat_sec -= dt;
+                if (g_env_input.kb_weather_repeat_sec <= 0.0f) {
+                    apply_env_weather_step(cam, kb_wx_dir);
+                    g_env_input.kb_weather_repeat_sec = 0.35f;
+                }
+            }
+        } else {
+            g_env_input.kb_weather_dir        = 0;
+            g_env_input.kb_weather_repeat_sec = 0.0f;
+        }
+
+        if (slash_down && !g_env_input.kb_reset_was_down) {
+            (void)restore_env_snapshot_if_dirty("user_reset_kb");
+        }
+        g_env_input.kb_reset_was_down = slash_down;
+    } else {
+        g_env_input.kb_time_dir           = 0;
+        g_env_input.kb_time_hold_sec      = 0.0f;
+        g_env_input.kb_weather_dir        = 0;
+        g_env_input.kb_weather_repeat_sec = 0.0f;
+        g_env_input.kb_reset_was_down     = false;
+    }
+}
+
 // ---- Hook 1: camPhotoModeDirector::UpdateState (RVA 0x03223910) -------------------------------
 
 void __fastcall detour_update_state(void* dir)
@@ -1308,10 +2156,13 @@ void __fastcall detour_update_state(void* dir)
     }
 
     // Reset per-entry latch whenever Photo Mode pause is no longer active.
+    // Restore Time & Weather snapshot BEFORE gameplay/script ticks resume (Trigger #1).
     // NOTE: Do NOT gate on (dir_state == 3 && active_cam == nullptr): on Frame 0 of entering
     // Photo Mode, UpdateState runs BEFORE CreateCameraSelect and BEFORE Update sets dir_state=1,
     // so dir_state is still 3 and active_cam is still nullptr on the exact frame we must unlock.
     if ((photo_flags & 0x20u) == 0 || (flags434 & 0x02u) == 0) {
+        (void)restore_env_snapshot_if_dirty("photo_exit");
+        reset_env_input_state();
         g_freecam_session.store(false, std::memory_order_release);
         g_session_is_gameplay.store(false, std::memory_order_release);
         g_gameplay_mode_free.store(g_gameplay_free_cam.load(std::memory_order_relaxed), std::memory_order_release);
@@ -1324,12 +2175,23 @@ void __fastcall detour_update_state(void* dir)
         return;
     }
 
-    // Never override fixed-preview UI screens (screenHash == 0xA6D965B7); clear any stale session.
+    // Never override fixed-preview UI screens (screenHash == 0xA6D965B7); restore env & clear stale session (Trigger #2).
     if ((photo_flags & 0x10u) != 0) {
+        (void)restore_env_snapshot_if_dirty("fixed_preview_ui");
+        reset_env_input_state();
         g_freecam_session.store(false, std::memory_order_release);
         g_session_is_gameplay.store(false, std::memory_order_release);
         reset_freecam_state();
         return;
+    }
+
+    // Restore if active_cam dropped or swapped during reload/switch/cutscene transition (Trigger #5).
+    if (g_env_dirty.load(std::memory_order_acquire)) {
+        void* env_cam = g_env_last_cam.load(std::memory_order_acquire);
+        if (env_cam != nullptr && active_cam != env_cam) {
+            (void)restore_env_snapshot_if_dirty("cam_transition");
+            reset_env_input_state();
+        }
     }
 
     void* active_dir = nullptr;
@@ -1379,6 +2241,8 @@ void __fastcall detour_update_state(void* dir)
     }
 
     if (!g_enabled.load(std::memory_order_relaxed)) {
+        (void)restore_env_snapshot_if_dirty("disabled");
+        reset_env_input_state();
         g_freecam_session.store(false, std::memory_order_release);
         g_session_is_gameplay.store(false, std::memory_order_release);
         if (!g_logged_disabled_notice && g_debug_log.load(std::memory_order_relaxed)) {
@@ -1590,12 +2454,17 @@ void __fastcall detour_photo_cam_update(void* cam)
 
     // Pass through untouched whenever free-cam session is inactive, disabled, OR the user
     // toggled to vanilla Orbit Cam live during normal gameplay Photo Mode.
+    // Note: Photo-Mode-ONLY Time & Weather scrubbing runs in BOTH Free Cam AND Vanilla Orbit Cam!
     const bool is_gameplay = g_session_is_gameplay.load(std::memory_order_acquire);
     const bool mode_wants_freecam = !is_gameplay || g_gameplay_mode_free.load(std::memory_order_acquire);
     if (!cam || !g_freecam_session.load(std::memory_order_acquire) ||
         !g_enabled.load(std::memory_order_relaxed) ||
         !g_preserve_cutscene_pose.load(std::memory_order_relaxed) ||
         !mode_wants_freecam) {
+        if (!g_enabled.load(std::memory_order_relaxed)) {
+            (void)restore_env_snapshot_if_dirty("disabled");
+            reset_env_input_state();
+        }
         bool was_our_cam = false;
         {
             std::lock_guard<std::mutex> lock(g_fc_roll_mutex);
@@ -1607,10 +2476,70 @@ void __fastcall detour_photo_cam_update(void* cam)
             const uint64_t cam_addr = reinterpret_cast<uint64_t>(cam);
             uint16_t upd_flags = 0u;
             if (safe_read_pod(cam_addr + kOffCamUpdateFlags, upd_flags)) {
-                const uint16_t clean_flags = static_cast<uint16_t>(upd_flags & ~kCamFlagCutMask);
+                const uint16_t clean_flags = static_cast<uint16_t>(upd_flags & ~kCamFlagHasCutPos);
                 (void)safe_write_pod(cam_addr + kOffCamUpdateFlags, clean_flags);
             }
             reset_freecam_state();
+        }
+        if (cam && g_enabled.load(std::memory_order_relaxed)) {
+            auto* d_orbit = static_cast<uint8_t*>(get_live_photo_dir());
+            const uint64_t cam_addr = reinterpret_cast<uint64_t>(cam);
+            if (g_env_dirty.load(std::memory_order_acquire)) {
+                void* env_cam = g_env_last_cam.load(std::memory_order_acquire);
+                if (env_cam != nullptr && env_cam != cam) {
+                    (void)restore_env_snapshot_if_dirty("cam_changed");
+                }
+            }
+            const bool photo_active = is_photo_mode_active_now(d_orbit);
+            uint16_t pre_flags = 0u;
+            if (photo_active && g_debug_log.load(std::memory_order_relaxed)) {
+                (void)safe_read_pod(cam_addr + kOffCamUpdateFlags, pre_flags);
+            }
+            bool env_back_mod_held_o = false;
+            if (photo_active) {
+                const bool alert_open_o    = is_alert_screen_active();
+                const bool light_editing_o = is_positioned_light_editing_active();
+                int32_t dir_ref2_o = 0;
+                const bool dir_locked_o    = is_dir_move_locked(d_orbit, dir_ref2_o);
+                poll_photo_env_scrub(cam, !alert_open_o && !light_editing_o && !dir_locked_o, &env_back_mod_held_o);
+            } else {
+                reset_env_input_state();
+            }
+            // Freeze Vanilla Orbit Cam pose while BACK is held for Time/Weather scrubbing
+            // so BACK+RT/LT/LS never zooms or pans the Orbit Camera.
+            float pre_pri_o[16] = {};
+            float pre_sec_o[16] = {};
+            float pre_oy_o      = 0.0f;
+            float pre_op_o      = 0.0f;
+            uint8_t pre_sel_o   = 0u;
+            bool froze_orbit_o  = false;
+            bool froze_sec_o    = false;
+            if (photo_active && env_back_mod_held_o) {
+                froze_orbit_o = safe_read_pod(cam_addr + kOffCamFrameRight, pre_pri_o) &&
+                                safe_read_pod(cam_addr + kOffCamOrbitYaw, pre_oy_o) &&
+                                safe_read_pod(cam_addr + kOffCamOrbitPitch, pre_op_o);
+                if (froze_orbit_o &&
+                    safe_read_pod(cam_addr + kOffCamFrameSelector, pre_sel_o) &&
+                    (pre_sel_o & 0x02u) != 0u) {
+                    froze_sec_o = safe_read_pod(cam_addr + kOffCamSecFrameRight, pre_sec_o);
+                }
+            }
+            orig(cam);
+            if (froze_orbit_o) {
+                (void)safe_write_pod(cam_addr + kOffCamFrameRight, pre_pri_o);
+                (void)safe_write_pod(cam_addr + kOffCamOrbitYaw, pre_oy_o);
+                (void)safe_write_pod(cam_addr + kOffCamOrbitPitch, pre_op_o);
+                if (froze_sec_o) {
+                    (void)safe_write_pod(cam_addr + kOffCamSecFrameRight, pre_sec_o);
+                }
+            }
+            if (photo_active && g_debug_log.load(std::memory_order_relaxed)) {
+                uint16_t post_flags = pre_flags;
+                (void)safe_read_pod(cam_addr + kOffCamUpdateFlags, post_flags);
+                maybe_log_lightbox_telemetry(cam_addr, pre_flags, post_flags,
+                                             is_positioned_light_editing_active(), false);
+            }
+            return;
         }
         orig(cam);
         return;
@@ -1620,6 +2549,13 @@ void __fastcall detour_photo_cam_update(void* cam)
     auto* d = static_cast<uint8_t*>(get_live_photo_dir());
     const uint64_t cam_addr = reinterpret_cast<uint64_t>(c);
     const uint64_t dir_addr = reinterpret_cast<uint64_t>(d);
+
+    if (g_env_dirty.load(std::memory_order_acquire)) {
+        void* env_cam = g_env_last_cam.load(std::memory_order_acquire);
+        if (env_cam != nullptr && env_cam != cam) {
+            (void)restore_env_snapshot_if_dirty("cam_changed");
+        }
+    }
 
     // On Frame 0 BEFORE orig(cam) (which invokes camPhotoModeSettingsBehavior::OnActivate),
     // capture the exact live camera FOV cloned by CreateCamera (0x04164A60) so OnActivate
@@ -1637,20 +2573,6 @@ void __fastcall detour_photo_cam_update(void* cam)
         }
     }
 
-    // Temporarily set [cam + 0xC4] (camFrame::m_Flags) |= FLAG_HAS_CUT_POSITION (0x04) ONLY
-    // during orig(cam) so PhotoCam_0x12FB39D9::Update (0x03222E06) skips player-ped collision
-    // pull-in / spherecast / orbit rewind while keeping native Photo Mode UI Lens/FOV, DOF,
-    // Roll, Filters & Capture intact.
-    // CRITICAL (v3.1.0 DLSS/RR fix): NEVER leave bit 0x04 set after orig(cam) returns!
-    // CViewport::SetFromCamFrame (0x00874F5D / 0x008753C3) and 0x00347E57 treat bit 0x04 as a
-    // camera cut, clearing prev-view motion vectors & asserting DLSSNR.Reset on every moving frame!
-    uint16_t orig_upd_flags = 0u;
-    const bool have_upd_flags = safe_read_pod(cam_addr + kOffCamUpdateFlags, orig_upd_flags);
-    if (have_upd_flags) {
-        const uint16_t patched_flags = static_cast<uint16_t>(orig_upd_flags | kCamFlagHasCutPos);
-        (void)safe_write_pod(cam_addr + kOffCamUpdateFlags, patched_flags);
-    }
-
     // Check before orig(cam) whether this is an in-session Orbit -> Free Cam live toggle
     // (director params are already initialized: cap435 & 0x08 != 0) vs fresh Photo Mode entry.
     bool is_live_reentry_from_orbit = false;
@@ -1660,6 +2582,23 @@ void __fastcall detour_photo_cam_update(void* cam)
             (cap435 & kDirectorCapParamsReady) != 0u) {
             is_live_reentry_from_orbit = true;
         }
+    }
+
+    // Temporarily set [cam + 0xC4] (camFrame::m_Flags) |= FLAG_HAS_CUT_POSITION (0x04) ONLY
+    // during orig(cam) AND ONLY when NOT editing a Lightbox (pre_light_editing == false) and NOT
+    // re-entering live from Orbit so PhotoCam_0x12FB39D9::Update (0x03222E06) skips player-ped
+    // collision pull-in / spherecast / orbit rewind while letting Lightbox rotate/aim run natively!
+    // CRITICAL (v3.1.0 DLSS/RR fix + v3.5.0 Lightbox fix): NEVER leave injected bit 0x04 set
+    // after orig(cam) returns on normal moving frames (preserves DLSS/RR/FG temporal motion
+    // vectors), and NEVER strip bit 0x08 (FLAG_HAS_CUT_ORIENTATION / SetOrbitOrient)!
+    const bool pre_light_editing = is_positioned_light_editing_active();
+    uint16_t orig_upd_flags = 0u;
+    const bool have_upd_flags = safe_read_pod(cam_addr + kOffCamUpdateFlags, orig_upd_flags);
+    const bool injected_cut_pos = have_upd_flags && !pre_light_editing && !is_live_reentry_from_orbit &&
+                                  ((orig_upd_flags & kCamFlagHasCutPos) == 0u);
+    if (injected_cut_pos) {
+        const uint16_t patched_flags = static_cast<uint16_t>(orig_upd_flags | kCamFlagHasCutPos);
+        (void)safe_write_pod(cam_addr + kOffCamUpdateFlags, patched_flags);
     }
 
     orig(cam);
@@ -1732,8 +2671,14 @@ void __fastcall detour_photo_cam_update(void* cam)
                  "camera input unlocked — resuming freecam from exact pose");
     }
 
+    // Poll Photo-Mode-ONLY Time & Weather controls (while BACK is held with EnableEnvScrub=1,
+    // suppress Free Cam gamepad move/look so RT/LT/LS don't budge the camera).
+    bool env_back_mod_held = false;
+    const bool env_allowed = !camera_input_locked && is_photo_mode_active_now(d);
+    poll_photo_env_scrub(cam, env_allowed, &env_back_mod_held);
+
     const bool fg = !camera_input_locked && is_game_foreground();
-    const bool pad_ok = !camera_input_locked && is_gamepad_allowed();
+    const bool pad_ok = !camera_input_locked && !env_back_mod_held && is_gamepad_allowed();
 
     float move_right = 0.0f; // strafe right/left (LS X, D/A)
     float move_fwd   = 0.0f; // forward/backward  (RT/LT, U/O)
@@ -1802,7 +2747,8 @@ void __fastcall detour_photo_cam_update(void* cam)
     if (safe_read_pod(cam_addr + kOffCamOrbitYaw, orbit_yaw) &&
         safe_read_pod(cam_addr + kOffCamOrbitPitch, orbit_pitch) &&
         std::isfinite(orbit_yaw) && std::isfinite(orbit_pitch)) {
-        if (is_entry_frame || need_orbit_resync || g_fc.frame_index < 2u || camera_input_locked) {
+        if (is_entry_frame || need_orbit_resync || g_fc.frame_index < 2u ||
+            camera_input_locked || env_back_mod_held) {
             g_fc.prev_orbit_yaw   = orbit_yaw;
             g_fc.prev_orbit_pitch = orbit_pitch;
         } else {
@@ -1934,32 +2880,37 @@ void __fastcall detour_photo_cam_update(void* cam)
     }
 
     // 3. Restore camFrame::m_Flags ([cam + 0xC4]) so DLSS + Ray Reconstruction + Raw Reflections
-    //    receive accurate continuous camera motion vectors while Free Cam moves!
-    //    - Read post_upd_flags after orig(cam) so any non-cut bits orig(cam) updated are preserved.
-    //    - On Reset Camera teleport (did_reset): assert 0x0C for that single frame to flush ghosting.
-    //    - On fresh entry (is_entry_frame && !is_live_reentry_from_orbit): preserve vanilla cut bits.
-    //    - On all normal moving/idle frames (and live Orbit->Free handoff): clear cut bits (0x0C).
+    //    receive accurate continuous camera motion vectors while Free Cam moves, WITHOUT ever
+    //    stripping kCamFlagHasCutOrient (0x08 / SetOrbitOrient) during Lightbox editing or on
+    //    frames where the engine set bit 0x08!
+    uint16_t final_flags = orig_upd_flags;
     if (have_upd_flags) {
         uint16_t post_upd_flags = orig_upd_flags;
         (void)safe_read_pod(cam_addr + kOffCamUpdateFlags, post_upd_flags);
-        uint16_t final_flags = static_cast<uint16_t>(post_upd_flags & ~kCamFlagCutMask);
-        if (did_reset) {
-            final_flags = static_cast<uint16_t>(post_upd_flags | kCamFlagCutMask);
-        } else if (is_entry_frame && !is_live_reentry_from_orbit) {
-            final_flags = static_cast<uint16_t>((post_upd_flags & ~kCamFlagCutMask) | (orig_upd_flags & kCamFlagCutMask));
+        final_flags = compute_post_cam_update_flags(
+            orig_upd_flags, post_upd_flags, injected_cut_pos, light_editing,
+            did_reset, is_entry_frame, is_live_reentry_from_orbit);
+        if (final_flags != post_upd_flags) {
+            (void)safe_write_pod(cam_addr + kOffCamUpdateFlags, final_flags);
         }
-        (void)safe_write_pod(cam_addr + kOffCamUpdateFlags, final_flags);
         uint8_t frame_sel = 0u;
         if (safe_read_pod(cam_addr + kOffCamFrameSelector, frame_sel) && (frame_sel & 0x02u) != 0u) {
             uint16_t sec_flags = 0u;
             if (safe_read_pod(cam_addr + kOffCamSecUpdateFlags, sec_flags)) {
-                const uint16_t final_sec = did_reset
-                    ? static_cast<uint16_t>(sec_flags | kCamFlagCutMask)
-                    : static_cast<uint16_t>(sec_flags & ~kCamFlagCutMask);
-                (void)safe_write_pod(cam_addr + kOffCamSecUpdateFlags, final_sec);
+                uint16_t final_sec = sec_flags;
+                if (did_reset) {
+                    final_sec = static_cast<uint16_t>(sec_flags | kCamFlagCutMask);
+                } else if (injected_cut_pos && !light_editing) {
+                    final_sec = static_cast<uint16_t>(sec_flags & ~kCamFlagHasCutPos);
+                }
+                if (final_sec != sec_flags) {
+                    (void)safe_write_pod(cam_addr + kOffCamSecUpdateFlags, final_sec);
+                }
             }
         }
     }
+
+    maybe_log_lightbox_telemetry(cam_addr, orig_upd_flags, final_flags, light_editing, true);
 
     // 4. Publish exact frame (fail-closed if any angle/position became non-finite).
     if (!std::isfinite(g_fc.yaw) || !std::isfinite(g_fc.pitch) || !std::isfinite(total_roll) ||
@@ -2041,6 +2992,94 @@ void __fastcall detour_settings_on_activate(void* beh)
     }
 }
 
+// ---- Hook 4: CWeather::Update (RVA 0x00B0C990) ------------------------------------------------
+// 100% untouched pass-through when g_weather_refresh_frames <= 0 (all normal gameplay & idle
+// Photo Mode frames). When Photo Mode weather scrubbing or exit-restore requests a visual refresh
+// while paused, temporarily clears the 3 pause bytes checked at 0x00B0C996..0x00B0C9B7 and sets
+// weather-frozen [0x0AB461D0]=1 strictly around orig() so volumetric clouds, fog, rain, wetness,
+// and sky dome evaluate without advancing any weather cycle timer, then immediately restores the
+// exact 4 saved bytes before returning.
+
+void __fastcall detour_weather_update()
+{
+    ActiveHookScope hook_scope{};
+    const auto orig = std::atomic_ref<WeatherUpdateFn>(g_orig_weather_update).load(std::memory_order_acquire);
+    if (!orig)
+        return;
+
+    if (g_shutting_down.load(std::memory_order_acquire)) {
+        orig();
+        return;
+    }
+
+    if (g_weather_refresh_frames.load(std::memory_order_acquire) <= 0) {
+        orig();
+        return;
+    }
+
+    const uint64_t image_base = g_image_base.load(std::memory_order_acquire);
+    if (image_base == 0u || !g_env_globals_verified.load(std::memory_order_relaxed)) {
+        g_weather_refresh_frames.store(0, std::memory_order_release);
+        orig();
+        return;
+    }
+
+    uint8_t saved_p0     = 0u;
+    uint8_t saved_p1     = 0u;
+    uint8_t saved_p2     = 0u;
+    uint8_t saved_frozen = 0u;
+    const bool read_ok =
+        safe_read_pod(image_base + kRvaWeatherPauseByte0, saved_p0) &&
+        safe_read_pod(image_base + kRvaWeatherPauseByte1, saved_p1) &&
+        safe_read_pod(image_base + kRvaWeatherPauseByte2, saved_p2) &&
+        safe_read_pod(image_base + kRvaWeatherFrozen,     saved_frozen);
+    if (!read_ok) {
+        g_weather_refresh_frames.store(0, std::memory_order_release);
+        orig();
+        return;
+    }
+
+    const uint8_t zero = 0u;
+    const uint8_t one  = 1u;
+    (void)safe_write_pod(image_base + kRvaWeatherPauseByte0, zero);
+    (void)safe_write_pod(image_base + kRvaWeatherPauseByte1, zero);
+    (void)safe_write_pod(image_base + kRvaWeatherPauseByte2, zero);
+    (void)safe_write_pod(image_base + kRvaWeatherFrozen,     one);
+
+    orig();
+
+    (void)safe_write_pod(image_base + kRvaWeatherPauseByte0, saved_p0);
+    (void)safe_write_pod(image_base + kRvaWeatherPauseByte1, saved_p1);
+    (void)safe_write_pod(image_base + kRvaWeatherPauseByte2, saved_p2);
+    (void)safe_write_pod(image_base + kRvaWeatherFrozen,     saved_frozen);
+
+    int32_t expected = g_weather_refresh_frames.load(std::memory_order_acquire);
+    while (expected > 0 &&
+           !g_weather_refresh_frames.compare_exchange_weak(
+               expected, expected - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+    }
+}
+
+// Script-tick safety fallback: guarantees any dirty Photo Mode Time/Weather snapshot is
+// restored immediately if Photo Mode terminates via save reload, death, or cutscene abort
+// without another camPhotoModeDirector::UpdateState tick. Zero cost when g_env_dirty == false.
+void VISE_CALL on_script_tick(void*, double)
+{
+    if (g_shutting_down.load(std::memory_order_acquire) ||
+        !g_env_dirty.load(std::memory_order_acquire)) {
+        return;
+    }
+    ActiveTickScope tick_scope{};
+    if (g_shutting_down.load(std::memory_order_acquire)) {
+        return;
+    }
+    const auto* dir = static_cast<const uint8_t*>(get_live_photo_dir());
+    if (!is_photo_mode_active_now(dir)) {
+        (void)restore_env_snapshot_if_dirty("script_tick_exit");
+        reset_env_input_state();
+    }
+}
+
 bool unregister_hook_with_retry(const char* label, vise_handle_t& handle)
 {
     if (!vise_handle_valid(handle)) {
@@ -2067,33 +3106,56 @@ bool unregister_hook_with_retry(const char* label, vise_handle_t& handle)
 bool rollback_registrations()
 {
     g_shutting_down.store(true, std::memory_order_release);
+    g_weather_refresh_frames.store(0, std::memory_order_release);
+
+    if (vise_handle_valid(g_tick_handle) && g_host) {
+        const auto st = g_host.unregister_tick(g_tick_handle);
+        if (st == VISE_OK || st == VISE_ERR_NOT_FOUND) {
+            g_tick_handle = {};
+        }
+    }
 
     bool all_unregistered = true;
+    all_unregistered &= unregister_hook_with_retry("CWeather::Update",                         g_hook_weather_update);
     all_unregistered &= unregister_hook_with_retry("camPhotoModeSettingsBehavior::OnActivate", g_hook_settings_activate);
     all_unregistered &= unregister_hook_with_retry("PhotoCam_0x12FB39D9::Update",              g_hook_photo_cam_update);
     all_unregistered &= unregister_hook_with_retry("camPhotoModeDirector::UpdateState",        g_hook_update_state);
 
     // Brief grace period to close prologue-preemption window, then bounded quiesce (~100 ms max).
     Sleep(2);
-    for (int i = 0; i < 100 && g_hook_in_flight.load(std::memory_order_acquire) != 0u; ++i) {
+    for (int i = 0;
+         i < 100 && (g_hook_in_flight.load(std::memory_order_acquire) != 0u ||
+                     g_tick_in_flight.load(std::memory_order_acquire) != 0u);
+         ++i) {
         Sleep(1);
     }
+
+    // Guaranteed fail-safe restore Trigger #6: restore snapshotted Time & Weather AFTER
+    // quiescing all hooks/ticks (eliminates concurrent hook races) and BEFORE zeroing globals.
+    (void)restore_env_snapshot_if_dirty("shutdown");
 
     g_freecam_session.store(false, std::memory_order_release);
     g_session_is_gameplay.store(false, std::memory_order_release);
     g_photo_dir.store(nullptr, std::memory_order_release);
     g_cached_main_game_hwnd.store(nullptr, std::memory_order_release);
     g_cached_main_game_hwnd_ms.store(0u, std::memory_order_relaxed);
+    reset_env_input_state();
 
-    const bool drained = (g_hook_in_flight.load(std::memory_order_acquire) == 0u);
+    const bool drained = (g_hook_in_flight.load(std::memory_order_acquire) == 0u) &&
+                         (g_tick_in_flight.load(std::memory_order_acquire) == 0u);
     // Per vise.h:332, preserve g_orig_* trampolines whenever ANY hook failed to unregister so
     // still-attached detours always forward safely to vanilla instead of dropping camera updates.
     if (all_unregistered && drained) {
+        std::atomic_ref<WeatherUpdateFn>(g_orig_weather_update).store(nullptr, std::memory_order_release);
         std::atomic_ref<SettingsOnActivateFn>(g_orig_settings_activate).store(nullptr, std::memory_order_release);
         std::atomic_ref<PhotoCamUpdateFn>(g_orig_photo_cam_update).store(nullptr, std::memory_order_release);
         std::atomic_ref<UpdateStateFn>(g_orig_update_state).store(nullptr, std::memory_order_release);
         std::atomic_ref<XInputGetStateFn>(g_xinput_get_state).store(nullptr, std::memory_order_release);
         g_xinput_resolve_tried.store(false, std::memory_order_release);
+        g_env_globals_verified.store(false, std::memory_order_release);
+        g_weather_preset_count   = 0u;
+        g_weather_table_cached   = 0u;
+        g_weather_count_cached   = 0u;
         g_unlocked_this_entry    = false;
         g_logged_cam_this_entry  = false;
         g_logged_disabled_notice = false;
@@ -2167,6 +3229,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         verify_signature("camPhotoModeDirector::EnsureCamera", kRvaEnsureCamera, kSigEnsureCamera) &&
         verify_signature("PhotoCam_0x12FB39D9::Update", kRvaPhotoCamUpdate, kSigPhotoCamUpdate) &&
         verify_signature("camPhotoModeSettingsBehavior::OnActivate", kRvaSettingsOnActivate, kSigSettingsOnActivate) &&
+        verify_signature("CWeather::Update", kRvaWeatherUpdate, kSigWeatherUpdate) &&
         verify_signature("GetPhotoModeDirector", kRvaGetPhotoModeDirector, kSigGetPhotoModeDirector) &&
         verify_signature("GetActiveDirector", kRvaGetActiveDirector, kSigGetActiveDirector) &&
         verify_signature("IsPhotoPauseActive", kRvaIsPhotoPauseActive, kSigIsPhotoPauseActive);
@@ -2183,6 +3246,20 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     g_light_mgr_verified.store(light_mgr_ok, std::memory_order_release);
     if (!light_mgr_ok) {
         log_line(VISE_LOG_WARN, true, "Photo Studio Lightbox editing global signature mismatch — light-edit lock disabled");
+    }
+
+    // Verify Clock, Weather, and Pause global RVAs (init-only VirtualQuery).
+    const bool env_globals_ok =
+        is_readable_range(img.base_address + kRvaClockHour, 4u * sizeof(int32_t)) &&
+        is_readable_range(img.base_address + kRvaWeatherCount, sizeof(uint32_t)) &&
+        is_readable_range(img.base_address + kRvaWeatherTablePtr, sizeof(void*)) &&
+        is_readable_range(img.base_address + kRvaWeatherPrevIdx, (kRvaWeatherFrozen - kRvaWeatherPrevIdx) + 1u) &&
+        is_readable_range(img.base_address + kRvaWeatherForceIdx, sizeof(int32_t)) &&
+        is_readable_range(img.base_address + kRvaWeatherPauseByte0, 2u) &&
+        is_readable_range(img.base_address + kRvaWeatherPauseByte1, 1u);
+    g_env_globals_verified.store(env_globals_ok, std::memory_order_release);
+    if (!env_globals_ok) {
+        log_line(VISE_LOG_WARN, true, "Photo Mode Time/Weather global RVAs unreadable — env scrubbing disabled");
     }
 
     if (!is_readable_range(img.base_address + kRvaPhotoModeDirectorPtr, sizeof(void*)) ||
@@ -2207,19 +3284,32 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     const bool ok =
         install("camPhotoModeDirector::UpdateState", kRvaUpdateState, &detour_update_state, &g_orig_update_state, &g_hook_update_state, kSigUpdateState) &&
         install("PhotoCam_0x12FB39D9::Update", kRvaPhotoCamUpdate, &detour_photo_cam_update, &g_orig_photo_cam_update, &g_hook_photo_cam_update, kSigPhotoCamUpdate) &&
-        install("camPhotoModeSettingsBehavior::OnActivate", kRvaSettingsOnActivate, &detour_settings_on_activate, &g_orig_settings_activate, &g_hook_settings_activate, kSigSettingsOnActivate);
+        install("camPhotoModeSettingsBehavior::OnActivate", kRvaSettingsOnActivate, &detour_settings_on_activate, &g_orig_settings_activate, &g_hook_settings_activate, kSigSettingsOnActivate) &&
+        install("CWeather::Update", kRvaWeatherUpdate, &detour_weather_update, &g_orig_weather_update, &g_hook_weather_update, kSigWeatherUpdate);
 
     if (!ok) {
         rollback_registrations();
         return VISE_OK;
     }
 
+    bool tick_registered = false;
+    if (api.has_capability("script_tick") && host->register_tick && host->unregister_tick) {
+        if (api.register_tick(&on_script_tick, nullptr, &g_tick_handle) == VISE_OK) {
+            tick_registered = true;
+        } else {
+            g_tick_handle = {};
+        }
+    }
+
     log_line(VISE_LOG_INFO, true,
-             "hooked 3/3 photo mode hooks (UpdateState=0x%08llX #%u, PhotoCamUpdate=0x%08llX #%u, SettingsOnActivate=0x%08llX #%u, lightEditGate=%s, base=0x%llX, zero DX12 hooks)",
+             "hooked 4/4 photo mode hooks (UpdateState=0x%08llX #%u, PhotoCamUpdate=0x%08llX #%u, SettingsOnActivate=0x%08llX #%u, WeatherUpdate=0x%08llX #%u, tick=%u, lightEditGate=%s, envScrub=%s, base=0x%llX, zero DX12 hooks)",
              kRvaUpdateState, g_hook_update_state.id,
              kRvaPhotoCamUpdate, g_hook_photo_cam_update.id,
              kRvaSettingsOnActivate, g_hook_settings_activate.id,
+             kRvaWeatherUpdate, g_hook_weather_update.id,
+             tick_registered ? static_cast<unsigned>(g_tick_handle.id) : 0u,
              light_mgr_ok ? "ready" : "off",
+             (env_globals_ok && g_enable_env_scrub.load(std::memory_order_relaxed)) ? "ready" : "off",
              img.base_address);
     return VISE_OK;
 }
@@ -2231,15 +3321,18 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
 
     const bool had_hooks = vise_handle_valid(g_hook_update_state) ||
                            vise_handle_valid(g_hook_photo_cam_update) ||
-                           vise_handle_valid(g_hook_settings_activate);
+                           vise_handle_valid(g_hook_settings_activate) ||
+                           vise_handle_valid(g_hook_weather_update);
 
     if (had_hooks) {
         log_line(VISE_LOG_INFO, true,
-                 "shutdown: unregistering all 3 hooks (total_unlocks=%llu freecam_frames=%llu mode_toggles=%llu light_lock_frames=%llu)",
+                 "shutdown: unregistering all 4 hooks (total_unlocks=%llu freecam_frames=%llu mode_toggles=%llu light_lock_frames=%llu env_scrubs=%llu env_restores=%llu)",
                  static_cast<unsigned long long>(g_unlock_count.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_freecam_frames.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_mode_toggles.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(g_light_lock_frames.load(std::memory_order_relaxed)));
+                 static_cast<unsigned long long>(g_light_lock_frames.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_env_scrub_count.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_env_restore_count.load(std::memory_order_relaxed)));
     } else {
         log_line(VISE_LOG_INFO, true, "shutdown: inert (no active hooks)");
     }
