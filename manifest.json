@@ -1,6 +1,6 @@
 {
   "schema": "gta6-mod-pack.v1",
-  "pack_version": "2026.12.30-r2",
+  "pack_version": "2026.12.30-r3",
   "target_game_build": "1.0.2.1",
   "requires": {
     "runner": "recompdev/tequila (v1.0.0+, tested on v1.0.0) or skuza-oss/vodka (v0.8.0+)",
@@ -203,18 +203,18 @@
       "id": "innocent_bystander",
       "name": "Innocent Bystander Police Blame Fix",
       "type": "asi",
-      "version": "1.8.2",
+      "version": "1.8.3",
       "source": "src/innocent_bystander/InnocentBystander.cpp",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Prevents police from blaming you for nearby ambient NPC violence you did not start, tracks self-defense (including pre-hit unprovoked threats, player-provoked exclusion, ramming-vehicle handles, and attacks/rams against your vehicle or on-foot ped strikes without false vandalism blame), adds 6-stage micro-batched zero-hitch Good Samaritan active-shooter defense so helping cops or civilians against a confirmed active shooter does not trigger police aggro, hardens pool header/stride checks & atomic quiesced shutdown, uses verified 1.0.2.1 ambient population thresholds (<=6), and publishes an expanded deferred vise.events state bridge for good_samaritans, fair_cops, and criminal_profile_rework — while keeping hitting/aiming at cops or innocent civilians, carjacking, unrelated crimes, and missions 100% vanilla.",
+      "summary": "Prevents police from blaming you for nearby ambient NPC violence you did not start, tracks self-defense (including pre-hit unprovoked threats, player-provoked exclusion, ramming-vehicle handles, and attacks/rams against your vehicle or on-foot ped strikes without false vandalism blame), excludes VI Interiors / Home Invasions burglary homeowners via addon-packs.asi's resident API so homeowner defense never grants self-defense/Good Samaritan immunity, adds 6-stage micro-batched zero-hitch Good Samaritan active-shooter defense so helping cops or civilians against a confirmed active shooter does not trigger police aggro, hardens pool header/stride checks & atomic quiesced shutdown, uses verified 1.0.2.1 ambient population thresholds (<=6), and publishes an expanded deferred vise.events state bridge for good_samaritans, fair_cops, and criminal_profile_rework — while keeping hitting/aiming at cops or innocent civilians, carjacking, unrelated crimes, and missions 100% vanilla.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/InnocentBystander.asi",
           "install_rel": "bin/plugins/InnocentBystander.asi",
-          "sha256": "341470f7b4ea2650ff88edd02770ef7955eda05eced067fb97da714f873c1375",
-          "size_bytes": 288256,
+          "sha256": "4e1e3dd23bf1c21082ee2c86b1f3fe81dc92212850c3a81a090619cfa84cf2a3",
+          "size_bytes": 293888,
           "preserve_if_exists": false
         },
         {
@@ -353,17 +353,17 @@
       "id": "partner_hurry",
       "name": "Partner Hurry Into Car",
       "type": "luau",
-      "version": "1.5.0",
+      "version": "1.5.1",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "In freeroam, when you jog or sprint up to a car (~3.0s window), your partner (Jason/Lucia) and companions full-sprint to the vehicle and climb in 1.4x faster using pure movement/rate boosts without ever issuing TASK_ENTER_VEHICLE over GTA VI native companion boarding/ride AI (eliminating premature partner car exits); hardened against loading-screen entity calls and strictly gated OFF during missions, cutscenes, loading, and player switches.",
+      "summary": "In freeroam, when you jog or sprint up to a car (~3.0s window), your partner (Jason/Lucia) and companions full-sprint to the vehicle and climb in 1.4x faster using pure movement/rate boosts without ever issuing TASK_ENTER_VEHICLE over GTA VI native companion boarding/ride AI (eliminating premature partner car exits); verified 1.0.2.1 native ABIs and RunAnywhere coexistence, hardened against loading-screen entity calls and strictly gated OFF during missions, cutscenes, loading, and player switches.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/partner_hurry.luau",
           "install_rel": "bin/scripts/partner_hurry.luau",
-          "sha256": "a19fe65cfbc493d6e4be4a170e313eda7b59cf8bbf4f3214047556c4233e7616",
-          "size_bytes": 20618,
+          "sha256": "e291f85810e8fca5be3310b15f2e67284d289cf4baddd4330f22c1fbfaf036d8",
+          "size_bytes": 22346,
           "preserve_if_exists": false
         }
       ],
@@ -490,8 +490,8 @@
           "kind": "script",
           "pack_rel": "pack/bin/scripts/motel_sleep.luau",
           "install_rel": "bin/scripts/motel_sleep.luau",
-          "sha256": "f193041c02c25e1874a4c860285d76148e8fa3545620d5abf968b2b2ebb854da",
-          "size_bytes": 127664,
+          "sha256": "4dfb2d0b43c5195038325b5ce21a5a5118ce7d383dd6044878b5ebef87312491",
+          "size_bytes": 127673,
           "preserve_if_exists": false
         }
       ],

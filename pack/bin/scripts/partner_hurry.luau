@@ -33,6 +33,7 @@
 --   PED::GET_VEHICLE_PED_IS_USING                 h,b->h
 --   PED::IS_PED_RAGDOLL                           h->b
 --   PED::IS_PED_DEAD_OR_DYING                     h->b
+--   PED::IS_PED_IN_COMBAT                         h,u64,u64->b
 --   PED::SET_PED_MOVE_RATE_OVERRIDE               h,f32->
 --   PED::_CLEAR_PED_MOVE_RATE_OVERRIDE            h->
 --   PED::SET_PED_MIN_MOVE_BLEND_RATIO             h,f32->
@@ -46,6 +47,7 @@
 --   TASK::_CLEAR_PED_DESIRED_MOVE_BLEND_RATIO     h->
 --   ENTITY::DOES_ENTITY_EXIST                     h->b
 --   ENTITY::IS_ENTITY_DEAD                        h->b
+--   ENTITY::IS_ENTITY_IN_WATER                    h->b
 --   ENTITY::GET_ENTITY_COORDS                     h,b->v3
 --   ENTITY::GET_ENTITY_SPEED                      h->f32
 --   VEHICLE::IS_VEHICLE_DRIVEABLE                 h,b,b->b
@@ -60,6 +62,7 @@ local APPROACH_RUN_SPEED_MPS = 2.25     -- Horizontal speed (m/s) threshold for 
 local SPRINT_BLEND_RATIO = 3.0          -- Move blend ratio (3.0 = full sprint) forced on hurrying partner
 local CLIMB_IN_MOVE_RATE = 1.40         -- Animation playback speed multiplier while entering/climbing in (1.35..1.45)
 local MAX_PARTNER_DISTANCE_M = 60.0     -- Ignore companions farther than 60m from the vehicle
+local MAX_VEHICLE_SPEED_MPS = 8.0       -- Skip/clear on-foot hurry if the target car is already driving away fast
 local MAX_GROUP_SCAN_SLOTS = 7          -- Safe upper bound for PED::GET_PED_AS_GROUP_MEMBER indices (0..6)
 local MAX_HURRY_DURATION_SEC = 25.0     -- Hard timeout so a path-blocked ped never stays boosted indefinitely
 local ERROR_LOG_COOLDOWN_SEC = 10.0     -- Rate-limit native error logs so vise.log never floods
@@ -79,6 +82,7 @@ local hurry_vehicle: string? = nil
 local hurry_started_sec = 0.0
 
 local boosted_peds: { [string]: boolean } = {}
+local move_rate_boosted: { [string]: boolean } = {}
 
 local function is_finite_number(value: any): boolean
 	return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
@@ -123,6 +127,7 @@ local function clear_ped_overrides(ped: string)
 		end
 	end
 	boosted_peds[ped] = nil
+	move_rate_boosted[ped] = nil
 end
 
 local function clear_all_overrides()
@@ -134,6 +139,7 @@ local function clear_all_overrides()
 		clear_ped_overrides(ped)
 	end
 	boosted_peds = {}
+	move_rate_boosted = {}
 end
 
 local function reset_hurry_session(clear_vehicle_latch: boolean)
@@ -148,6 +154,7 @@ end
 
 local function clear_transient_state()
 	boosted_peds = {}
+	move_rate_boosted = {}
 	hurry_active = false
 	hurry_vehicle = nil
 	hurry_started_sec = 0.0
@@ -183,6 +190,11 @@ local function is_mission_or_blocked_state(): boolean
 end
 
 local function is_player_hurrying_on_foot(player_ped: string): boolean
+	local ok_rag, ragdoll = safe_call("PED::IS_PED_RAGDOLL", "h->b", player_ped)
+	if ok_rag and ragdoll then
+		return false
+	end
+
 	local ok_spr, sprinting = safe_call("TASK::IS_PED_SPRINTING", "h->b", player_ped)
 	if ok_spr and sprinting then
 		return true
@@ -467,6 +479,12 @@ local function tick(dt: number)
 		return
 	end
 
+	local veh_moving_fast = false
+	local ok_vspd, veh_speed = safe_call("ENTITY::GET_ENTITY_SPEED", "h->f32", veh)
+	if ok_vspd and is_finite_number(veh_speed) and (veh_speed :: number) > MAX_VEHICLE_SPEED_MPS then
+		veh_moving_fast = true
+	end
+
 	-- 7. Hurry eligible partner + player group members into free passenger seats.
 	local companions = collect_companions(player_ped :: string)
 	if #companions == 0 then
@@ -483,6 +501,7 @@ local function tick(dt: number)
 		if not ok_cex or not comp_exists then
 			if boosted_peds[comp] then
 				boosted_peds[comp] = nil
+				move_rate_boosted[comp] = nil
 			end
 		else
 			local ok_sit_this, seated_in_veh = safe_call("PED::IS_PED_SITTING_IN_VEHICLE", "h,h->b", comp, veh)
@@ -498,11 +517,34 @@ local function tick(dt: number)
 				end
 
 				local already_entering_target = false
+				local entering_other_vehicle = false
 				local ok_c_ent, c_entering = safe_call("PED::IS_PED_GETTING_INTO_A_VEHICLE", "h->b", comp)
 				if ok_c_ent and c_entering then
 					local ok_cv, c_veh = safe_call("PED::GET_VEHICLE_PED_IS_ENTERING", "h,b->h", comp, false)
-					if ok_cv and c_veh == veh then
-						already_entering_target = true
+					if ok_cv and is_valid_handle(c_veh) then
+						if c_veh == veh then
+							already_entering_target = true
+						else
+							entering_other_vehicle = true
+						end
+					end
+				end
+
+				if entering_other_vehicle then
+					return false
+				end
+
+				if not already_entering_target then
+					if veh_moving_fast then
+						return false
+					end
+					local ok_cbt, in_combat = safe_call("PED::IS_PED_IN_COMBAT", "h,u64,u64->b", comp, 0, 0)
+					if ok_cbt and in_combat then
+						return false
+					end
+					local ok_wat, in_water = safe_call("ENTITY::IS_ENTITY_IN_WATER", "h->b", comp)
+					if ok_wat and in_water then
+						return false
 					end
 				end
 
@@ -510,7 +552,9 @@ local function tick(dt: number)
 				-- GTA VI's native companion group enter task desyncs companion AI and causes
 				-- Jason/Lucia to climb in and immediately get back out. Instead, let native AI
 				-- own entering and staying in the vehicle 100%, and ONLY apply non-destructive
-				-- move blend ratio + climb-in move rate overrides while a free seat exists.
+				-- move blend ratio overrides on approach + climb-in move rate strictly while
+				-- actively entering the target vehicle (zero sped-up running animations or
+				-- RunAnywhere playback-rate conflicts).
 				local has_seat_or_entering = already_entering_target
 				if not already_entering_target then
 					local seat = pick_free_passenger_seat(veh, claimed_seats)
@@ -523,7 +567,13 @@ local function tick(dt: number)
 					safe_call("PED::SET_PED_MAX_MOVE_BLEND_RATIO", "h,f32->", comp, SPRINT_BLEND_RATIO)
 					safe_call("PED::SET_PED_MIN_MOVE_BLEND_RATIO", "h,f32->", comp, SPRINT_BLEND_RATIO)
 					safe_call("TASK::SET_PED_DESIRED_MOVE_BLEND_RATIO", "h,f32->", comp, SPRINT_BLEND_RATIO)
-					safe_call("PED::SET_PED_MOVE_RATE_OVERRIDE", "h,f32->", comp, CLIMB_IN_MOVE_RATE)
+					if already_entering_target then
+						safe_call("PED::SET_PED_MOVE_RATE_OVERRIDE", "h,f32->", comp, CLIMB_IN_MOVE_RATE)
+						move_rate_boosted[comp] = true
+					elseif move_rate_boosted[comp] then
+						safe_call("PED::_CLEAR_PED_MOVE_RATE_OVERRIDE", "h->", comp)
+						move_rate_boosted[comp] = nil
+					end
 					boosted_peds[comp] = true
 					active_boost_set[comp] = true
 					any_still_boarding = true

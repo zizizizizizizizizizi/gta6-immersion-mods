@@ -60,7 +60,7 @@ using innocent_bystander::kThreatRingSize;
 using innocent_bystander::kProvokedRingSize;
 
 constexpr const char* kPluginName    = "InnocentBystander";
-constexpr const char* kPluginVersion = "1.8.2";
+constexpr const char* kPluginVersion = "1.8.3";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 // Verified GTA VI 1.0.2.1 (game_scarlett_master.exe) PE identity.
@@ -125,6 +125,10 @@ constexpr int32_t  kScanDamageRecentMs     = 3000;        // strictly < threat/a
 constexpr uint64_t kRecentRagdollGraceMs   = static_cast<uint64_t>(kScanDamageRecentMs) + 750u; // covers full DamageHistory window after standing up from a vehicle/impact ragdoll
 constexpr uint64_t kVehMotionPeakTtlMs     = 2500u;       // rolling pre-impact speed & approach window
 constexpr float    kVehVandalSpeedMinMps   = 2.0f;        // ~7 km/h: separates active ramming from stationary rear-ends
+constexpr size_t   kMaxViResidents         = 64u;         // bounded VI Interiors / Home Invasions resident ring
+constexpr uint64_t kViResidentRefreshMs    = 250u;        // ~4 Hz resident list refresh while inside an interior
+constexpr uint64_t kViResidentGraceMs      = 15000u;      // 15s grace after stepping outside (porch/yard chases)
+constexpr uint64_t kViApiResolveRetryMs    = 2000u;       // lazy GetModuleHandleW retry cadence if addon-packs.asi absent
 
 // Exact prologue bytes verified against 1.0.2.1 game_scarlett_master.exe.
 constexpr std::array<uint8_t, 16> kSigSubmitCrime = {
@@ -161,6 +165,7 @@ constexpr uint64_t kNatDoesEntityExist          = 0xD1F0E9882BD42914ull; // ENTI
 constexpr uint64_t kNatIsEntityDead             = 0x18AFB44582A4E077ull; // ENTITY::IS_ENTITY_DEAD (h)->b
 constexpr uint64_t kNatIsEntityAPed             = 0xD225B15A307E896Eull; // ENTITY::IS_ENTITY_A_PED (h)->b
 constexpr uint64_t kNatIsEntityAVehicle         = 0xA03313B33C26950Bull; // ENTITY::IS_ENTITY_A_VEHICLE (h)->b
+constexpr uint64_t kNatIsEntityAMissionEntity   = 0xB24B442EEC7E6F09ull; // ENTITY::IS_ENTITY_A_MISSION_ENTITY (h)->b
 constexpr uint64_t kNatGetEntityHealth          = 0x158C3F087DC97878ull; // ENTITY::GET_ENTITY_HEALTH (h)->i32
 constexpr uint64_t kNatGetEntityCoords          = 0x6C660BB25792A0F9ull; // ENTITY::GET_ENTITY_COORDS (h,b)->v3
 constexpr uint64_t kNatGetEntityVelocity        = 0x27306B56B7FA2D4Eull; // ENTITY::GET_ENTITY_VELOCITY (h,i32)->v3 (-1=whole entity)
@@ -212,6 +217,8 @@ using BlamePedFn            = void(__fastcall*)(void* crime_event, void* target_
 using InvCheckFn            = uint8_t(__fastcall*)(void* target_ped);
 using FindPlayerPedFn       = void*(__fastcall*)();
 using ResolveEntityHandleFn = void*(__fastcall*)(const vise::NativeHandle* handle);
+using ViPlayerInteriorFn    = int32_t(__stdcall*)();
+using ViInteriorPeopleFn    = int32_t(__stdcall*)(int32_t index, uint64_t (*out)[2], int32_t most);
 
 vise::Host    g_host{};
 vise_handle_t g_hook_submit{};
@@ -303,6 +310,12 @@ struct ScannedPed {
     bool               is_shooter = false;
 };
 
+struct ViResidentSlot {
+    vise::NativeHandle handle{};
+    uint64_t           ptr_key      = 0u;
+    uint64_t           last_seen_ms = 0u;
+};
+
 enum class ThreatScanStage : uint8_t {
     PedQuery   = 0u,
     PedCollect = 1u,
@@ -342,6 +355,17 @@ uint32_t                                         g_unprovoked_next_slot = 0u;
 std::array<TrackedHandleSlot, kProvokedRingSize> g_provoked_handles{};
 uint32_t                                         g_provoked_next_slot   = 0u;
 AtomicEntityWindow<kAttackerRingSize>            g_parked_crash_exempt{};
+
+// VI Interiors / Home Invasions resident exclusion state (script-tick-thread-only; zero-overhead no-op when absent).
+HMODULE                                          g_vi_mod_handle          = nullptr;
+ViPlayerInteriorFn                               g_vi_player_interior_fn  = nullptr;
+ViInteriorPeopleFn                               g_vi_interior_people_fn  = nullptr;
+bool                                             g_vi_api_logged          = false;
+uint64_t                                         g_vi_api_next_check_ms   = 0u;
+bool                                             g_in_vi_interior         = false;
+uint64_t                                         g_vi_next_refresh_ms     = 0u;
+std::array<ViResidentSlot, kMaxViResidents>      g_vi_residents{};
+uint32_t                                         g_vi_residents_next_slot = 0u;
 
 struct VehicleMotionSample {
     uint64_t key        = 0u;
@@ -1337,6 +1361,10 @@ void clear_transient_combat_state()
     g_provoked_handles           = {};
     g_provoked_next_slot         = 0u;
     g_parked_crash_exempt.clear();
+    g_vi_residents               = {};
+    g_vi_residents_next_slot     = 0u;
+    g_in_vi_interior             = false;
+    g_vi_next_refresh_ms         = 0u;
 }
 
 void reset_player_state(bool allow_natives = false)
@@ -1369,6 +1397,10 @@ void reset_player_state(bool allow_natives = false)
     g_provoked_handles           = {};
     g_provoked_next_slot         = 0u;
     g_parked_crash_exempt.clear();
+    g_vi_residents               = {};
+    g_vi_residents_next_slot     = 0u;
+    g_in_vi_interior             = false;
+    g_vi_next_refresh_ms         = 0u;
     g_veh_motion                 = {};
     g_veh_motion_next_slot       = 0u;
     if (allow_natives && g_has_events.load(std::memory_order_relaxed)) {
@@ -1439,6 +1471,165 @@ bool ensure_scan_resources(vise::Vec3 center, float radius, bool& out_newly_crea
 }
 
 // ---- Self-defense & Good Samaritan observers (script tick thread only) ------------------------
+
+bool seh_call_vi_player_interior(ViPlayerInteriorFn fn, int32_t& out_idx) noexcept
+{
+    out_idx = -1;
+    if (!fn)
+        return false;
+    __try {
+        out_idx = fn();
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_idx = -1;
+        return false;
+    }
+}
+
+bool seh_call_vi_interior_people(ViInteriorPeopleFn fn,
+                                 int32_t index,
+                                 uint64_t (*out)[2],
+                                 int32_t most,
+                                 int32_t& out_count) noexcept
+{
+    out_count = 0;
+    if (!fn || !out || most <= 0)
+        return false;
+    __try {
+        out_count = fn(index, out, most);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_count = 0;
+        return false;
+    }
+}
+
+void record_vi_resident(vise::NativeHandle h, uint64_t ptr_key, uint64_t now_ms) noexcept
+{
+    if (!h.valid() && ptr_key == 0u)
+        return;
+    for (auto& slot : g_vi_residents) {
+        if (slot.last_seen_ms == 0u)
+            continue;
+        if ((h.valid() && slot.handle == h) || (ptr_key != 0u && slot.ptr_key == ptr_key)) {
+            if (h.valid())
+                slot.handle = h;
+            if (ptr_key != 0u)
+                slot.ptr_key = ptr_key;
+            slot.last_seen_ms = now_ms;
+            return;
+        }
+    }
+    auto& slot = g_vi_residents[g_vi_residents_next_slot % static_cast<uint32_t>(kMaxViResidents)];
+    ++g_vi_residents_next_slot;
+    slot.handle       = h;
+    slot.ptr_key      = ptr_key;
+    slot.last_seen_ms = now_ms;
+}
+
+void refresh_vi_interior_residents(uint64_t now_ms,
+                                   uint64_t wall_ms,
+                                   ResolveEntityHandleFn resolve_entity)
+{
+    if (g_vi_mod_handle == nullptr) {
+        if (g_vi_api_next_check_ms != 0u && wall_ms < g_vi_api_next_check_ms)
+            return;
+        g_vi_api_next_check_ms = wall_ms + kViApiResolveRetryMs;
+        HMODULE mod = GetModuleHandleW(L"addon-packs.asi");
+        if (!mod) {
+            g_in_vi_interior = false;
+            return;
+        }
+        auto fn_player = reinterpret_cast<ViPlayerInteriorFn>(GetProcAddress(mod, "ViPlayerInterior"));
+        auto fn_people = reinterpret_cast<ViInteriorPeopleFn>(GetProcAddress(mod, "ViInteriorPeople"));
+        if (!fn_player || !fn_people) {
+            g_in_vi_interior = false;
+            return;
+        }
+        g_vi_mod_handle         = mod;
+        g_vi_player_interior_fn = fn_player;
+        g_vi_interior_people_fn = fn_people;
+        if (!g_vi_api_logged) {
+            g_vi_api_logged = true;
+            log_line(VISE_LOG_INFO, true,
+                     "resolved VI Interiors resident API (addon-packs.asi) — burglary homeowners excluded from self-defense/Good Samaritan");
+        }
+    } else {
+        if (g_vi_next_refresh_ms != 0u && wall_ms < g_vi_next_refresh_ms)
+            return;
+        HMODULE cur_mod = GetModuleHandleW(L"addon-packs.asi");
+        if (cur_mod != g_vi_mod_handle) {
+            g_vi_mod_handle         = nullptr;
+            g_vi_player_interior_fn = nullptr;
+            g_vi_interior_people_fn = nullptr;
+            g_in_vi_interior        = false;
+            g_vi_api_next_check_ms  = 0u;
+            if (!cur_mod)
+                return;
+            auto fn_player = reinterpret_cast<ViPlayerInteriorFn>(GetProcAddress(cur_mod, "ViPlayerInterior"));
+            auto fn_people = reinterpret_cast<ViInteriorPeopleFn>(GetProcAddress(cur_mod, "ViInteriorPeople"));
+            if (!fn_player || !fn_people)
+                return;
+            g_vi_mod_handle         = cur_mod;
+            g_vi_player_interior_fn = fn_player;
+            g_vi_interior_people_fn = fn_people;
+        }
+    }
+
+    g_vi_next_refresh_ms = wall_ms + kViResidentRefreshMs;
+
+    int32_t interior_idx = -1;
+    if (!seh_call_vi_player_interior(g_vi_player_interior_fn, interior_idx) || interior_idx < 0) {
+        g_in_vi_interior = false;
+        return; // Keep cached residents valid for kViResidentGraceMs (15s) after stepping outside.
+    }
+
+    g_in_vi_interior = true;
+
+    uint64_t raw_handles[kMaxViResidents][2] = {};
+    int32_t total_residents = 0;
+    if (!seh_call_vi_interior_people(g_vi_interior_people_fn, interior_idx,
+                                     raw_handles, static_cast<int32_t>(kMaxViResidents), total_residents) ||
+        total_residents <= 0) {
+        return;
+    }
+
+    const int32_t copied = std::min<int32_t>(total_residents, static_cast<int32_t>(kMaxViResidents));
+    for (int32_t i = 0; i < copied; ++i) {
+        const vise::NativeHandle h{raw_handles[i][0], raw_handles[i][1]};
+        if (!h.valid())
+            continue;
+        uint64_t ptr_key = 0u;
+        if (resolve_entity) {
+            void* p = resolve_entity(&h);
+            ptr_key = reinterpret_cast<uint64_t>(p);
+        }
+        record_vi_resident(h, ptr_key, now_ms);
+    }
+}
+
+bool is_vi_interior_resident(vise::NativeHandle ped, uint64_t ped_key, uint64_t now_ms)
+{
+    if (ped.valid() || ped_key != 0u) {
+        for (const auto& slot : g_vi_residents) {
+            if (slot.last_seen_ms == 0u || now_ms < slot.last_seen_ms ||
+                (now_ms - slot.last_seen_ms) > kViResidentGraceMs) {
+                continue;
+            }
+            if ((ped.valid() && slot.handle == ped) ||
+                (ped_key != 0u && slot.ptr_key == ped_key)) {
+                return true;
+            }
+        }
+    }
+    if (g_in_vi_interior && ped.valid()) {
+        bool is_mission_ent = false;
+        if (call_native_bool_h(kNatIsEntityAMissionEntity, ped, is_mission_ent) && is_mission_ent) {
+            return true;
+        }
+    }
+    return false;
+}
 
 bool is_ped_alive(vise::NativeHandle h);
 bool is_valid_living_human_npc(vise::NativeHandle h,
@@ -1774,7 +1965,10 @@ bool check_onfoot_npc_vehicle_collision(vise::NativeHandle npc_veh,
             }
             const bool drv_provoked =
                 (actual_drv_key != 0u) && g_PlayerState.is_player_provoked(pol_cfg, actual_drv_key, now_ms);
-            if (!drv_is_cop && !drv_provoked) {
+            const bool drv_vi_res =
+                (actual_drv.valid() || actual_drv_key != 0u) &&
+                is_vi_interior_resident(actual_drv, actual_drv_key, now_ms);
+            if (!drv_is_cop && !drv_provoked && !drv_vi_res) {
                 if (npc_vkey != 0u) {
                     g_PlayerState.attackers.record(npc_vkey, now_ms);
                 }
@@ -1916,7 +2110,10 @@ bool check_mutual_vehicle_collision_npc_fault(vise::NativeHandle npc_veh,
         }
         const bool drv_provoked =
             (drv_key != 0u) && g_PlayerState.is_player_provoked(pol_cfg, drv_key, now_ms);
-        if (!drv_is_cop && !drv_provoked) {
+        const bool drv_vi_res =
+            (drv.valid() || drv_key != 0u) &&
+            is_vi_interior_resident(drv, drv_key, now_ms);
+        if (!drv_is_cop && !drv_provoked && !drv_vi_res) {
             if (npc_vkey != 0u) {
                 g_PlayerState.attackers.record(npc_vkey, now_ms);
             }
@@ -2052,6 +2249,9 @@ void observe_entity_damager(vise::NativeHandle target_ent,
             bool is_cop = false;
             if (call_native_bool_h(kNatIsPedACop, npc_h, is_cop) && is_cop) {
                 return false; // Strict vanilla boundary: cops are NEVER recorded as self-defense attackers.
+            }
+            if (is_vi_interior_resident(npc_h, npc_key, now_ms)) {
+                return false; // Homeowner defending a VI Interiors / Home Invasions home is NEVER an unprovoked attacker.
             }
             const bool already_tracked =
                 g_PlayerState.is_recent_attacker(pol_cfg, npc_key, now_ms) ||
@@ -2328,7 +2528,8 @@ void observe_player_aim_targets(int32_t player_idx,
                 // the clean player, immediately promote them as a pre-hit unprovoked aggressor rather
                 // than falsely marking the mugger as player_provoked for 30s!
                 bool armed_lethal = false;
-                if (g_PlayerState.can_record_pre_hit_aggressor(pol_cfg, key, now_ms) &&
+                if (!is_vi_interior_resident(h, key, now_ms) &&
+                    g_PlayerState.can_record_pre_hit_aggressor(pol_cfg, key, now_ms) &&
                     is_ped_actively_threatening_player(h, player_ped, armed_lethal)) {
                     g_PlayerState.attackers.record(key, now_ms);
                     record_handle_slot(g_unprovoked_aggressors, g_unprovoked_next_slot,
@@ -2496,8 +2697,9 @@ bool scan_active_threats(vise::NativeHandle player_ped,
                 if (call_native_bool_h(kNatIsPedACop, threat_h, is_cop) && is_cop)
                     return;
                 void* ptr = resolve_entity(&threat_h);
-                if (ptr && ptr != player_ptr) {
-                    g_PlayerState.active_threats.record(reinterpret_cast<uint64_t>(ptr), now_ms);
+                const uint64_t tkey = reinterpret_cast<uint64_t>(ptr);
+                if (ptr && ptr != player_ptr && !is_vi_interior_resident(threat_h, tkey, now_ms)) {
+                    g_PlayerState.active_threats.record(tkey, now_ms);
                 }
                 return;
             }
@@ -2511,8 +2713,9 @@ bool scan_active_threats(vise::NativeHandle player_ped,
                     if (call_native_bool_h(kNatIsPedACop, drv, drv_cop) && drv_cop)
                         return;
                     void* drv_ptr = resolve_entity(&drv);
-                    if (drv_ptr && drv_ptr != player_ptr) {
-                        g_PlayerState.active_threats.record(reinterpret_cast<uint64_t>(drv_ptr), now_ms);
+                    const uint64_t drv_key = reinterpret_cast<uint64_t>(drv_ptr);
+                    if (drv_ptr && drv_ptr != player_ptr && !is_vi_interior_resident(drv, drv_key, now_ms)) {
+                        g_PlayerState.active_threats.record(drv_key, now_ms);
                     }
                 }
             }
@@ -2566,7 +2769,8 @@ bool scan_active_threats(vise::NativeHandle player_ped,
 
             if (sp.is_alive && track_threats) {
                 bool npc_shooting = false;
-                if (call_native_bool_h(kNatIsPedShooting, sp.handle, npc_shooting) && npc_shooting) {
+                if (call_native_bool_h(kNatIsPedShooting, sp.handle, npc_shooting) && npc_shooting &&
+                    !is_vi_interior_resident(sp.handle, sp.key, now_ms)) {
                     sp.is_shooter = true;
                     g_PlayerState.active_threats.record(sp.key, now_ms);
                     // Also record as pre-hit unprovoked player attacker if actively shooting at the clean player.
@@ -2610,7 +2814,9 @@ bool scan_active_threats(vise::NativeHandle player_ped,
                     // Close quick-fire race (<125ms): only when the player actually damaged this ped,
                     // check if the unprovoked living NPC was already actively threatening the clean
                     // player so calm pedestrians never pay duplicate threat natives in Pass 1 + Pass 2.
-                    if (sp.is_alive && g_PlayerState.can_record_pre_hit_aggressor(pol_cfg, sp.key, now_ms)) {
+                    if (sp.is_alive &&
+                        !is_vi_interior_resident(sp.handle, sp.key, now_ms) &&
+                        g_PlayerState.can_record_pre_hit_aggressor(pol_cfg, sp.key, now_ms)) {
                         bool armed_lethal = false;
                         if (is_ped_actively_threatening_player(sp.handle, player_ped, armed_lethal)) {
                             g_PlayerState.attackers.record(sp.key, now_ms);
@@ -2712,6 +2918,8 @@ bool scan_active_threats(vise::NativeHandle player_ped,
                 continue;
             void* cur_ptr = resolve_entity(&sp.handle);
             if (!cur_ptr || reinterpret_cast<uint64_t>(cur_ptr) != sp.key)
+                continue;
+            if (is_vi_interior_resident(sp.handle, sp.key, now_ms))
                 continue;
 
             bool npc_combat       = false;
@@ -2995,7 +3203,10 @@ bool scan_active_threats(vise::NativeHandle player_ped,
             }
             const bool drv_provoked =
                 (drv_key != 0u) && g_PlayerState.is_player_provoked(pol_cfg, drv_key, now_ms);
-            if (!drv_is_cop && !drv_provoked) {
+            const bool drv_vi_res =
+                (drv_valid || drv_key != 0u) &&
+                is_vi_interior_resident(drv, drv_key, now_ms);
+            if (!drv_is_cop && !drv_provoked && !drv_vi_res) {
                 if (vkey != 0u) {
                     g_PlayerState.attackers.record(vkey, now_ms);
                 }
@@ -3297,6 +3508,12 @@ void VISE_CALL on_script_tick(void* /*user*/, double /*dt_seconds*/)
     if (gameplay_active != g_was_gameplay_active) {
         clear_transient_combat_state();
         g_was_gameplay_active = gameplay_active;
+    }
+
+    // Refresh VI Interiors / Home Invasions resident list (~4 Hz, zero-overhead no-op if
+    // addon-packs.asi is absent) BEFORE damager/threat/aim observers run.
+    if (gameplay_active) {
+        refresh_vi_interior_residents(now_ms, wall_ms, resolve_entity);
     }
 
     uint64_t player_vkey = 0u;

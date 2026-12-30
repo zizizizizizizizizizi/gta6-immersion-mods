@@ -1956,7 +1956,7 @@ local function is_vehicle_ui_or_cam_blocked(ped: string, player_idx: number): bo
 	if ok_ph1 and ph_act == true then
 		return true
 	end
-	local ok_ph2, ph_tsk = safe_call("PED::IS_PED_RUNNING_MOBILE_PHONE_TASK", "h->b", ped)
+	local ok_ph2, ph_tsk = safe_call("PED::IS_PED_RUNNING_MOBILE_PHONE_TASK", "h,b->b", ped, false)
 	if ok_ph2 and ph_tsk == true then
 		return true
 	end
