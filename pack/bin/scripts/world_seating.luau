@@ -136,6 +136,15 @@ local KIND_SPECS: { [string]: KindSpec } = {
 		yaw_offset = math.pi,
 		nap_eligible = true,
 	},
+	lounger_flat = {
+		scenario = "lying_beachchair_flat_sunbathe_faceup",
+		prompt = "Lie down",
+		seats_x = { 0.0 },
+		seat_y = -0.05,
+		seat_z = 0.36,
+		yaw_offset = math.pi,
+		nap_eligible = true,
+	},
 	booth = {
 		scenario = "sit_bench",
 		prompt = "Sit",
@@ -272,7 +281,8 @@ type PropDef = {
 
 -- Verified GTA VI 1.0.2.1 seating prop catalog (MM3-64 uppercase hashes matching ENTITY::GET_ENTITY_MODEL).
 local SEATING_PROPS: { [string]: PropDef } = {
-	-- CHAIR (97)
+	-- CHAIR (98: includes round 0.45m ottoman/pouf prop_am_lounger_11a)
+	["0XE8E9E5FBF269DE0D"] = { kind = "chair", name = "prop_am_lounger_11a" }, -- vise-validate: model-hash
 	["0X784B7401DA65EE89"] = { kind = "chair", name = "prop_am_chair_camping_01a" }, -- vise-validate: model-hash
 	["0XA604541FA89CA35B"] = { kind = "chair", name = "prop_am_chair_camping_02a" }, -- vise-validate: model-hash
 	["0XACF4F551840B057C"] = { kind = "chair", name = "prop_am_chair_canvas_01a" }, -- vise-validate: model-hash
@@ -442,11 +452,12 @@ local SEATING_PROPS: { [string]: PropDef } = {
 	["0X3A1DC83B7D0FD5FA"] = { kind = "bench", name = "prop_am_haybale_seating_01a" }, -- vise-validate: model-hash
 	["0XDFD96AC7E376B89E"] = { kind = "bench", name = "prop_am_haybale_seating_02a" }, -- vise-validate: model-hash
 	["0X8EAE855692D5E4CB"] = { kind = "bench", name = "prop_am_haybale_seating_03a" }, -- vise-validate: model-hash
-	-- LOUNGER (31)
-	["0XC2BE06C6D584A9DA"] = { kind = "lounger", name = "prop_am_lounger_01a" }, -- vise-validate: model-hash
-	["0X28FC7B2573B61608"] = { kind = "lounger", name = "prop_am_lounger_01b" }, -- vise-validate: model-hash
+	-- LOUNGER (28: 11 verified flat loungers/daybeds + 17 verified raised-backrest loungers;
+	-- stacked storage piles prop_am_lounger_01b [0X28FC7B2573B61608] & prop_am_lounger_30e
+	-- [0X5AFD99177E79A7C4] excluded, round 0.45m pouf prop_am_lounger_11a reclassified to chair)
+	["0XC2BE06C6D584A9DA"] = { kind = "lounger_flat", name = "prop_am_lounger_01a" }, -- vise-validate: model-hash
 	["0X230361528A079D6E"] = { kind = "lounger", name = "prop_am_lounger_01c" }, -- vise-validate: model-hash
-	["0X4C3026960711CF54"] = { kind = "lounger", name = "prop_am_lounger_02a" }, -- vise-validate: model-hash
+	["0X4C3026960711CF54"] = { kind = "lounger_flat", name = "prop_am_lounger_02a" }, -- vise-validate: model-hash
 	["0X1D002D09D25B218C"] = { kind = "lounger", name = "prop_am_lounger_02b" }, -- vise-validate: model-hash
 	["0XCCCC2B9613F6D74B"] = { kind = "lounger", name = "prop_am_lounger_02c" }, -- vise-validate: model-hash
 	["0XEB8A37885A1B0F3A"] = { kind = "lounger", name = "prop_am_lounger_03a" }, -- vise-validate: model-hash
@@ -455,25 +466,23 @@ local SEATING_PROPS: { [string]: PropDef } = {
 	["0XF9D30244CE996E59"] = { kind = "lounger", name = "prop_am_lounger_06a" }, -- vise-validate: model-hash
 	["0X8910E23BB06308BC"] = { kind = "lounger", name = "prop_am_lounger_08a" }, -- vise-validate: model-hash
 	["0XB7229CBD1EEC927E"] = { kind = "lounger", name = "prop_am_lounger_08b" }, -- vise-validate: model-hash
-	["0XCB733758B3C8018F"] = { kind = "lounger", name = "prop_am_lounger_08c" }, -- vise-validate: model-hash
-	["0XE8E9E5FBF269DE0D"] = { kind = "lounger", name = "prop_am_lounger_11a" }, -- vise-validate: model-hash
-	["0X121E3AAF6578CD95"] = { kind = "lounger", name = "prop_am_lounger_12a" }, -- vise-validate: model-hash
+	["0XCB733758B3C8018F"] = { kind = "lounger_flat", name = "prop_am_lounger_08c" }, -- vise-validate: model-hash
+	["0X121E3AAF6578CD95"] = { kind = "lounger_flat", name = "prop_am_lounger_12a" }, -- vise-validate: model-hash
 	["0XB21C454C3F34CBC5"] = { kind = "lounger", name = "prop_am_lounger_16a" }, -- vise-validate: model-hash
 	["0X99D63EC51CDA1AC1"] = { kind = "lounger", name = "prop_am_lounger_18a" }, -- vise-validate: model-hash
-	["0X076FD9B3F60C3D22"] = { kind = "lounger", name = "prop_am_lounger_19a" }, -- vise-validate: model-hash
+	["0X076FD9B3F60C3D22"] = { kind = "lounger_flat", name = "prop_am_lounger_19a" }, -- vise-validate: model-hash
 	["0XCB59C17023E24B7C"] = { kind = "lounger", name = "prop_am_lounger_23a" }, -- vise-validate: model-hash
 	["0X5E6B129DA19E279C"] = { kind = "lounger", name = "prop_am_lounger_24a" }, -- vise-validate: model-hash
 	["0XFA0CB477B885DF9E"] = { kind = "lounger", name = "prop_am_lounger_24b" }, -- vise-validate: model-hash
 	["0X9532424FE9C78CDC"] = { kind = "lounger", name = "prop_am_lounger_26a" }, -- vise-validate: model-hash
-	["0X80D8A52D0BD06B99"] = { kind = "lounger", name = "prop_am_lounger_27b" }, -- vise-validate: model-hash
+	["0X80D8A52D0BD06B99"] = { kind = "lounger_flat", name = "prop_am_lounger_27b" }, -- vise-validate: model-hash
 	["0XFD92FAD382DED6C4"] = { kind = "lounger", name = "prop_am_lounger_28a" }, -- vise-validate: model-hash
-	["0XD705A93D217E5385"] = { kind = "lounger", name = "prop_am_lounger_30a" }, -- vise-validate: model-hash
-	["0X3D4E17AEED49D106"] = { kind = "lounger", name = "prop_am_lounger_30c" }, -- vise-validate: model-hash
+	["0XD705A93D217E5385"] = { kind = "lounger_flat", name = "prop_am_lounger_30a" }, -- vise-validate: model-hash
+	["0X3D4E17AEED49D106"] = { kind = "lounger_flat", name = "prop_am_lounger_30c" }, -- vise-validate: model-hash
 	["0X617E438D3E63FA45"] = { kind = "lounger", name = "prop_am_lounger_30d" }, -- vise-validate: model-hash
-	["0X5AFD99177E79A7C4"] = { kind = "lounger", name = "prop_am_lounger_30e" }, -- vise-validate: model-hash
-	["0XF4D0305DE8452715"] = { kind = "lounger", name = "prop_am_lounger_31e" }, -- vise-validate: model-hash
-	["0X5DDABF666E415D68"] = { kind = "lounger", name = "prop_am_lounger_bed_02a" }, -- vise-validate: model-hash
-	["0X8B93D67D13E69CD8"] = { kind = "lounger", name = "prop_am_lounger_bed_02b" }, -- vise-validate: model-hash
+	["0XF4D0305DE8452715"] = { kind = "lounger_flat", name = "prop_am_lounger_31e" }, -- vise-validate: model-hash
+	["0X5DDABF666E415D68"] = { kind = "lounger_flat", name = "prop_am_lounger_bed_02a" }, -- vise-validate: model-hash
+	["0X8B93D67D13E69CD8"] = { kind = "lounger_flat", name = "prop_am_lounger_bed_02b" }, -- vise-validate: model-hash
 	-- SOFA (45)
 	["0X92BC92D9E3970A39"] = { kind = "sofa", name = "prop_am_rub_sofa_01a" }, -- vise-validate: model-hash
 	["0XDC33C87AC4467886"] = { kind = "sofa", name = "prop_am_rub_sofa_02a" }, -- vise-validate: model-hash
@@ -560,6 +569,11 @@ local st_buf_end = buffer.create(16)
 local st_buf_norm = buffer.create(16)
 local st_buf_ent = buffer.create(16)
 local scen_arr_buf = buffer.create(8)
+local dim_min_buf = buffer.create(16)
+local dim_max_buf = buffer.create(16)
+
+local FLAT_LOUNGER_MAX_HEIGHT_M = 0.58
+local lounger_kind_cache: { [string]: string } = {}
 
 local dynamic_seating_props: { [string]: PropDef } = {}
 
@@ -580,6 +594,36 @@ if vise and vise.events and vise.events.on then
 	end)
 end
 
+local function is_finite_number(v: any): boolean
+	return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
+end
+
+local function resolve_lounger_kind(mh: string, base_kind: string): string
+	if base_kind ~= "lounger" then
+		return base_kind
+	end
+	local cached = lounger_kind_cache[mh]
+	if cached ~= nil then
+		return cached
+	end
+	buffer.fill(dim_min_buf, 0, 0, 16)
+	buffer.fill(dim_max_buf, 0, 0, 16)
+	local ok_dim = pcall(vise.native.call, "MISC::GET_MODEL_DIMENSIONS", "u64,buf,buf->", mh, dim_min_buf, dim_max_buf)
+	if ok_dim then
+		local min_z = buffer.readf32(dim_min_buf, 8)
+		local max_z = buffer.readf32(dim_max_buf, 8)
+		if is_finite_number(min_z) and is_finite_number(max_z) then
+			local h = max_z - min_z
+			if h > 0.15 and h < 3.0 then
+				local resolved = if h <= FLAT_LOUNGER_MAX_HEIGHT_M then "lounger_flat" else "lounger"
+				lounger_kind_cache[mh] = resolved
+				return resolved
+			end
+		end
+	end
+	return base_kind
+end
+
 local function lookup_seating_prop(mh: string): PropDef?
 	local def = SEATING_PROPS[mh]
 	if def ~= nil then
@@ -598,10 +642,6 @@ local function log_warn(msg: string)
 	end
 	next_warn_sec = elapsed_sec + ERROR_LOG_COOLDOWN_SEC
 	vise.log(LOG_PREFIX .. "WARN: " .. msg)
-end
-
-local function is_finite_number(v: any): boolean
-	return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
 end
 
 local function is_valid_handle(h: any): boolean
@@ -1018,7 +1058,7 @@ local function scan_seats(ped: string, px: number, py: number, pz: number)
 	local objs = scan_volume_entities(px, py, pz, SCAN_RADIUS_M, ENTITY_TYPE_OBJECT)
 
 	-- Filter candidate furniture objects first before spending a second volume scan on nearby peds.
-	local matching: { { obj: string, def: PropDef, spec: KindSpec } } = {}
+	local matching: { { obj: string, def: PropDef, kind: string, spec: KindSpec } } = {}
 	for _, obj in ipairs(objs) do
 		local ok_ex, exists = safe_call("ENTITY::DOES_ENTITY_EXIST", "h->b", obj)
 		if ok_ex and exists == true then
@@ -1028,12 +1068,13 @@ local function scan_seats(ped: string, px: number, py: number, pz: number)
 				if not EXCLUDED_MODELS[mh] then
 					local def = lookup_seating_prop(mh)
 					if def ~= nil then
-						local spec = KIND_SPECS[def.kind]
+						local resolved_kind = resolve_lounger_kind(mh, def.kind)
+						local spec = KIND_SPECS[resolved_kind]
 						local ok_mis, is_mis = safe_call("ENTITY::IS_ENTITY_A_MISSION_ENTITY", "h->b", obj)
 						local ok_up, up_raw = safe_call("ENTITY::GET_ENTITY_UPRIGHT_VALUE", "h->f32", obj)
 						local upright_ok = not ok_up or not is_finite_number(up_raw) or (up_raw :: number) >= MIN_UPRIGHT_VALUE
 						if spec ~= nil and (not ok_mis or is_mis ~= true) and upright_ok and not has_active_vanilla_scenario(obj) then
-							table.insert(matching, { obj = obj, def = def, spec = spec })
+							table.insert(matching, { obj = obj, def = def, kind = resolved_kind, spec = spec })
 						end
 					end
 				end
@@ -1074,7 +1115,7 @@ local function scan_seats(ped: string, px: number, py: number, pz: number)
 				if dz <= 1.85 and not is_seat_occupied_by_peds(sx, sy, sz, blocking_peds) and seat_has_torso_clearance(obj, ped, sx, sy, sz, sit_hdg) then
 					table.insert(all_slots, {
 						ent = obj,
-						kind = def.kind,
+						kind = item.kind,
 						model_name = def.name,
 						x = sx,
 						y = sy,

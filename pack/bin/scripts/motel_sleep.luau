@@ -1,7 +1,7 @@
--- motel_sleep.luau -- Complete Rest & Motel Overhaul (v3.2.1, Native Pause Menu Car Nap / Camper Bed + Proven Smooth Fade + Upstream Vitals Bridge)
+-- motel_sleep.luau -- Complete Rest & Motel Overhaul (v3.3.0, Lobby Front-Desk Clerk Check-In + Off-Road Building POIs + Sleep Weather Bridge + Pause Menu Car Nap / Camper Bed + Upstream Vitals Bridge)
 -- Runtime-only VISE Luau mod (100% runtime-only, zero save writes, zero in-car hotkeys, zero automatic car hints).
 --
--- Features (v3.2.0):
+-- Features (v3.3.0):
 -- 1. True Upstream Vitals / Tiredness Reset + Both-Protagonist Sync (via SleepRestBridge.asi):
 --    - Emits `sleep_rest_bridge:apply_rest` after advancing the clock during the pitch-black rest hold so
 --      SleepRestBridge.asi invokes GTA VI's real upstream Story Vitals `OnSlept()` for the active
@@ -11,6 +11,8 @@
 --    - Emits `sleep_rest_bridge:apply_buff` on wake-up for real beds/motels/campers to grant the
 --      genuine vanilla Well-Rested buff (0x42DDA765), and falls back cleanly to stamina natives if
 --      SleepRestBridge.asi is not installed.
+--    - Emits `motel_sleep:slept` during the pitch-black rest hold so DynamicWeather.asi advances weather
+--      smoothly on sleep, with a standalone realistic weather roll fallback when DynamicWeather.asi is absent.
 --    - Binary-verified smooth screen fade-to-black (layer 21 / 0x15, matching Motels.asi & rvcamp.asi):
 --      800ms fade-out (strictly verified IS_SCREEN_FADED_OUT == true BEFORE clock advances; fail-closed
 --      abort on timeout, NEVER instant daylight pop) -> 1.20s pitch-black rest hold (clock advance +
@@ -25,7 +27,8 @@
 --      and explicit Confirm / Cancel. Cancel does nothing; Confirm runs the full smooth fade-to-black.
 --    - Car Nap stays capped at 2 consecutive naps (resets on any motel, bed, couch, camper, or vanilla sleep).
 --    - Camper Bed (Journey, Moocher, Trotter, Voyager) offers unlimited full bed rest + Well-Rested buff.
--- 3. Indoor / Garage Couch & Sofa Rest + 33 Bed Props + Safehouse/Motel Lodging + 28 Pause-Map-Only Blips.
+-- 3. Enterable Hotel Lobby Front-Desk Clerk Check-In + Off-Road Building POIs + Indoor / Garage Couch
+--    & Sofa Rest + 33 Bed Props + 31 Pause-Map-Only Blips.
 
 local PromptHub = require("prompt_hub")
 local ok_ui_kit, UI_KIT = pcall(require, "ui_kit")
@@ -37,6 +40,7 @@ end
 local LOG_PREFIX = "[motel_sleep] "
 
 local VOL_SPHERE_HASH = 0xE63A0D71 -- joaat("volSphere")
+local ENTITY_TYPE_PED = 1
 local ENTITY_TYPE_OBJECT = 3
 
 local CURRENCY_CASH = 0x7C407083 -- joaat("CURRENCY_CASH")
@@ -127,8 +131,15 @@ local BLIP_REMOVE_MAX_RETRIES = 60
 local LODGING_SCAN_INTERVAL_SEC = 0.47
 local MOTEL_DOOR_SCAN_INTERVAL_SEC = 0.50
 local LODGING_PROMPT_RANGE_M = 3.20
+local CLERK_SCAN_RADIUS_M = 5.50
+local CLERK_PROMPT_RANGE_M = 4.20
+local CLERK_PROMPT_HUB_RANGE_M = 4.60
+local CLERK_HYSTERESIS_M = 0.35
+local CLERK_MAX_SPEED_MPS = 0.80
+local MAX_CLERK_SCAN_ITEMS = 24
 local COUCH_PROMPT_RANGE_M = 2.20
 local LODGING_ZONE_RADIUS_M = 12.0
+local LOBBY_ZONE_RADIUS_M = 48.0
 local VANILLA_SLEEP_LODGING_PROXIMITY_M = 25.0
 local BED_SCAN_RADIUS_M = 4.50
 local MOTEL_DOOR_SCAN_RADIUS_M = 45.0
@@ -175,6 +186,7 @@ type LodgingSpot = {
 	z: number,
 	radius: number,
 	map_blip: boolean?,
+	has_lobby: boolean?,
 }
 
 type MotelUnlockZone = {
@@ -205,38 +217,42 @@ local LODGING_SPOTS: { LodgingSpot } = {
 	{ id = "stash_house_a", name = "Stash House", kind = "safehouse", fee = 0, x = -6367.70, y = 4330.80, z = 11.20, radius = LODGING_ZONE_RADIUS_M },
 	{ id = "stash_house_b", name = "Stash House", kind = "safehouse", fee = 0, x = -6359.20, y = 4321.40, z = 13.30, radius = LODGING_ZONE_RADIUS_M },
 
-	-- Motels, Inns & Hotels ($25 configurable fee)
+	-- Motels, Inns & Hotels ($25 configurable fee; relocated off-road to building/lobby entrances)
 	{ id = "port_gellhorn_motel", name = "Port Gellhorn Motel", kind = "motel", fee = MOTEL_FEE_DOLLARS, x = -5362.80, y = 3483.10, z = 67.30, radius = LODGING_ZONE_RADIUS_M },
 	{ id = "starlet_motel_a", name = "Starlet Motel", kind = "motel", fee = MOTEL_FEE_DOLLARS, x = -5366.10, y = 3489.60, z = 67.00, radius = LODGING_ZONE_RADIUS_M },
 	{ id = "starlet_motel_b", name = "Starlet Motel East", kind = "motel", fee = MOTEL_FEE_DOLLARS, x = -5325.60, y = 3443.10, z = 67.00, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "la_cascara_motel", name = "La Cascara Motel", kind = "motel", fee = MOTEL_FEE_DOLLARS, x = -6851.00, y = 3949.60, z = 5.70, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "manatee_motel", name = "Manatee Motel", kind = "motel", fee = MOTEL_FEE_DOLLARS, x = -3040.63, y = -4126.83, z = 1.61, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "la_cascara_motel", name = "La Cascara Motel", kind = "motel", fee = MOTEL_FEE_DOLLARS, x = -6866.50, y = 3958.50, z = 5.70, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "manatee_motel", name = "Manatee Motel", kind = "motel", fee = MOTEL_FEE_DOLLARS, x = -3016.00, y = -4130.90, z = 1.61, radius = LODGING_ZONE_RADIUS_M },
 	{ id = "big_day_motel", name = "Big Day Motel", kind = "motel", fee = MOTEL_FEE_DOLLARS, x = -2806.30, y = 4514.10, z = 24.30, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "grayson_motel", name = "Grayson Motel", kind = "motel", fee = MOTEL_FEE_DOLLARS, x = -4256.88, y = 7319.42, z = 47.78, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "plaza_island_motel", name = "Plaza Island Motel", kind = "motel", fee = MOTEL_FEE_DOLLARS, x = -5151.70, y = -3125.20, z = 3.90, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "grayson_motel", name = "Grayson Motel", kind = "motel", fee = MOTEL_FEE_DOLLARS, x = -4256.90, y = 7351.60, z = 47.78, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "plaza_island_motel", name = "Plaza Island Motel", kind = "motel", fee = MOTEL_FEE_DOLLARS, x = -5133.60, y = -3145.20, z = 3.90, radius = LODGING_ZONE_RADIUS_M },
 	{ id = "sky_veranda_motel", name = "Sky Veranda Motel", kind = "motel", fee = MOTEL_FEE_DOLLARS, x = -4936.35, y = -3541.15, z = 2.05, radius = LODGING_ZONE_RADIUS_M },
 	{ id = "sunlite_motel", name = "Sunlite Motel", kind = "motel", fee = MOTEL_FEE_DOLLARS, x = 1914.70, y = 415.50, z = 7.70, radius = LODGING_ZONE_RADIUS_M },
 	{ id = "sunrise_motel", name = "Sunrise Motel", kind = "motel", fee = MOTEL_FEE_DOLLARS, x = -937.50, y = -920.40, z = 2.12, radius = LODGING_ZONE_RADIUS_M },
 	{ id = "velvet_palm_motel", name = "Velvet Palm Motel", kind = "motel", fee = MOTEL_FEE_DOLLARS, x = -1139.60, y = -971.80, z = 2.40, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "break_inn", name = "Break Inn", kind = "inn", fee = MOTEL_FEE_DOLLARS, x = -460.00, y = 323.40, z = 3.10, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "break_inn", name = "Break Inn", kind = "inn", fee = MOTEL_FEE_DOLLARS, x = -475.80, y = 316.00, z = 3.10, radius = LODGING_ZONE_RADIUS_M },
 	{ id = "easy_inn", name = "Easy Inn", kind = "inn", fee = MOTEL_FEE_DOLLARS, x = -6105.10, y = 4371.60, z = 17.00, radius = LODGING_ZONE_RADIUS_M },
 	{ id = "sweetbay_inn", name = "Sweetbay Inn", kind = "inn", fee = MOTEL_FEE_DOLLARS, x = -6823.70, y = 158.70, z = 15.90, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "albany_hotel", name = "Albany Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1928.70, y = 1820.90, z = 7.50, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "annabelle_hotel", name = "Annabelle Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1772.40, y = -201.40, z = 8.70, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "albany_hotel", name = "Albany Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1964.60, y = 1815.00, z = 7.50, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "annabelle_hotel", name = "Annabelle Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1845.30, y = -245.40, z = 8.70, radius = LODGING_ZONE_RADIUS_M },
 	{ id = "banner_hotel", name = "Banner Hotel & Spa", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = -734.60, y = -461.90, z = 3.70, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "boardwalk_hotel", name = "Boardwalk Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1890.35, y = 549.35, z = 2.00, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "boardwalk_hotel", name = "Boardwalk Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1935.00, y = 564.90, z = 2.00, radius = LODGING_ZONE_RADIUS_M },
 	{ id = "charleston_hotel", name = "Charleston Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1951.60, y = 844.10, z = 2.67, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "high_tide_hotel", name = "High Tide Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1915.47, y = 1854.07, z = 5.03, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "hotel_sapphire", name = "Hotel Sapphire", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1673.00, y = 1786.00, z = 2.09, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "kowaachobee_hotel", name = "Kowaachobee Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = -4059.40, y = 740.80, z = 3.60, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "rico_huxley_hotels", name = "Rico Huxley Hotels", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = -569.30, y = -608.80, z = 3.10, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "high_life_hotel", name = "The High Life Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1963.60, y = -270.40, z = 8.10, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "kimberley_hotel", name = "The Kimberley Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1925.60, y = 968.90, z = 6.10, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "y_hotel", name = "Y Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1960.40, y = 1517.30, z = 3.45, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "sumerian_hotel", name = "The Sumerian Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = -262.40, y = 833.10, z = 4.70, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "tequesta_tides_hotel", name = "Tequesta Tides Hotel & Spa", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = -550.00, y = -798.60, z = 2.41, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "doigt_dor_hotel", name = "Doigt d'Or", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1916.15, y = 1129.05, z = 3.90, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "emerald_hotel", name = "The Emerald Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1731.90, y = 1059.00, z = 5.00, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "high_tide_hotel", name = "High Tide Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1964.60, y = 1865.10, z = 5.03, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "hotel_sapphire", name = "Hotel Sapphire", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1659.70, y = 1832.60, z = 2.09, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "kowaachobee_hotel", name = "Kowaachobee Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = -4061.60, y = 683.20, z = 3.60, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "rico_huxley_hotels", name = "Rico Huxley Hotels", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = -572.60, y = -560.30, z = 3.10, radius = LOBBY_ZONE_RADIUS_M, has_lobby = true },
+	{ id = "high_life_hotel", name = "The High Life Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1982.30, y = -328.70, z = 8.10, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "kimberley_hotel", name = "The Kimberley Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1954.40, y = 972.40, z = 6.10, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "y_hotel", name = "Y Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1958.10, y = 1590.80, z = 3.45, radius = LOBBY_ZONE_RADIUS_M, has_lobby = true },
+	{ id = "sumerian_hotel", name = "The Sumerian Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = -290.10, y = 833.80, z = 4.70, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "tequesta_tides_hotel", name = "Tequesta Tides Hotel & Spa", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = -466.30, y = -824.10, z = 2.41, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "doigt_dor_hotel", name = "Doigt d'Or", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1929.90, y = 1147.20, z = 3.90, radius = LOBBY_ZONE_RADIUS_M, has_lobby = true },
+	{ id = "emerald_hotel", name = "The Emerald Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1728.70, y = 1058.80, z = 5.00, radius = LODGING_ZONE_RADIUS_M },
+	-- Additional confirmed 1.0.2.1 enterable lobby hotels (clarissa_hotel verified closed-exterior in live Story Mode)
+	{ id = "ocean_view_hotel", name = "Ocean View Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1945.80, y = 649.10, z = 2.50, radius = LOBBY_ZONE_RADIUS_M, has_lobby = true },
+	{ id = "clarissa_hotel", name = "Clarissa Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = -271.80, y = -500.70, z = 3.50, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "x_hotel", name = "X Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = -1753.80, y = -506.50, z = 3.50, radius = LOBBY_ZONE_RADIUS_M, has_lobby = true },
 	-- Mount Kalaga Retreat & Lakeside Cabins (1 consolidated map blip at Angler's Retreat; all 5 sleepable)
 	{ id = "anglers_retreat", name = "Angler's Retreat", kind = "inn", fee = MOTEL_FEE_DOLLARS, x = -1957.90, y = 7046.20, z = 45.30, radius = LODGING_ZONE_RADIUS_M },
 	{ id = "creaking_pine_cabin", name = "Creaking Pine Cabin", kind = "inn", fee = MOTEL_FEE_DOLLARS, x = -1983.40, y = 6990.90, z = 57.60, radius = LODGING_ZONE_RADIUS_M, map_blip = false },
@@ -363,9 +379,77 @@ local COUCH_PROPS: { [string]: string } = {
 	["0XF146C130DE1FE9CC"] = "prop_am_sofa_ratan_corner_01a", -- vise-validate: model-hash
 }
 
+-- Verified GTA VI 1.0.2.1 hotel front-desk clerk & concierge ped models (MM3-64 uppercase hashes).
+-- Tier 1: Dedicated hotel front-desk & concierge staff (12 models; match in any hotel interior).
+local FRONT_DESK_CLERK_MODELS: { [string]: string } = {
+	["0X5EF62E4B7D333744"] = "s_f_x_aa_hotelstafffrontdeskhigh_00", -- vise-validate: model-hash
+	["0X5D08E91919EAB9F2"] = "s_f_x_aa_hotelstafffrontdeskhip_00", -- vise-validate: model-hash
+	["0XC36725CDEF16DC51"] = "s_f_x_aa_hotelstafffrontdesklow_00", -- vise-validate: model-hash
+	["0XB775D107FA76801F"] = "s_f_x_aa_hotelstafffrontdeskmid_00", -- vise-validate: model-hash
+	["0XBE57B6A7B8E40B8C"] = "s_m_x_aa_hotelstafffrontdeskhigh_00", -- vise-validate: model-hash
+	["0X9D14D5F2920E1645"] = "s_m_x_aa_hotelstafffrontdeskhip_00", -- vise-validate: model-hash
+	["0XAAC258CB8A287ADF"] = "s_m_x_aa_hotelstafffrontdesklow_00", -- vise-validate: model-hash
+	["0X268D3D24EDE9306E"] = "s_m_x_aa_hotelstafffrontdeskmid_00", -- vise-validate: model-hash
+	["0XBF3D04D600F9DE1B"] = "s_f_x_yh_yhotelstafffrontdesk_00", -- vise-validate: model-hash
+	["0XF56DB4C5ED030C5E"] = "s_m_x_yh_yhotelstafffrontdesk_00", -- vise-validate: model-hash
+	["0XBEB10DB4355073C8"] = "s_f_x_yh_yhotelstaffconcierge_00", -- vise-validate: model-hash
+	["0X2BB2B91B64B55801"] = "s_m_x_yh_yhotelstaffconcierge_00", -- vise-validate: model-hash
+}
+
+-- Tier 1b: Office/lobby receptionists (2 models; ONLY match inside a lodging POI + interior_id ~= 0).
+local LOBBY_RECEPTION_MODELS: { [string]: string } = {
+	["0X5EC07878B15381FE"] = "s_f_x_aa_officeworkersecurityreception_00", -- vise-validate: model-hash
+	["0XC9A9598756EA5928"] = "s_m_x_aa_officeworkersecurityreception_00", -- vise-validate: model-hash
+}
+
+-- Tier 2: General hotel staff (4 models; ONLY match inside a lodging POI + interior_id ~= 0 + desk scenario).
+local HOTEL_STAFF_MODELS: { [string]: string } = {
+	["0X1F2F552E88990536"] = "s_f_x_aa_hotelstaffcasual_00", -- vise-validate: model-hash
+	["0X4F6661C9824083B6"] = "s_f_x_aa_hotelstaffmid_00", -- vise-validate: model-hash
+	["0XAB178E8E45CC99CA"] = "s_m_x_aa_hotelstaffcasual_00", -- vise-validate: model-hash
+	["0XFE5EB14EDBCFAE0B"] = "s_m_x_aa_hotelstaffmid_00", -- vise-validate: model-hash
+}
+
+-- Verified GTA VI 1.0.2.1 desk / counter / reception scenario type hashes (JOAAT32).
+local CLERK_SCENARIO_HASHES: { [number]: boolean } = {
+	[0x3F8BB89E] = true, -- stand_counter_computer
+	[0x478E9675] = true, -- stand_counter_laptop
+	[0x42F05C9B] = true, -- stand_counter_shopkeeper
+	[0x2380A8BF] = true, -- stand_shopkeeper
+	[0xD5BA327D] = true, -- stand_clipboard_inventory
+	[0x671519D0] = true, -- stand_tablet
+	[0x34609DAC] = true, -- stand_write_notebook
+	[0xC6315488] = true, -- stand_wait
+	[0x219B88D6] = true, -- stand_generic
+	[0xE713B2CA] = true, -- lean_counter
+	[0xEA94426F] = true, -- sit_chair_atdesk_computer
+	[0xEA729A0C] = true, -- sit_officechair_atdesk_computer
+	[0x05F5805C] = true, -- sit_officechair_atdesk_laptop
+	[0x51CF9A20] = true, -- sit_officechair_atdesk_cellphone
+	[0xBC6C3E39] = true, -- sit_officechair
+	[0xA5644C72] = true, -- sit_chair_clipboard_fillout
+	[0x18E41A64] = true, -- sit_chair_attable_laptop
+	[0x277906BC] = true, -- sit_chair_attable_tablet
+	[0xA8D07DD7] = true, -- sit_chair_attable_wait
+}
+
+-- Standalone weather-on-sleep fallback table (used ONLY when DynamicWeather.asi is not installed).
+-- Weighted toward realistic Vice City skies so waking up after 2+ hours feels naturally varied.
+local STANDALONE_SLEEP_WEATHERS: { { hash: number, name: string, weight: number } } = {
+	{ hash = 0x614A1F91, name = "Sunny", weight = 24 },
+	{ hash = 0x36A83D84, name = "Clear", weight = 22 },
+	{ hash = 0x30FDAF5C, name = "Clouds", weight = 18 },
+	{ hash = 0xBB898D2D, name = "Overcast", weight = 12 },
+	{ hash = 0x5974E8E5, name = "Misty", weight = 6 },
+	{ hash = 0x995C7F44, name = "Drizzle", weight = 7 },
+	{ hash = 0xE72679D5, name = "Shower", weight = 6 },
+	{ hash = 0x54A69840, name = "Rain", weight = 5 },
+}
+
 local dynamic_bed_props: { [string]: string } = {}
 local dynamic_couch_props: { [string]: string } = {}
 local dynamic_camper_vehicles: { [string]: string } = {}
+local dynamic_clerk_models: { [string]: string } = {}
 
 type SleepOption = {
 	id: string,
@@ -378,6 +462,7 @@ type SleepOption = {
 	resets_car_nap_streak: boolean,
 	is_car_nap: boolean,
 	in_vehicle: boolean?,
+	is_clerk: boolean?,
 	x: number,
 	y: number,
 	z: number,
@@ -468,7 +553,11 @@ local seated_peer: SeatedPeerState = {
 }
 
 local prompt_handle: any = nil
+local clerk_prompt_handle: any = nil
 local prompt_was_active = false
+local tracked_clerk_handle: string? = nil
+local dynamic_weather_ready = false
+local last_standalone_weather_hash: number = 0
 
 -- Native Pause Map blip state (motels, hotels & inns ONLY; zero per-tick churn)
 local blips_active = false
@@ -709,6 +798,30 @@ if vise and vise.events and vise.events.on then
 		dynamic_camper_vehicles[mh] = label
 	end)
 
+	pcall(vise.events.on, "motel_sleep:register_clerk_model", function(payload: any)
+		if type(payload) ~= "table" or type(payload.model) ~= "string" then
+			return
+		end
+		local mh = string.upper(payload.model)
+		if string.match(mh, "^0X%x+$") == nil or mh == NULL_U64 then
+			return
+		end
+		local label = if type(payload.name) == "string" and payload.name ~= "" then payload.name else "Front Desk Clerk"
+		dynamic_clerk_models[mh] = label
+	end)
+
+	pcall(vise.events.on, "dynamic_weather:ready", function(payload: any)
+		if type(payload) ~= "table" or payload.active ~= false then
+			dynamic_weather_ready = true
+		else
+			dynamic_weather_ready = false
+		end
+	end)
+
+	if vise.events.emit then
+		pcall(vise.events.emit, "dynamic_weather:ping", { from = "motel_sleep" })
+	end
+
 	-- Hide ViceLiving motel blips (Sunlite Motel, Velvet Palm Motel) on radar & vehicle hold-Down
 	-- look mode while keeping them visible & hoverable on the Pause Map.
 	pcall(vise.events.on, "vice_living.map.places", function(payload: any)
@@ -777,6 +890,179 @@ local function lookup_camper_vehicle(mh: string): string?
 		return n
 	end
 	return dynamic_camper_vehicles[mh]
+end
+
+local function classify_clerk_model(mh: string, in_hotel_poi: boolean): (number, string?)
+	local t1 = FRONT_DESK_CLERK_MODELS[mh] or dynamic_clerk_models[mh]
+	if t1 ~= nil then
+		return 1, t1
+	end
+	if in_hotel_poi then
+		local t1b = LOBBY_RECEPTION_MODELS[mh]
+		if t1b ~= nil then
+			return 1, t1b
+		end
+		local t2 = HOTEL_STAFF_MODELS[mh]
+		if t2 ~= nil then
+			return 2, t2
+		end
+	end
+	return 0, nil
+end
+
+local function find_nearby_front_desk_clerk(
+	ped: string,
+	px: number,
+	py: number,
+	pz: number,
+	interior_id: number,
+	poi: LodgingSpot?
+): (string?, number?, number?, number?, string?)
+	if interior_id == 0 then
+		tracked_clerk_handle = nil
+		return nil, nil, nil, nil, nil
+	end
+
+	local in_hotel_poi = poi ~= nil and (poi :: LodgingSpot).kind ~= "safehouse"
+	local ok_pt, partner_raw = safe_call("PLAYER::_GET_PARTNER_PED", "->h")
+	local partner_ped: string? = if ok_pt and is_valid_handle(partner_raw) then (partner_raw :: string) else nil
+
+	local vol = -1
+	local itemset = 0
+	local best_ent: string? = nil
+	local best_x: number?, best_y: number?, best_z: number? = nil, nil, nil
+	local best_name: string? = nil
+	local best_score = math.huge
+
+	local ok_v, v_raw = safe_call(
+		"VOLUME::_CREATE_VOLUME_BY_HASH",
+		"u32,v3,v3,v3->i32",
+		VOL_SPHERE_HASH,
+		px,
+		py,
+		pz,
+		0.0,
+		0.0,
+		0.0,
+		CLERK_SCAN_RADIUS_M,
+		CLERK_SCAN_RADIUS_M,
+		CLERK_SCAN_RADIUS_M
+	)
+	if ok_v and is_finite_number(v_raw) and (v_raw :: number) ~= -1 and (v_raw :: number) ~= 0 then
+		vol = math.floor(v_raw :: number)
+	end
+	local ok_s, s_raw = safe_call("ITEMSETS::CREATE_ITEMSET", "b->i32", true)
+	if ok_s and is_finite_number(s_raw) and (s_raw :: number) ~= 0 and (s_raw :: number) ~= -1 then
+		itemset = math.floor(s_raw :: number)
+	end
+
+	pcall(function()
+		if vol == -1 or itemset == 0 then
+			return
+		end
+		safe_call("ENTITY::_GET_ENTITY_ALL_IN_VOLUME", "i32,i32,i32->i32", vol, itemset, ENTITY_TYPE_PED)
+		local ok_n, sz_raw = safe_call("ITEMSETS::GET_ITEMSET_SIZE", "i32->i32", itemset)
+		if ok_n and is_finite_number(sz_raw) then
+			local count = math.min(math.max(0, math.floor(sz_raw :: number)), MAX_CLERK_SCAN_ITEMS)
+			for i = 0, count - 1 do
+				local ok_it, item_raw = safe_call("ITEMSETS::GET_INDEXED_ITEM_IN_ITEMSET", "i32,i32->i32", i, itemset)
+				if ok_it and is_finite_number(item_raw) then
+					local ok_e, ent_raw = safe_call("MISC::_GET_ENTITY_FROM_ITEM", "i32->h", math.floor(item_raw :: number))
+					if ok_e and is_valid_handle(ent_raw) then
+						local ent = ent_raw :: string
+						if ent ~= ped and ent ~= partner_ped then
+							local ok_m, m_raw = safe_call("ENTITY::GET_ENTITY_MODEL", "h->u64", ent)
+							if ok_m and type(m_raw) == "string" then
+								local mh = string.upper(m_raw :: string)
+								local tier, mdl_name = classify_clerk_model(mh, in_hotel_poi)
+								if tier > 0 and mdl_name ~= nil then
+									local ok_ex, exists = safe_call("ENTITY::DOES_ENTITY_EXIST", "h->b", ent)
+									local ok_dead, dead = safe_call("ENTITY::IS_ENTITY_DEAD", "h->b", ent)
+									local ok_dd, dd = safe_call("PED::IS_PED_DEAD_OR_DYING", "h->b", ent)
+									local ok_vis, vis = safe_call("ENTITY::IS_ENTITY_VISIBLE", "h->b", ent)
+									local ok_hu, human = safe_call("PED::IS_PED_HUMAN", "h->b", ent)
+									local ok_pl, is_pl = safe_call("PED::IS_PED_A_PLAYER", "h->b", ent)
+									local ok_mis, is_mis = safe_call("ENTITY::IS_ENTITY_A_MISSION_ENTITY", "h->b", ent)
+									if ok_ex and exists == true
+										and (not ok_dead or dead ~= true)
+										and (not ok_dd or dd ~= true)
+										and (not ok_vis or vis == true)
+										and ok_hu and human == true
+										and (not ok_pl or is_pl ~= true)
+										and (not ok_mis or is_mis ~= true)
+									then
+										local ok_ci, c_int_raw = safe_call("INTERIOR::GET_INTERIOR_FROM_ENTITY", "h->i32", ent)
+										local c_int = if ok_ci and is_finite_number(c_int_raw) then math.floor(c_int_raw :: number) else 0
+										local ok_veh, in_v = safe_call("PED::IS_PED_IN_ANY_VEHICLE", "h,b,b,b->b", ent, false, false, false)
+										local ok_rag, rag = safe_call("PED::IS_PED_RAGDOLL", "h->b", ent)
+										local ok_fl, flee = safe_call("PED::IS_PED_FLEEING", "h->b", ent)
+										local ok_cmb, cmb = safe_call("PED::IS_PED_IN_COMBAT", "h,u64,u64->b", ent, NULL_U64, NULL_U64)
+										local ok_sh, shoot = safe_call("PED::IS_PED_SHOOTING", "h->b", ent)
+										local ok_spd, spd_raw = safe_call("ENTITY::GET_ENTITY_SPEED", "h->f32", ent)
+										local speed_ok = (not ok_spd) or (is_finite_number(spd_raw) and (spd_raw :: number) < CLERK_MAX_SPEED_MPS)
+										if c_int == interior_id
+											and (not ok_veh or in_v ~= true)
+											and (not ok_rag or rag ~= true)
+											and (not ok_fl or flee ~= true)
+											and (not ok_cmb or cmb ~= true)
+											and (not ok_sh or shoot ~= true)
+											and speed_ok
+										then
+											local tier_ok = tier == 1
+											if not tier_ok then
+												local ok_st, st_raw = safe_call("TASK::_GET_SCENARIO_TYPE_OF_POINT_PED_IS_USING", "h->u32", ent)
+												if ok_st and is_finite_number(st_raw) and CLERK_SCENARIO_HASHES[math.floor(st_raw :: number)] == true then
+													tier_ok = true
+												end
+											end
+											if tier_ok then
+												local ok_c, cx, cy, cz = safe_call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", ent, true)
+												if ok_c and is_finite_number(cx) and is_finite_number(cy) and is_finite_number(cz) then
+													local dx = (cx :: number) - px
+													local dy = (cy :: number) - py
+													local dz = math.abs((cz :: number) - pz)
+													local d2 = math.sqrt(dx * dx + dy * dy)
+													if d2 <= CLERK_PROMPT_RANGE_M and dz <= 1.80 then
+														local ok_los, has_los = safe_call("ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY", "h,h,b,b->b", ped, ent, false, false)
+														if not (ok_los and has_los == true) then
+															ok_los, has_los = safe_call("ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY", "h,h,b,b->b", ent, ped, false, false)
+														end
+														if ok_los and has_los == true then
+															local score = d2 - (if tracked_clerk_handle == ent then CLERK_HYSTERESIS_M else 0.0)
+															if score < best_score then
+																best_score = score
+																best_ent = ent
+																local shift = if d2 > 0.25 then math.min(0.75, d2 * 0.35) else 0.0
+																best_x = (cx :: number) - (dx / math.max(d2, 0.001)) * shift
+																best_y = (cy :: number) - (dy / math.max(d2, 0.001)) * shift
+																best_z = (cz :: number) + 0.35
+																best_name = mdl_name
+															end
+														end
+													end
+												end
+											end
+										end
+									end
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+		safe_call("ITEMSETS::_CLEAR_ITEMSET", "i32->", itemset)
+	end)
+
+	if itemset ~= 0 then
+		safe_call("ITEMSETS::DESTROY_ITEMSET", "i32->", itemset)
+	end
+	if vol ~= -1 then
+		safe_call("VOLUME::DELETE_VOLUME", "i32->", vol)
+	end
+
+	tracked_clerk_handle = best_ent
+	return best_ent, best_x, best_y, best_z, best_name
 end
 
 -- ============================================================================
@@ -1792,35 +2078,124 @@ local function refresh_onfoot_sleep_option(ped: string)
 		bx, by, bz, bed_name, cx, cy, cz, couch_name = find_nearby_bed_or_couch(px, py, pz, interior_id)
 	end
 
-	-- 2a. Lodging POI (motel/hotel/inn/safehouse) — prefers bed anchor inside room, falls back to doorway/lobby.
-	if poi ~= nil then
-		local spot = poi :: LodgingSpot
-		local ax, ay, az = spot.x, spot.y, spot.z + 0.35
-		local dist_to_anchor = math.sqrt((px - spot.x) ^ 2 + (py - spot.y) ^ 2)
-		if bx ~= nil and by ~= nil and bz ~= nil then
-			ax, ay, az = bx :: number, by :: number, (bz :: number) + 0.45
-			dist_to_anchor = math.sqrt((px - (bx :: number)) ^ 2 + (py - (by :: number)) ^ 2)
-		end
-		if dist_to_anchor <= LODGING_PROMPT_RANGE_M or (interior_id ~= 0 and bx ~= nil) then
-			local txt = if spot.fee > 0
-				then string.format("Rest %dh ($%d)", SLEEP_HOURS, spot.fee)
-				else string.format("Sleep %dh", SLEEP_HOURS)
+	-- 2a. Front-desk clerk check-in inside any enterable hotel lobby (strictly interior_id ~= 0;
+	--     only runs when no bed prop is right beside the player so beds retain priority 150 > 148).
+	local has_nearby_bed = bx ~= nil and by ~= nil and bz ~= nil
+		and math.sqrt((px - (bx :: number)) ^ 2 + (py - (by :: number)) ^ 2) <= LODGING_PROMPT_RANGE_M
+	if interior_id ~= 0 and not has_nearby_bed then
+		local clerk_ent, kx, ky, kz, clerk_model = find_nearby_front_desk_clerk(ped, px, py, pz, interior_id, poi)
+		if clerk_ent ~= nil and kx ~= nil and ky ~= nil and kz ~= nil then
+			local clerk_fee = if poi ~= nil then (poi :: LodgingSpot).fee else MOTEL_FEE_DOLLARS
+			local clerk_label = if poi ~= nil then (poi :: LodgingSpot).name else "Hotel Front Desk"
+			local clerk_id = if poi ~= nil then ((poi :: LodgingSpot).id .. "_clerk") else "hotel_front_desk"
+			local txt = if clerk_fee > 0
+				then string.format("Check In %dh ($%d)", SLEEP_HOURS, clerk_fee)
+				else string.format("Check In %dh", SLEEP_HOURS)
 			current_option = {
-				id = spot.id,
-				label = spot.name,
+				id = clerk_id,
+				label = clerk_label,
 				prompt_text = txt,
-				priority = 150,
-				fee = spot.fee,
+				priority = 148,
+				fee = clerk_fee,
 				hours = SLEEP_HOURS,
 				grant_stamina_buff = true,
 				resets_car_nap_streak = true,
 				is_car_nap = false,
-				x = ax,
-				y = ay,
-				z = az,
-				source = "poi:" .. spot.id,
+				is_clerk = true,
+				x = kx :: number,
+				y = ky :: number,
+				z = kz :: number,
+				source = "clerk:" .. tostring(clerk_model or "front_desk"),
 			}
 			return
+		end
+	else
+		tracked_clerk_handle = nil
+	end
+
+	-- 2b. Lodging POI (motel/hotel/inn/safehouse):
+	--     - Enterable-lobby hotels (has_lobby == true) suppress exterior street/sidewalk prompts
+	--       (player walks inside to check in with the clerk; empty-desk fallback works ONLY inside
+	--       interior_id ~= 0).
+	--     - Closed-exterior motels/hotels/inns & safehouses anchor at their off-road building door
+	--       or nearby bed prop.
+	if poi ~= nil then
+		local spot = poi :: LodgingSpot
+		if spot.has_lobby == true then
+			if interior_id ~= 0 then
+				if bx ~= nil and by ~= nil and bz ~= nil then
+					local txt = if spot.fee > 0
+						then string.format("Rest %dh ($%d)", SLEEP_HOURS, spot.fee)
+						else string.format("Sleep %dh", SLEEP_HOURS)
+					current_option = {
+						id = spot.id,
+						label = spot.name,
+						prompt_text = txt,
+						priority = 150,
+						fee = spot.fee,
+						hours = SLEEP_HOURS,
+						grant_stamina_buff = true,
+						resets_car_nap_streak = true,
+						is_car_nap = false,
+						x = bx :: number,
+						y = by :: number,
+						z = (bz :: number) + 0.45,
+						source = "poi:" .. spot.id,
+					}
+					return
+				end
+				local dist_to_lobby_desk = math.sqrt((px - spot.x) ^ 2 + (py - spot.y) ^ 2)
+				if dist_to_lobby_desk <= LODGING_PROMPT_RANGE_M then
+					local txt = if spot.fee > 0
+						then string.format("Check In %dh ($%d)", SLEEP_HOURS, spot.fee)
+						else string.format("Check In %dh", SLEEP_HOURS)
+					current_option = {
+						id = spot.id .. "_lobby",
+						label = spot.name,
+						prompt_text = txt,
+						priority = 148,
+						fee = spot.fee,
+						hours = SLEEP_HOURS,
+						grant_stamina_buff = true,
+						resets_car_nap_streak = true,
+						is_car_nap = false,
+						is_clerk = true,
+						x = spot.x,
+						y = spot.y,
+						z = spot.z + 0.35,
+						source = "lobby_desk:" .. spot.id,
+					}
+					return
+				end
+			end
+		else
+			local ax, ay, az = spot.x, spot.y, spot.z + 0.35
+			local dist_to_anchor = math.sqrt((px - spot.x) ^ 2 + (py - spot.y) ^ 2)
+			if bx ~= nil and by ~= nil and bz ~= nil then
+				ax, ay, az = bx :: number, by :: number, (bz :: number) + 0.45
+				dist_to_anchor = math.sqrt((px - (bx :: number)) ^ 2 + (py - (by :: number)) ^ 2)
+			end
+			if dist_to_anchor <= LODGING_PROMPT_RANGE_M or (interior_id ~= 0 and bx ~= nil) then
+				local txt = if spot.fee > 0
+					then string.format("Rest %dh ($%d)", SLEEP_HOURS, spot.fee)
+					else string.format("Sleep %dh", SLEEP_HOURS)
+				current_option = {
+					id = spot.id,
+					label = spot.name,
+					prompt_text = txt,
+					priority = 150,
+					fee = spot.fee,
+					hours = SLEEP_HOURS,
+					grant_stamina_buff = true,
+					resets_car_nap_streak = true,
+					is_car_nap = false,
+					x = ax,
+					y = ay,
+					z = az,
+					source = "poi:" .. spot.id,
+				}
+				return
+			end
 		end
 	end
 
@@ -2215,6 +2590,51 @@ local function apply_sleep_effects(ped: string, player_idx: number, opt: SleepOp
 	-- Reset GTA VI's true upstream Story Vitals sleep state for BOTH Jason and Lucia
 	-- AFTER the clock has advanced to wake-up time so last_slept matches the new game time.
 	emit_bridge_rest(opt.id, true, false)
+
+	-- Notify DynamicWeather.asi (or any weather listener) so weather progresses naturally on sleep.
+	if vise and vise.events and vise.events.emit then
+		pcall(vise.events.emit, "motel_sleep:slept", {
+			hours = opt.hours,
+			source = opt.id,
+			label = opt.label,
+			fee = opt.fee,
+		})
+	end
+
+	-- Standalone fallback when DynamicWeather.asi is not installed: roll realistic Vice City weather
+	-- during the pitch-black hold (persist=false so the game's natural cycle resumes cleanly afterward).
+	if not dynamic_weather_ready and not is_mission_active() and opt.hours >= 2 then
+		local total_w = 0
+		for _, entry in ipairs(STANDALONE_SLEEP_WEATHERS) do
+			if entry.hash ~= last_standalone_weather_hash then
+				total_w += entry.weight
+			end
+		end
+		if total_w > 0 then
+			local seed_h = if ok_h0 and is_finite_number(h0_raw) then math.floor(h0_raw :: number) else 0
+			local seed_m = if ok_m0 and is_finite_number(m0_raw) then math.floor(m0_raw :: number) else 0
+			-- 31-bit Park-Miller LCG keeps intermediate product <= 1.036e14 < 2^53 (exact IEEE 754 float64).
+			local seed31 = (math.floor(elapsed_sec * 1000.0) % 2147483647 + seed_h * 131 + seed_m * 17 + opt.hours * 37) % 2147483647
+			if seed31 <= 0 then
+				seed31 = 1
+			end
+			local pick_roll = ((seed31 * 48271) % 2147483647) % total_w
+			local acc = 0
+			local chosen = STANDALONE_SLEEP_WEATHERS[1]
+			for _, entry in ipairs(STANDALONE_SLEEP_WEATHERS) do
+				if entry.hash ~= last_standalone_weather_hash then
+					acc += entry.weight
+					if pick_roll < acc then
+						chosen = entry
+						break
+					end
+				end
+			end
+			last_standalone_weather_hash = chosen.hash
+			safe_call("MISC::SET_WEATHER_TYPE", "u32,b,b,b,f32,b,b->", chosen.hash, true, false, false, 0.0, false, false)
+			log_info(string.format("standalone sleep weather -> %s (0x%08X)", chosen.name, chosen.hash))
+		end
+	end
 
 	-- Update car-nap streak cleanly.
 	if opt.is_car_nap then
@@ -2671,9 +3091,38 @@ local function register_prompt_once()
 				and not fade_pending_revoke
 				and current_option ~= nil
 				and (current_option :: SleepOption).in_vehicle ~= true
+				and (current_option :: SleepOption).is_clerk ~= true
 		end,
 		on_press = function()
-			if sleep_stage == "idle" and current_option ~= nil and (current_option :: SleepOption).in_vehicle ~= true and tracked_ped ~= nil then
+			if sleep_stage == "idle" and current_option ~= nil and (current_option :: SleepOption).in_vehicle ~= true and (current_option :: SleepOption).is_clerk ~= true and tracked_ped ~= nil then
+				begin_sleep(current_option :: SleepOption, tracked_ped :: string)
+			end
+		end,
+	})
+end
+
+local function register_clerk_prompt_once()
+	if clerk_prompt_handle ~= nil then
+		return
+	end
+	clerk_prompt_handle = PromptHub.register({
+		id = "motel_sleep:clerk",
+		group = "world",
+		priority = 148,
+		cooldown_s = 0.80,
+		range = CLERK_PROMPT_HUB_RANGE_M,
+		text = string.format("Check In %dh ($%d)", SLEEP_HOURS, MOTEL_FEE_DOLLARS),
+		pos = { 1.0, 1.0, 1.0 },
+		enabled = false,
+		when = function()
+			return sleep_stage == "idle"
+				and not fade_pending_revoke
+				and current_option ~= nil
+				and (current_option :: SleepOption).in_vehicle ~= true
+				and (current_option :: SleepOption).is_clerk == true
+		end,
+		on_press = function()
+			if sleep_stage == "idle" and current_option ~= nil and (current_option :: SleepOption).in_vehicle ~= true and (current_option :: SleepOption).is_clerk == true and tracked_ped ~= nil then
 				begin_sleep(current_option :: SleepOption, tracked_ped :: string)
 			end
 		end,
@@ -2682,13 +3131,18 @@ end
 
 local function tick_prompt_hub(step_dt: number, allow_ui_tick: boolean?)
 	local is_veh_opt = current_option ~= nil and (current_option :: SleepOption).in_vehicle == true
+	local is_clerk_opt = current_option ~= nil and (current_option :: SleepOption).is_clerk == true
 	local want_prompt = sleep_stage == "idle" and current_option ~= nil and not is_veh_opt
-	if want_prompt or prompt_was_active or prompt_handle ~= nil then
+	if want_prompt or prompt_was_active or prompt_handle ~= nil or clerk_prompt_handle ~= nil then
 		if want_prompt then
-			register_prompt_once()
+			if is_clerk_opt then
+				register_clerk_prompt_once()
+			else
+				register_prompt_once()
+			end
 		end
 		if prompt_handle ~= nil then
-			if want_prompt and current_option ~= nil then
+			if want_prompt and not is_clerk_opt and current_option ~= nil then
 				local o = current_option :: SleepOption
 				prompt_handle:set_pos(o.x, o.y, o.z)
 				prompt_handle:set_priority(o.priority)
@@ -2697,6 +3151,19 @@ local function tick_prompt_hub(step_dt: number, allow_ui_tick: boolean?)
 			else
 				prompt_handle:set_enabled(false)
 			end
+		end
+		if clerk_prompt_handle ~= nil then
+			if want_prompt and is_clerk_opt and current_option ~= nil then
+				local o = current_option :: SleepOption
+				clerk_prompt_handle:set_pos(o.x, o.y, o.z)
+				clerk_prompt_handle:set_priority(o.priority)
+				clerk_prompt_handle:set_text(o.prompt_text)
+				clerk_prompt_handle:set_enabled(true)
+			else
+				clerk_prompt_handle:set_enabled(false)
+			end
+		end
+		if prompt_handle ~= nil or clerk_prompt_handle ~= nil then
 			PromptHub.tick(step_dt)
 		end
 		prompt_was_active = want_prompt
@@ -2754,6 +3221,7 @@ local function reset_transient_state(reason: string?, allow_natives: boolean, cl
 	pending_picker_open_mode = nil
 	abort_sleep(reason, allow_natives)
 	current_option = nil
+	tracked_clerk_handle = nil
 	sync_pause_menu_entry(nil)
 	tracked_veh = nil
 	veh_stationary_sec = 0.0
@@ -3130,12 +3598,19 @@ vise.on_unload(function(reason: string?)
 		end)
 		prompt_handle = nil
 	end
+	if clerk_prompt_handle ~= nil then
+		pcall(function()
+			PromptHub.unregister("motel_sleep:clerk")
+		end)
+		clerk_prompt_handle = nil
+	end
+	tracked_clerk_handle = nil
 	prompt_was_active = false
 	log_info("unloaded (" .. tostring(reason or "unknown") .. ")")
 end)
 
 log_info(string.format(
-	"loaded v3.2.1 (motel_fee=$%d, sleep=+%dh, couch=+%dh, car_nap=pause_menu/max%d, fade=%d/%d/%dms layer=%d, bed_props=33, camper_beds=4, leonida_hybrid=%s, motel_door_unlock=%s, map_blips=%s)",
+	"loaded v3.3.0 (motel_fee=$%d, sleep=+%dh, couch=+%dh, car_nap=pause_menu/max%d, fade=%d/%d/%dms layer=%d, bed_props=33, clerk_models=18, camper_beds=4, leonida_hybrid=%s, motel_door_unlock=%s, map_blips=%s)",
 	MOTEL_FEE_DOLLARS,
 	SLEEP_HOURS,
 	COUCH_REST_HOURS,

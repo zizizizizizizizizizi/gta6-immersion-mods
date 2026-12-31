@@ -1,4 +1,4 @@
-// CutscenePhotoCam.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (v3.5.1)
+// CutscenePhotoCam.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (v3.6.3)
 //
 // Turns GTA VI's native Photo Mode into a true zero-jump free camera EVERYWHERE —
 // normal gameplay (on-foot and in-vehicle) AND cutscenes, load-in city cinematics,
@@ -6,8 +6,10 @@
 // features (Lens/FOV, DOF/Aperture/Focus, Roll, Filters, Lightbox/Positioned Light
 // editing, Hide HUD, Capture, Reset Camera, live Free Cam <-> vanilla Orbit Cam
 // switching in normal gameplay Photo Mode, Photo-Mode-ONLY Time & Weather scrubbing
-// with guaranteed bit-exact restore on exit, and crisp DLSS + Ray Reconstruction +
-// Raw Reflections + Frame Generation while moving):
+// with genuine live GPU raindrop rendering + guaranteed bit-exact restore on exit,
+// built-in zero-DX12-hook WS_EX_LAYERED top-right Photo Mode HUD pill that stays live
+// while GTA VI pauses script ticks in Photo Studio, and crisp DLSS + Ray Reconstruction
+// + Raw Reflections + Frame Generation while moving):
 //
 //   1. camPhotoModeDirector::UpdateState (RVA 0x03223910):
 //      Unlocks capability flags so EnsureCamera always instantiates full Photo Mode camera
@@ -51,16 +53,29 @@
 //          Controller BACK + RT/LT (time), BACK + LS Left/Right (weather preset), BACK +
 //          LS Down hold (reset); Keyboard ,/. (time, Shift=+-60m), -/= (weather), / (reset).
 //          Lazy snapshot captured ONLY on first scrub; exact restore on all 6 exit triggers.
+//        - Renders a compact zero-DX12-hook WS_EX_LAYERED top-right Photo Mode HUD pill
+//          when ShowHudHints=1 (and emits "cutscene_photo_cam:hud_state") so Time, Weather,
+//          Camera Mode, and controls stay live and discoverable while Photo Studio pauses scripts.
 //   3. camPhotoModeSettingsBehavior::OnActivate (RVA 0x0425CBA0):
 //      Ensures [minFov, maxFov] always encloses the exact entry live FOV and raises narrow
 //      telephoto maxFov caps to at least MinWideFovDeg (75 deg), re-normalizing params[4]
 //      so entry stays at exact live FOV (0.00 deg jump) while allowing zooming narrower & wider.
-//   4. CWeather::Update (RVA 0x00B0C990):
+//   4. MasterWeatherTick (RVA 0x00B0BED0):
 //      100% untouched pass-through when g_weather_refresh_frames <= 0; when Photo Mode
-//      weather scrubbing or restore pulses a refresh, temporarily clears the 3 pause bytes
-//      and sets weather-frozen [0x0AB461D0]=1 strictly around orig() so volumetric clouds,
-//      fog, rain, wetness, and sky dome update visually while Photo Mode stays paused, then
-//      immediately restores all 4 exact saved bytes.
+//      time/weather scrubbing or restore pulses a refresh, temporarily clears the 3 pause
+//      bytes, sets weather-frozen [0x0AB461D0]=1, and pulses zeroed dt globals
+//      (0x0ABBEF4C/0x0ABBEF54 -> 1/60s) strictly around orig() so volumetric clouds, fog,
+//      rain, wetness, lighting, and sky dome update visually while Photo Mode stays paused,
+//      then immediately restores all 6 exact saved values.
+//   5. GpuPrecipRender (RVA 0x011A8C00, sole caller of CGpuPrecip_UpdateConsts/Sim/Draw),
+//   6. CPrecip_PrepareRender (RVA 0x0022F030),
+//   7. CPrecip_Update (RVA 0x00E5F880):
+//      100% untouched pass-through outside Photo Mode and during regular Pause Menu. Strictly
+//      while genuine Photo Mode is active (g_photo_mode_active && (photo_flags & 0x20) != 0,
+//      working whether entered from gameplay or Pause Menu), temporarily clears pause bytes
+//      p0/p1/p2 via unified cross-thread refcounting around precipitation update/prep/render
+//      and supplies real render-frame dt to GpuPrecipRender when rain layers are active or
+//      pulsed so genuine falling GPU raindrops spawn and render around the Photo Mode camera!
 //
 // Zero DX12 swapchain hooks, zero overlay UI, 100% runtime-only (zero save writes),
 // fail-closed on any build/signature mismatch, clean unload on shutdown.
@@ -94,7 +109,7 @@
 namespace {
 
 constexpr const char* kPluginName    = "CutscenePhotoCam";
-constexpr const char* kPluginVersion = "3.5.1";
+constexpr const char* kPluginVersion = "3.6.3";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 constexpr float kPi     = 3.14159265358979323846f;
@@ -124,7 +139,25 @@ constexpr uint64_t kRvaUpdateState          = 0x03223910ull; // camPhotoModeDire
 constexpr uint64_t kRvaEnsureCamera         = 0x03223F60ull; // camPhotoModeDirector::CreateCameraSelect
 constexpr uint64_t kRvaPhotoCamUpdate       = 0x03222D50ull; // PhotoCam_0x12FB39D9::Update
 constexpr uint64_t kRvaSettingsOnActivate   = 0x0425CBA0ull; // camPhotoModeSettingsBehavior::OnActivate
-constexpr uint64_t kRvaWeatherUpdate        = 0x00B0C990ull; // CWeather::Update
+constexpr uint64_t kRvaMasterWeatherTick    = 0x00B0BED0ull; // MasterWeatherTick (calls CWeather::Update + rain/precip/atmosphere)
+constexpr uint64_t kRvaWeatherUpdate        = 0x00B0C990ull; // CWeather::Update (verified init-only sanity signature)
+constexpr uint64_t kRvaGpuPrecipRender      = 0x011A8C00ull; // GpuPrecipRender(float dt) — sole caller of UpdateConsts/Sim/Draw
+constexpr uint64_t kRvaPrecipPrepareRender  = 0x0022F030ull; // CPrecip_PrepareRender()
+constexpr uint64_t kRvaPrecipUpdate         = 0x00E5F880ull; // CPrecip_Update()
+constexpr uint64_t kRvaPrecipRainRate       = 0x09E6FC4Cull; // float active precip emitter intensity*scale
+constexpr uint64_t kRvaPrecipActiveLayers   = 0x09E6FDB0ull; // int32_t active GPU precip layer count (checked by GpuPrecipDraw)
+constexpr uint64_t kRvaPrecipEmitterCount   = 0x09E6FFC8ull; // int32_t active precip emitter count
+constexpr uint64_t kRvaPrecipOverrideRain0  = 0x09E6FFD0ull; // float Photo-Mode frozen precip rain0 (checked at CPrecip_Update 0x00E5F923/0x00E5FAEF)
+constexpr uint64_t kRvaPrecipOverrideRain1  = 0x09E6FFD4ull; // float Photo-Mode frozen precip rain1 (lane 1 of xmm9 in CPrecip_Update)
+constexpr uint64_t kRvaPrecipDisableFlag0   = 0x09E6FFEFull; // uint8_t checked by 0x050B4730
+constexpr uint64_t kRvaPrecipDisableFlag1   = 0x09E6FFF0ull; // uint8_t interior/cam precip block written by 0x0022A990
+constexpr uint64_t kRvaWeatherRainSup0      = 0x0AB4A01Cull; // float rain suppression 0 checked at 0x00E5F945
+constexpr uint64_t kRvaWeatherRainSup1      = 0x0AB4A020ull; // float rain suppression 1 checked at 0x00E5F96B
+constexpr uint64_t kRvaWeatherRainParam     = 0x0AB4A028ull; // float rain emitter param copied to [r14+4] by 0x00E5FBD0
+constexpr uint64_t kRvaWeatherRain0         = 0x0AB4A03Cull; // float evaluated weather rain intensity read by CPrecip_Update
+constexpr uint64_t kRvaTimecycleRain        = 0x0AB4A040ull; // float evaluated timecycle rain intensity read by CPrecip_Update
+constexpr uint64_t kRvaWeatherRainExtra0    = 0x0AB4A044ull; // float extra/script rain intensity lane 0
+constexpr uint64_t kRvaWeatherRainExtra1    = 0x0AB4A048ull; // float extra/script rain intensity lane 1
 constexpr uint64_t kRvaGetPhotoModeDirector = 0x04E6BE00ull; // returns [base + 0x098C14C8]
 constexpr uint64_t kRvaGetActiveDirector    = 0x050EA1C0ull; // returns [base + 0x098C14E8]
 constexpr uint64_t kRvaIsPhotoPauseActive   = 0x00885D90ull; // reads [base + 0x0A02CF1C] & 0x20
@@ -168,7 +201,10 @@ constexpr uint64_t kRvaWeatherFrozen          = 0x0AB461D0ull; // uint8_t
 constexpr uint64_t kRvaWeatherForceIdx        = 0x0AB46418ull; // int32_t
 constexpr uint64_t kRvaWeatherPauseByte0      = 0x0ABBE2E0ull; // uint8_t checked at CWeather::Update +0x06
 constexpr uint64_t kRvaWeatherPauseByte1      = 0x07446278ull; // uint8_t checked via 0x04F7B6A0
-constexpr uint64_t kRvaWeatherPauseByte2      = 0x0ABBE2E1ull; // uint8_t checked at CWeather::Update +0x20
+constexpr uint64_t kRvaWeatherPauseByte2      = 0x0ABBE2E1ull; // uint8_t checked at CWeather::Update +0x20 & GPU precip
+constexpr uint64_t kRvaWeatherDt0             = 0x0ABBEF4Cull; // float sim dt read by weather/precip update
+constexpr uint64_t kRvaWeatherDt1             = 0x0ABBEF54ull; // float unscaled/weather dt read by MasterWeatherTick
+constexpr size_t   kOffWeatherEntryKindPtr    = 0x30u;         // uint32_t* base weather kind hash for regional presets
 
 // Verified camPhotoModeDirector member offsets (1.0.2.1).
 constexpr size_t kOffDirectorState        = 0x258u; // int32_t (1=active, 3=inactive)
@@ -253,9 +289,25 @@ constexpr std::array<uint8_t, 14> kSigSetLightEditing = {
 constexpr std::array<uint8_t, 4> kSigSetLightEditingField = {
     0x88, 0x51, 0x58, 0xC3
 };
+constexpr std::array<uint8_t, 16> kSigMasterWeatherTick = {
+    0x48, 0x83, 0xEC, 0x28, 0xE8, 0xB7, 0x0A, 0x00,
+    0x00, 0xE8, 0x92, 0x00, 0x00, 0x00, 0xE8, 0xED
+};
 constexpr std::array<uint8_t, 16> kSigWeatherUpdate = {
     0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x80, 0x3D,
     0x43, 0x19, 0x0B, 0x0A, 0x00, 0x0F, 0x85, 0xA8
+};
+constexpr std::array<uint8_t, 16> kSigGpuPrecipRender = {
+    0x48, 0x83, 0xEC, 0x48, 0xC5, 0xF8, 0x29, 0x7C,
+    0x24, 0x30, 0xC5, 0xF8, 0x29, 0x74, 0x24, 0x20
+};
+constexpr std::array<uint8_t, 16> kSigPrecipPrepareRender = {
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+    0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x28
+};
+constexpr std::array<uint8_t, 16> kSigPrecipUpdate = {
+    0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC,
+    0xC8, 0x00, 0x00, 0x00, 0xC5, 0x78, 0x29, 0x94
 };
 
 // Curated GTA VI 1.0.2.1 weather presets (resolved dynamically by JOAAT hash from g_WeatherTable,
@@ -264,31 +316,33 @@ struct WeatherPresetDef {
     const char* name;
     uint32_t    hash;
     bool        extreme;
+    bool        rainy;
 };
 
 constexpr std::array<WeatherPresetDef, 16> kWeatherPresetDefs = {{
-    { "Clear",          0xF5A87B65u, false },
-    { "Sunny",          0x614A1F91u, false },
-    { "Clouds",         0x30FDAF5Cu, false },
-    { "Overcast",       0xBB898D2Du, false },
-    { "Dark Overcast",  0x19D4F1D9u, false },
-    { "Misty",          0x5974E8E5u, false },
-    { "Fog",            0xD61BDE01u, false },
-    { "Drizzle",        0x995C7F44u, false },
-    { "Shower",         0xE72679D5u, false },
-    { "Rain",           0x54A69840u, false },
-    { "Thunder",        0xB677829Fu, false },
-    { "Thunderstorm",   0x7C1C4A13u, false },
-    { "Tropical Storm", 0x06695AA4u, true  },
-    { "Hurricane",      0x320D0951u, true  },
-    { "Sandstorm",      0xB17F6111u, true  },
-    { "Hail",           0x75A9E268u, true  },
+    { "Clear",          0xF5A87B65u, false, false },
+    { "Sunny",          0x614A1F91u, false, false },
+    { "Clouds",         0x30FDAF5Cu, false, false },
+    { "Overcast",       0xBB898D2Du, false, false },
+    { "Dark Overcast",  0x19D4F1D9u, false, false },
+    { "Misty",          0x5974E8E5u, false, false },
+    { "Fog",            0xD61BDE01u, false, false },
+    { "Drizzle",        0x995C7F44u, false, true  },
+    { "Shower",         0xE72679D5u, false, true  },
+    { "Rain",           0x54A69840u, false, true  },
+    { "Thunder",        0xB677829Fu, false, true  },
+    { "Thunderstorm",   0x7C1C4A13u, false, true  },
+    { "Tropical Storm", 0x06695AA4u, true,  true  },
+    { "Hurricane",      0x320D0951u, true,  true  },
+    { "Sandstorm",      0xB17F6111u, true,  false },
+    { "Hail",           0x75A9E268u, true,  true  },
 }};
 
 struct ResolvedWeatherPreset {
     const char* name  = nullptr;
     uint32_t    hash  = 0u;
     int32_t     index = -1;
+    bool        rainy = false;
 };
 
 struct ClockHMSM {
@@ -354,12 +408,15 @@ constexpr uint16_t kPadRightShoulder = 0x0200u;
 // and L3 is native "Reset Camera" (PHOTOMODE_RESET_CAMERA / rage__fwuiInputMessageRename).
 constexpr uint16_t kPadDefaultModeToggle = kPadBack;
 
-using UpdateStateFn        = void(__fastcall*)(void* dir);
-using PhotoCamUpdateFn     = void(__fastcall*)(void* cam);
-using SettingsOnActivateFn = void(__fastcall*)(void* beh);
-using WeatherUpdateFn      = void(__fastcall*)();
-using IsAFn                = uint8_t(__fastcall*)(const void* obj, uint32_t class_hash);
-using XInputGetStateFn     = uint32_t(WINAPI*)(uint32_t dwUserIndex, XInputState* pState);
+using UpdateStateFn           = void(__fastcall*)(void* dir);
+using PhotoCamUpdateFn        = void(__fastcall*)(void* cam);
+using SettingsOnActivateFn    = void(__fastcall*)(void* beh);
+using MasterWeatherTickFn     = void(__fastcall*)();
+using GpuPrecipRenderFn       = void(__fastcall*)(float dt);
+using PrecipPrepareRenderFn   = void(__fastcall*)();
+using PrecipUpdateFn          = void(__fastcall*)();
+using IsAFn                   = uint8_t(__fastcall*)(const void* obj, uint32_t class_hash);
+using XInputGetStateFn        = uint32_t(WINAPI*)(uint32_t dwUserIndex, XInputState* pState);
 
 struct Vec3 {
     float x = 0.0f;
@@ -404,14 +461,20 @@ vise::Host    g_host{};
 vise_handle_t g_hook_update_state{};
 vise_handle_t g_hook_photo_cam_update{};
 vise_handle_t g_hook_settings_activate{};
-vise_handle_t g_hook_weather_update{};
+vise_handle_t g_hook_master_weather_tick{};
+vise_handle_t g_hook_gpu_precip_render{};
+vise_handle_t g_hook_precip_prepare{};
+vise_handle_t g_hook_precip_update{};
 vise_handle_t g_tick_handle{};
 
-UpdateStateFn        g_orig_update_state      = nullptr;
-PhotoCamUpdateFn     g_orig_photo_cam_update  = nullptr;
-SettingsOnActivateFn g_orig_settings_activate = nullptr;
-WeatherUpdateFn      g_orig_weather_update    = nullptr;
-XInputGetStateFn     g_xinput_get_state       = nullptr;
+UpdateStateFn           g_orig_update_state        = nullptr;
+PhotoCamUpdateFn        g_orig_photo_cam_update    = nullptr;
+SettingsOnActivateFn    g_orig_settings_activate   = nullptr;
+MasterWeatherTickFn     g_orig_master_weather_tick = nullptr;
+GpuPrecipRenderFn       g_orig_gpu_precip_render   = nullptr;
+PrecipPrepareRenderFn   g_orig_precip_prepare      = nullptr;
+PrecipUpdateFn          g_orig_precip_update       = nullptr;
+XInputGetStateFn        g_xinput_get_state         = nullptr;
 
 std::atomic<bool>     g_shutting_down{false};
 std::atomic<uint32_t> g_hook_in_flight{0u};
@@ -448,15 +511,87 @@ std::atomic<bool>  g_enable_env_scrub{true};
 std::atomic<float> g_time_scrub_hours_per_sec{3.0f};
 std::atomic<int>   g_time_step_minutes{15};
 std::atomic<bool>  g_include_extreme_weather{false};
+std::atomic<bool>  g_show_hud_hints{true};
 
 std::atomic<bool> g_xinput_resolve_tried{false};
 std::atomic<bool> g_light_mgr_verified{false};
 std::atomic<bool> g_env_globals_verified{false};
 
 // Photo-Mode-ONLY Time & Weather runtime state (lazy snapshot, atomic idempotent restore).
+std::atomic<bool>     g_photo_mode_active{false};
 std::atomic<int32_t>  g_weather_refresh_frames{0};
+std::atomic<int32_t>  g_precip_pulse_frames{0};
+std::atomic<int32_t>  g_gpu_precip_sim_frames{0};
+std::atomic<int32_t>  g_precip_log_countdown{0};
+std::atomic<uint64_t> g_gpu_precip_last_qpc{0u};
 std::atomic<bool>     g_env_dirty{false};
 std::atomic<void*>    g_env_last_cam{nullptr};
+std::atomic<bool>     g_hud_last_kb{false};
+std::atomic<bool>     g_hud_input_seen{false};
+std::atomic<bool>     g_hud_user_hidden{false};
+bool                  g_hud_hide_key_was_down = false;
+std::atomic<bool>     g_hud_last_active{false};
+std::mutex            g_hud_emit_mutex;
+std::string           g_last_hud_payload{};
+uint64_t              g_last_hud_emit_ms = 0u;
+std::atomic<uint64_t> g_hud_paint_count{0u};
+
+constexpr uint16_t kHudPadY = 0x8000u;
+
+struct NativePhotoHudState {
+    bool     active      = false;
+    bool     show        = true;
+    bool     env_ok      = false;
+    bool     free_mode   = true;
+    bool     gameplay    = true;
+    bool     back_held   = false;
+    bool     ui_locked   = false;
+    bool     dirty       = false;
+    bool     kb_mode     = false;
+    bool     user_hidden = false;
+    int32_t  hour        = 0;
+    int32_t  minute      = 0;
+    int32_t  wx_idx      = 0;
+    int32_t  wx_total    = 0;
+    char     wx_label[32]{};
+    uint64_t push_ms     = 0u;
+
+    bool visual_equals(const NativePhotoHudState& o) const noexcept
+    {
+        return active == o.active &&
+               show == o.show &&
+               env_ok == o.env_ok &&
+               free_mode == o.free_mode &&
+               gameplay == o.gameplay &&
+               back_held == o.back_held &&
+               ui_locked == o.ui_locked &&
+               dirty == o.dirty &&
+               kb_mode == o.kb_mode &&
+               user_hidden == o.user_hidden &&
+               hour == o.hour &&
+               minute == o.minute &&
+               wx_idx == o.wx_idx &&
+               wx_total == o.wx_total &&
+               std::strncmp(wx_label, o.wx_label, sizeof(wx_label)) == 0;
+    }
+};
+
+std::mutex          g_hud_thread_mutex;
+std::mutex          g_hud_state_mutex;
+NativePhotoHudState g_hud_state{};
+std::atomic<bool>   g_hud_stop{false};
+HANDLE              g_hud_wake_event = nullptr;
+HANDLE              g_hud_thread     = nullptr;
+std::mutex            g_pause_bypass_mutex;
+uint32_t              g_pause_bypass_refs = 0u;
+uint8_t               g_p0_saved          = 0u;
+uint8_t               g_p1_saved          = 0u;
+uint8_t               g_p2_saved          = 0u;
+uint32_t              g_dt_bypass_refs    = 0u;
+float                 g_dt0_saved      = 0.0f;
+float                 g_dt1_saved      = 0.0f;
+bool                  g_dt0_patched    = false;
+bool                  g_dt1_patched    = false;
 std::mutex            g_env_mutex;
 PhotoEnvSnapshot      g_env_snapshot{};
 double                g_env_time_minutes   = 0.0;
@@ -787,6 +922,7 @@ void load_config(const std::wstring& ini_path)
     const int   time_step_min_raw  = GetPrivateProfileIntW(L"Environment", L"TimeStepMinutes", 15, ini_path.c_str());
     const int   time_step_min      = std::clamp(time_step_min_raw, 1, 180);
     const bool  include_extreme_wx = GetPrivateProfileIntW(L"Environment", L"IncludeExtremeWeather", 0, ini_path.c_str()) != 0;
+    const bool  show_hud_hints     = GetPrivateProfileIntW(L"Environment", L"ShowHudHints", 1, ini_path.c_str()) != 0;
 
     wchar_t key_w[64] = {};
     GetPrivateProfileStringW(L"General", L"ToggleKey", L"END", key_w, static_cast<DWORD>(std::size(key_w)), ini_path.c_str());
@@ -819,15 +955,16 @@ void load_config(const std::wstring& ini_path)
     g_time_scrub_hours_per_sec.store(time_scrub_hps, std::memory_order_relaxed);
     g_time_step_minutes.store(time_step_min, std::memory_order_relaxed);
     g_include_extreme_weather.store(include_extreme_wx, std::memory_order_relaxed);
+    g_show_hud_hints.store(show_hud_hints, std::memory_order_relaxed);
 
     log_line(VISE_LOG_INFO, true,
-             "config: Enabled=%d GameplayFreeCam=%d OverrideScriptLocks=%d PreservePose=%d FreeCamRadius=%.1fm Speed=%.1fm/s LookSpeed=%.2frad/s MinWideFov=%.1f DebugLog=%d ToggleKey=%s (vk=0x%02X) PadModeToggle=%s (0x%04X) EnvScrub=%d TimeHps=%.2f TimeStep=%dm ExtremeWx=%d",
+             "config: Enabled=%d GameplayFreeCam=%d OverrideScriptLocks=%d PreservePose=%d FreeCamRadius=%.1fm Speed=%.1fm/s LookSpeed=%.2frad/s MinWideFov=%.1f DebugLog=%d ToggleKey=%s (vk=0x%02X) PadModeToggle=%s (0x%04X) EnvScrub=%d TimeHps=%.2f TimeStep=%dm ExtremeWx=%d ShowHudHints=%d",
              enabled ? 1 : 0, gameplay_fc ? 1 : 0, override_locks ? 1 : 0, preserve_pose ? 1 : 0,
              static_cast<double>(radius_m), static_cast<double>(speed_mps), static_cast<double>(look_speed_rps),
              static_cast<double>(min_wide_fov),
              debug_log ? 1 : 0, key_label.c_str(), vk, pad_label.c_str(), static_cast<unsigned>(pad_mask),
              enable_env_scrub ? 1 : 0, static_cast<double>(time_scrub_hps), time_step_min,
-             include_extreme_wx ? 1 : 0);
+             include_extreme_wx ? 1 : 0, show_hud_hints ? 1 : 0);
 }
 
 // ---- Memory, XInput & signature verification --------------------------------------------------
@@ -1610,9 +1747,13 @@ void maybe_log_lightbox_telemetry(
 void reset_env_input_state()
 {
     g_env_input = EnvInputState{};
+    g_hud_input_seen.store(false, std::memory_order_relaxed);
+    g_hud_user_hidden.store(false, std::memory_order_release);
+    g_hud_hide_key_was_down = false;
 }
 
-bool resolve_weather_presets_if_needed()
+// Caller must hold g_env_mutex.
+bool resolve_weather_presets_locked()
 {
     const uint64_t image_base = g_image_base.load(std::memory_order_acquire);
     if (image_base == 0u || !g_env_globals_verified.load(std::memory_order_relaxed))
@@ -1662,7 +1803,8 @@ bool resolve_weather_presets_if_needed()
             g_weather_presets[out_count++] = ResolvedWeatherPreset{
                 kWeatherPresetDefs[k].name,
                 kWeatherPresetDefs[k].hash,
-                matched_idx[k]
+                matched_idx[k],
+                kWeatherPresetDefs[k].rainy
             };
         }
     }
@@ -1676,6 +1818,711 @@ bool resolve_weather_presets_if_needed()
                  out_count, static_cast<unsigned>(scan_count), include_extreme ? 1 : 0);
     }
     return out_count > 0u;
+}
+
+bool resolve_weather_presets_if_needed()
+{
+    std::lock_guard<std::mutex> lock(g_env_mutex);
+    return resolve_weather_presets_locked();
+}
+
+void pulse_weather_refresh(int32_t min_frames) noexcept
+{
+    int32_t cur = g_weather_refresh_frames.load(std::memory_order_acquire);
+    while (cur < min_frames &&
+           !g_weather_refresh_frames.compare_exchange_weak(
+               cur, min_frames, std::memory_order_acq_rel, std::memory_order_acquire)) {
+    }
+}
+
+void pulse_precip_refresh(int32_t min_frames) noexcept
+{
+    int32_t cur = g_precip_pulse_frames.load(std::memory_order_acquire);
+    while (cur < min_frames &&
+           !g_precip_pulse_frames.compare_exchange_weak(
+               cur, min_frames, std::memory_order_acq_rel, std::memory_order_acquire)) {
+    }
+}
+
+void pulse_gpu_precip_sim(int32_t min_frames) noexcept
+{
+    int32_t cur = g_gpu_precip_sim_frames.load(std::memory_order_acquire);
+    while (cur < min_frames &&
+           !g_gpu_precip_sim_frames.compare_exchange_weak(
+               cur, min_frames, std::memory_order_acq_rel, std::memory_order_acquire)) {
+    }
+}
+
+const char* resolve_live_weather_label(uint64_t image_base, int32_t& out_idx, int32_t& out_total)
+{
+    out_idx = 0;
+    out_total = 0;
+
+    std::array<ResolvedWeatherPreset, 16> presets_copy{};
+    size_t preset_count = 0u;
+    {
+        std::lock_guard<std::mutex> lock(g_env_mutex);
+        (void)resolve_weather_presets_locked();
+        preset_count = g_weather_preset_count;
+        out_total = static_cast<int32_t>(preset_count);
+        if (g_env_weather_cursor >= 0 && g_env_weather_cursor < out_total) {
+            const ResolvedWeatherPreset& p = g_weather_presets[static_cast<size_t>(g_env_weather_cursor)];
+            out_idx = g_env_weather_cursor + 1;
+            return p.name ? p.name : "Clear";
+        }
+        presets_copy = g_weather_presets;
+    }
+
+    if (image_base == 0u || !g_env_globals_verified.load(std::memory_order_relaxed))
+        return "Dynamic";
+
+    int32_t ovr_idx  = -1;
+    int32_t prev_idx = -1;
+    int32_t next_idx = -1;
+    float   interp   = 0.0f;
+    (void)safe_read_pod(image_base + kRvaWeatherOverrideIdx, ovr_idx);
+    (void)safe_read_pod(image_base + kRvaWeatherPrevIdx, prev_idx);
+    (void)safe_read_pod(image_base + kRvaWeatherNextIdx, next_idx);
+    (void)safe_read_pod(image_base + kRvaWeatherInterp, interp);
+
+    const int32_t live_idx =
+        (ovr_idx >= 0) ? ovr_idx
+                       : ((std::isfinite(interp) && interp >= 0.5f && next_idx >= 0) ? next_idx : prev_idx);
+    if (live_idx < 0)
+        return "Dynamic";
+
+    for (size_t k = 0u; k < preset_count; ++k) {
+        if (presets_copy[k].index == live_idx) {
+            out_idx = static_cast<int32_t>(k) + 1;
+            return presets_copy[k].name ? presets_copy[k].name : "Clear";
+        }
+    }
+
+    uint32_t count = 0u;
+    uint64_t table_ptr = 0u;
+    if (safe_read_pod(image_base + kRvaWeatherCount, count) &&
+        safe_read_pod(image_base + kRvaWeatherTablePtr, table_ptr) &&
+        count > 0u && table_ptr != 0u) {
+        const uint32_t scan_count = std::min(count, kMaxWeatherTableScan);
+        if (static_cast<uint32_t>(live_idx) < scan_count &&
+            is_canonical_user_addr(table_ptr, static_cast<size_t>(scan_count) * kSizeWeatherEntry)) {
+            const uint64_t rec = table_ptr + static_cast<uint64_t>(live_idx) * kSizeWeatherEntry;
+            uint32_t entry_hash = 0u;
+            uint64_t kind_ptr   = 0u;
+            uint32_t kind_hash  = 0u;
+            (void)safe_read_pod(rec, entry_hash);
+            if (safe_read_pod(rec + kOffWeatherEntryKindPtr, kind_ptr) &&
+                is_canonical_user_addr(kind_ptr, sizeof(uint32_t))) {
+                (void)safe_read_pod(kind_ptr, kind_hash);
+            }
+            for (const auto& def : kWeatherPresetDefs) {
+                if (def.hash == entry_hash || (kind_hash != 0u && def.hash == kind_hash)) {
+                    for (size_t k = 0u; k < preset_count; ++k) {
+                        if (presets_copy[k].hash == def.hash) {
+                            out_idx = static_cast<int32_t>(k) + 1;
+                            break;
+                        }
+                    }
+                    return def.name;
+                }
+            }
+        }
+    }
+
+    return "Dynamic";
+}
+
+// ---- Native Win32 WS_EX_LAYERED Photo Mode Env HUD (zero DX12 swapchain hooks) ----------------
+// GTA VI pauses Luau script ticks (vise.on_tick) whenever Photo Studio is open, so the
+// compact top-right Time/Weather/Cam pill is rendered directly from a lightweight worker
+// thread using UpdateLayeredWindow (click-through, non-activating, auto-hiding).
+
+constexpr wchar_t kPhotoHudWindowClass[] = L"CutscenePhotoCamHudWnd_v1";
+
+uint32_t premul_bgra(uint8_t r, uint8_t g, uint8_t b, uint8_t a) noexcept
+{
+    const uint32_t pr = (static_cast<uint32_t>(r) * a + 127u) / 255u;
+    const uint32_t pg = (static_cast<uint32_t>(g) * a + 127u) / 255u;
+    const uint32_t pb = (static_cast<uint32_t>(b) * a + 127u) / 255u;
+    return (static_cast<uint32_t>(a) << 24u) | (pr << 16u) | (pg << 8u) | pb;
+}
+
+uint32_t blend_premul_over(uint32_t dst, uint8_t sr_straight, uint8_t sg_straight, uint8_t sb_straight, uint8_t sa) noexcept
+{
+    if (sa == 0u)
+        return dst;
+    const uint32_t sr = (static_cast<uint32_t>(sr_straight) * sa + 127u) / 255u;
+    const uint32_t sg = (static_cast<uint32_t>(sg_straight) * sa + 127u) / 255u;
+    const uint32_t sb = (static_cast<uint32_t>(sb_straight) * sa + 127u) / 255u;
+    if (sa == 255u)
+        return (255u << 24u) | (sr << 16u) | (sg << 8u) | sb;
+
+    const uint32_t inv_a = 255u - sa;
+    const uint32_t da = (dst >> 24u) & 0xFFu;
+    const uint32_t dr = (dst >> 16u) & 0xFFu;
+    const uint32_t dg = (dst >> 8u)  & 0xFFu;
+    const uint32_t db =  dst         & 0xFFu;
+
+    const uint32_t out_a = std::min(255u, sa + (da * inv_a + 127u) / 255u);
+    const uint32_t out_r = std::min(255u, sr + (dr * inv_a + 127u) / 255u);
+    const uint32_t out_g = std::min(255u, sg + (dg * inv_a + 127u) / 255u);
+    const uint32_t out_b = std::min(255u, sb + (db * inv_a + 127u) / 255u);
+    return (out_a << 24u) | (out_r << 16u) | (out_g << 8u) | out_b;
+}
+
+float rounded_box_sdf(float px, float py, float cx, float cy, float hx, float hy, float r) noexcept
+{
+    const float qx = std::fabs(px - cx) - (hx - r);
+    const float qy = std::fabs(py - cy) - (hy - r);
+    const float ox = std::max(qx, 0.0f);
+    const float oy = std::max(qy, 0.0f);
+    return std::sqrt(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.0f) - r;
+}
+
+void format_hud_lines(const NativePhotoHudState& st, wchar_t* line1, size_t cap1, wchar_t* line2, size_t cap2)
+{
+    wchar_t wx_wide[40] = {};
+    size_t wi = 0u;
+    for (size_t i = 0u; i < sizeof(st.wx_label) && st.wx_label[i] != '\0' && wi + 1u < std::size(wx_wide); ++i) {
+        const unsigned char ch = static_cast<unsigned char>(st.wx_label[i]);
+        wx_wide[wi++] = (ch >= 32u && ch <= 126u) ? static_cast<wchar_t>(ch) : L' ';
+    }
+    wx_wide[wi] = L'\0';
+    if (wi == 0u) {
+        std::swprintf(wx_wide, std::size(wx_wide), L"Dynamic");
+    }
+
+    wchar_t wx_part[64] = {};
+    if (st.wx_idx > 0 && st.wx_total > 0) {
+        std::swprintf(wx_part, std::size(wx_part), L"%ls (%d/%d)", wx_wide, st.wx_idx, st.wx_total);
+    } else {
+        std::swprintf(wx_part, std::size(wx_part), L"%ls", wx_wide);
+    }
+
+    const wchar_t* mode_str =
+        st.gameplay ? (st.free_mode ? L"Free Cam" : L"Orbit Cam") : L"Cutscene Free Cam";
+    const wchar_t* dirty_tag = st.dirty ? L"  [Edited]" : L"";
+    (void)std::swprintf(line1, cap1, L"%02d:%02d  \u2022  %ls  \u2022  %ls%ls",
+                        st.hour, st.minute, wx_part, mode_str, dirty_tag);
+
+    if (!st.env_ok) {
+        (void)std::swprintf(line2, cap2, L"%ls",
+                            st.gameplay ? L"Tap View / End: Toggle Free / Orbit Cam" : L"Cutscene Free Camera");
+    } else if (st.kb_mode) {
+        (void)std::swprintf(line2, cap2, L"%ls",
+                            st.gameplay ? L", / . Time   \u2022   - / = Weather   \u2022   / Reset   \u2022   End Cam"
+                                        : L", / . Time   \u2022   - / = Weather   \u2022   / Reset");
+    } else if (st.back_held) {
+        (void)std::swprintf(line2, cap2, L"RT / LT Time   \u2022   LS L/R Weather   \u2022   Hold LS Down Reset");
+    } else {
+        (void)std::swprintf(line2, cap2, L"%ls",
+                            st.gameplay ? L"Hold View + RT/LT Time   \u2022   + LS Weather   \u2022   Tap View Cam"
+                                        : L"Hold View + RT/LT Time   \u2022   + LS Weather");
+    }
+}
+
+void composite_gdi_text_line(
+    HDC       mask_dc,
+    uint32_t* mask_pixels,
+    uint32_t* dst_pixels,
+    int       w,
+    int       h,
+    HFONT     font,
+    int       x,
+    int       y,
+    const wchar_t* text,
+    uint8_t   tr,
+    uint8_t   tg,
+    uint8_t   tb,
+    uint8_t   ta)
+{
+    if (!mask_dc || !mask_pixels || !dst_pixels || !font || !text || text[0] == L'\0' || w <= 0 || h <= 0)
+        return;
+
+    const size_t total_px = static_cast<size_t>(w) * static_cast<size_t>(h);
+    std::memset(mask_pixels, 0, total_px * sizeof(uint32_t));
+
+    const HGDIOBJ old_font = SelectObject(mask_dc, font);
+    SetBkMode(mask_dc, TRANSPARENT);
+    SetTextColor(mask_dc, RGB(255, 255, 255));
+    const int len = static_cast<int>(std::wcslen(text));
+    TextOutW(mask_dc, x, y, text, len);
+    SelectObject(mask_dc, old_font);
+    GdiFlush();
+
+    for (size_t i = 0u; i < total_px; ++i) {
+        const uint32_t cov = mask_pixels[i] & 0xFFu;
+        if (cov == 0u)
+            continue;
+        const uint8_t alpha = static_cast<uint8_t>((cov * static_cast<uint32_t>(ta) + 127u) / 255u);
+        if (alpha > 0u) {
+            dst_pixels[i] = blend_premul_over(dst_pixels[i], tr, tg, tb, alpha);
+        }
+    }
+}
+
+bool paint_native_photo_hud(HWND hwnd, const NativePhotoHudState& st, const RECT& client_rc, bool& out_shown)
+{
+    const int client_w = client_rc.right - client_rc.left;
+    const int client_h = client_rc.bottom - client_rc.top;
+    if (!hwnd || client_w < 320 || client_h < 240)
+        return false;
+
+    const float scale = std::clamp(static_cast<float>(client_h) / 1080.0f, 0.75f, 2.25f);
+    wchar_t line1[160] = {};
+    wchar_t line2[200] = {};
+    format_hud_lines(st, line1, std::size(line1), line2, std::size(line2));
+
+    const int font1_h = -std::max(14, static_cast<int>(std::lround(20.0f * scale)));
+    const int font2_h = -std::max(11, static_cast<int>(std::lround(14.5f * scale)));
+    HFONT font1 = CreateFontW(font1_h, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                              ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    HFONT font2 = CreateFontW(font2_h, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                              ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    if (!font1 || !font2) {
+        if (font1) DeleteObject(font1);
+        if (font2) DeleteObject(font2);
+        return false;
+    }
+
+    HDC screen_dc = GetDC(nullptr);
+    HDC card_dc   = CreateCompatibleDC(screen_dc);
+    HDC mask_dc   = CreateCompatibleDC(screen_dc);
+    if (screen_dc) {
+        ReleaseDC(nullptr, screen_dc);
+    }
+    if (!card_dc || !mask_dc) {
+        if (card_dc) DeleteDC(card_dc);
+        if (mask_dc) DeleteDC(mask_dc);
+        DeleteObject(font1);
+        DeleteObject(font2);
+        return false;
+    }
+
+    SIZE sz1{};
+    SIZE sz2{};
+    {
+        HGDIOBJ prev = SelectObject(mask_dc, font1);
+        GetTextExtentPoint32W(mask_dc, line1, static_cast<int>(std::wcslen(line1)), &sz1);
+        SelectObject(mask_dc, font2);
+        GetTextExtentPoint32W(mask_dc, line2, static_cast<int>(std::wcslen(line2)), &sz2);
+        SelectObject(mask_dc, prev);
+    }
+
+    const int accent_w = std::max(4, static_cast<int>(std::lround(4.0f * scale)));
+    const int pad_l    = std::max(12, static_cast<int>(std::lround(14.0f * scale)));
+    const int pad_r    = std::max(14, static_cast<int>(std::lround(16.0f * scale)));
+    const int pad_y    = std::max(9,  static_cast<int>(std::lround(11.0f * scale)));
+    const int gap_y    = std::max(3,  static_cast<int>(std::lround(4.0f * scale)));
+    const int max_text_w = static_cast<int>(std::max(sz1.cx, sz2.cx));
+    const int min_card_w = static_cast<int>(std::lround(320.0f * scale));
+    const int max_card_w = std::min(client_w - static_cast<int>(std::lround(48.0f * scale)),
+                                    static_cast<int>(std::lround(680.0f * scale)));
+    const int card_w = std::clamp(accent_w + pad_l + max_text_w + pad_r, min_card_w, std::max(min_card_w, max_card_w));
+    const int card_h = std::clamp(pad_y * 2 + static_cast<int>(sz1.cy) + gap_y + static_cast<int>(sz2.cy),
+                                  static_cast<int>(std::lround(56.0f * scale)),
+                                  static_cast<int>(std::lround(136.0f * scale)));
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth       = card_w;
+    bmi.bmiHeader.biHeight      = -card_h; // top-down
+    bmi.bmiHeader.biPlanes      = 1;
+    bmi.bmiHeader.biBitCount    = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* card_bits = nullptr;
+    void* mask_bits = nullptr;
+    HBITMAP card_bmp = CreateDIBSection(card_dc, &bmi, DIB_RGB_COLORS, &card_bits, nullptr, 0);
+    HBITMAP mask_bmp = CreateDIBSection(mask_dc, &bmi, DIB_RGB_COLORS, &mask_bits, nullptr, 0);
+    if (!card_bmp || !mask_bmp || !card_bits || !mask_bits) {
+        if (card_bmp) DeleteObject(card_bmp);
+        if (mask_bmp) DeleteObject(mask_bmp);
+        DeleteDC(card_dc);
+        DeleteDC(mask_dc);
+        DeleteObject(font1);
+        DeleteObject(font2);
+        return false;
+    }
+
+    HGDIOBJ old_card_bmp = SelectObject(card_dc, card_bmp);
+    HGDIOBJ old_mask_bmp = SelectObject(mask_dc, mask_bmp);
+
+    auto* dst  = static_cast<uint32_t*>(card_bits);
+    auto* mask = static_cast<uint32_t*>(mask_bits);
+
+    // Accent color: cyan when BACK modifier held, warm gold when edited, crisp platinum idle.
+    const uint8_t acc_r = st.back_held ? 78u  : (st.dirty ? 255u : 224u);
+    const uint8_t acc_g = st.back_held ? 212u : (st.dirty ? 198u : 232u);
+    const uint8_t acc_b = st.back_held ? 255u : (st.dirty ? 74u  : 244u);
+
+    const float cx = 0.5f * static_cast<float>(card_w);
+    const float cy = 0.5f * static_cast<float>(card_h);
+    const float hx = cx - 1.0f;
+    const float hy = cy - 1.0f;
+    const float rad = std::min(10.0f * scale, 0.35f * static_cast<float>(card_h));
+
+    for (int y = 0; y < card_h; ++y) {
+        const float py = static_cast<float>(y) + 0.5f;
+        for (int x = 0; x < card_w; ++x) {
+            const float px = static_cast<float>(x) + 0.5f;
+            const float d  = rounded_box_sdf(px, py, cx, cy, hx, hy, rad);
+            const float cov = std::clamp(0.5f - d, 0.0f, 1.0f);
+            if (cov <= 0.001f) {
+                dst[static_cast<size_t>(y) * static_cast<size_t>(card_w) + static_cast<size_t>(x)] = 0u;
+                continue;
+            }
+            uint32_t px_col = premul_bgra(13u, 16u, 23u, 214u);
+            if (x < accent_w + 1) {
+                px_col = blend_premul_over(px_col, acc_r, acc_g, acc_b, 245u);
+            } else if (d > -1.35f) {
+                const uint8_t br_a = st.back_held ? 96u : (st.dirty ? 80u : 46u);
+                px_col = blend_premul_over(px_col, acc_r, acc_g, acc_b, br_a);
+            }
+            if (cov < 0.999f) {
+                const uint32_t a = static_cast<uint32_t>(std::lround(static_cast<float>((px_col >> 24u) & 0xFFu) * cov));
+                const uint32_t r = static_cast<uint32_t>(std::lround(static_cast<float>((px_col >> 16u) & 0xFFu) * cov));
+                const uint32_t g = static_cast<uint32_t>(std::lround(static_cast<float>((px_col >> 8u)  & 0xFFu) * cov));
+                const uint32_t b = static_cast<uint32_t>(std::lround(static_cast<float>( px_col         & 0xFFu) * cov));
+                px_col = (a << 24u) | (r << 16u) | (g << 8u) | b;
+            }
+            dst[static_cast<size_t>(y) * static_cast<size_t>(card_w) + static_cast<size_t>(x)] = px_col;
+        }
+    }
+
+    const int text_x = accent_w + pad_l;
+    const int text_y1 = pad_y;
+    const int text_y2 = pad_y + static_cast<int>(sz1.cy) + gap_y;
+
+    composite_gdi_text_line(mask_dc, mask, dst, card_w, card_h, font1, text_x, text_y1,
+                            line1, 244u, 247u, 252u, 255u);
+    const uint8_t sub_r = st.back_held ? 140u : 186u;
+    const uint8_t sub_g = st.back_held ? 226u : 198u;
+    const uint8_t sub_b = st.back_held ? 255u : 216u;
+    composite_gdi_text_line(mask_dc, mask, dst, card_w, card_h, font2, text_x, text_y2,
+                            line2, sub_r, sub_g, sub_b, 242u);
+
+    const int margin_r = static_cast<int>(std::lround(34.0f * scale));
+    const int margin_t = static_cast<int>(std::lround(30.0f * scale));
+    POINT dst_pt{ client_rc.right - card_w - margin_r, client_rc.top + margin_t };
+    if (dst_pt.x < client_rc.left + 8)
+        dst_pt.x = client_rc.left + 8;
+    SIZE  wnd_sz{ card_w, card_h };
+    POINT src_pt{ 0, 0 };
+    BLENDFUNCTION bf{};
+    bf.BlendOp             = AC_SRC_OVER;
+    bf.BlendFlags          = 0;
+    bf.SourceConstantAlpha = 255;
+    bf.AlphaFormat         = AC_SRC_ALPHA;
+
+    const BOOL updated = UpdateLayeredWindow(hwnd, nullptr, &dst_pt, &wnd_sz, card_dc, &src_pt, 0, &bf, ULW_ALPHA);
+    if (updated) {
+        if (!out_shown) {
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            out_shown = true;
+        }
+        g_hud_paint_count.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    SelectObject(card_dc, old_card_bmp);
+    SelectObject(mask_dc, old_mask_bmp);
+    DeleteObject(card_bmp);
+    DeleteObject(mask_bmp);
+    DeleteDC(card_dc);
+    DeleteDC(mask_dc);
+    DeleteObject(font1);
+    DeleteObject(font2);
+    return updated != FALSE;
+}
+
+DWORD WINAPI native_photo_hud_thread_proc(LPVOID)
+{
+    HMODULE self_mod = nullptr;
+    (void)GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCWSTR>(&native_photo_hud_thread_proc),
+        &self_mod);
+
+    WNDCLASSEXW wc{};
+    wc.cbSize        = sizeof(wc);
+    wc.lpfnWndProc   = DefWindowProcW;
+    wc.hInstance     = self_mod;
+    wc.lpszClassName = kPhotoHudWindowClass;
+    const ATOM cls_atom = RegisterClassExW(&wc);
+
+    HWND hwnd = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        kPhotoHudWindowClass,
+        L"",
+        WS_POPUP,
+        0, 0, 1, 1,
+        nullptr, nullptr, self_mod, nullptr);
+
+    bool is_shown = false;
+    bool have_drawn = false;
+    NativePhotoHudState last_drawn{};
+    RECT last_client_rc{};
+
+    while (!g_hud_stop.load(std::memory_order_acquire)) {
+        MSG msg{};
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) {
+                g_hud_stop.store(true, std::memory_order_release);
+                break;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (g_hud_stop.load(std::memory_order_acquire))
+            break;
+
+        NativePhotoHudState cur{};
+        {
+            std::lock_guard<std::mutex> lock(g_hud_state_mutex);
+            cur = g_hud_state;
+        }
+
+        const uint64_t now_ms = GetTickCount64();
+        const bool fresh = (now_ms >= cur.push_ms) && ((now_ms - cur.push_ms) <= 750u);
+        const HWND main_hwnd = get_cached_main_game_window();
+        RECT client_screen{};
+        bool have_rect = false;
+        if (main_hwnd && IsWindow(main_hwnd) && IsWindowVisible(main_hwnd) && !IsIconic(main_hwnd)) {
+            RECT cr{};
+            if (GetClientRect(main_hwnd, &cr) && (cr.right - cr.left) >= 320 && (cr.bottom - cr.top) >= 240) {
+                POINT tl{ cr.left, cr.top };
+                POINT br{ cr.right, cr.bottom };
+                if (ClientToScreen(main_hwnd, &tl) && ClientToScreen(main_hwnd, &br)) {
+                    client_screen = { tl.x, tl.y, br.x, br.y };
+                    have_rect = true;
+                }
+            }
+        }
+
+        const bool should_show =
+            hwnd != nullptr &&
+            cur.active &&
+            cur.show &&
+            !cur.ui_locked &&
+            !cur.user_hidden &&
+            fresh &&
+            have_rect &&
+            is_gamepad_allowed();
+
+        if (!should_show) {
+            if (is_shown && hwnd) {
+                ShowWindow(hwnd, SW_HIDE);
+                is_shown = false;
+                have_drawn = false;
+                log_line(VISE_LOG_INFO, false, "photo HUD hidden");
+            }
+        } else {
+            const bool rect_changed =
+                client_screen.left   != last_client_rc.left ||
+                client_screen.top    != last_client_rc.top ||
+                client_screen.right  != last_client_rc.right ||
+                client_screen.bottom != last_client_rc.bottom;
+            if (!have_drawn || !is_shown || rect_changed || !cur.visual_equals(last_drawn)) {
+                const bool was_shown = is_shown;
+                if (paint_native_photo_hud(hwnd, cur, client_screen, is_shown)) {
+                    last_drawn     = cur;
+                    last_client_rc = client_screen;
+                    have_drawn     = true;
+                    if (!was_shown && is_shown) {
+                        log_line(VISE_LOG_INFO, false,
+                                 "photo HUD shown (%02d:%02d wx=%s mode=%s kb=%d rect=%ldx%ld)",
+                                 cur.hour, cur.minute,
+                                 cur.wx_label[0] ? cur.wx_label : "Dynamic",
+                                 cur.gameplay ? (cur.free_mode ? "free" : "orbit") : "cutscene",
+                                 cur.kb_mode ? 1 : 0,
+                                 static_cast<long>(client_screen.right - client_screen.left),
+                                 static_cast<long>(client_screen.bottom - client_screen.top));
+                    }
+                }
+            }
+        }
+
+        HANDLE wake = g_hud_wake_event;
+        const DWORD wait_ms = is_shown ? 120u : INFINITE;
+        if (wake) {
+            (void)MsgWaitForMultipleObjects(1u, &wake, FALSE, wait_ms, QS_ALLINPUT);
+        } else {
+            Sleep(50);
+        }
+    }
+
+    if (hwnd) {
+        ShowWindow(hwnd, SW_HIDE);
+        DestroyWindow(hwnd);
+    }
+    if (cls_atom != 0u) {
+        UnregisterClassW(kPhotoHudWindowClass, self_mod);
+    }
+    return 0u;
+}
+
+void ensure_hud_thread_started()
+{
+    if (g_shutting_down.load(std::memory_order_acquire) || g_hud_stop.load(std::memory_order_acquire))
+        return;
+    std::lock_guard<std::mutex> lock(g_hud_thread_mutex);
+    if (g_hud_thread || g_shutting_down.load(std::memory_order_acquire))
+        return;
+    g_hud_stop.store(false, std::memory_order_release);
+    if (!g_hud_wake_event) {
+        g_hud_wake_event = CreateEventW(nullptr, FALSE, TRUE, nullptr);
+    }
+    if (g_hud_wake_event) {
+        g_hud_thread = CreateThread(nullptr, 0, &native_photo_hud_thread_proc, nullptr, 0, nullptr);
+    }
+}
+
+void wake_hud_thread()
+{
+    HANDLE wake = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_hud_thread_mutex);
+        wake = g_hud_wake_event;
+    }
+    if (wake) {
+        SetEvent(wake);
+    }
+}
+
+void stop_hud_thread()
+{
+    HANDLE th = nullptr;
+    HANDLE wake = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_hud_thread_mutex);
+        g_hud_stop.store(true, std::memory_order_release);
+        th = g_hud_thread;
+        g_hud_thread = nullptr;
+        wake = g_hud_wake_event;
+    }
+    if (wake) {
+        SetEvent(wake);
+    }
+    if (th) {
+        (void)WaitForSingleObject(th, 1500u);
+        CloseHandle(th);
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_hud_thread_mutex);
+        if (g_hud_wake_event) {
+            CloseHandle(g_hud_wake_event);
+            g_hud_wake_event = nullptr;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_hud_state_mutex);
+        g_hud_state = {};
+    }
+}
+
+void emit_photo_hud_state(bool active, bool free_mode, bool gameplay_session, bool back_held, bool ui_locked)
+{
+    if (g_shutting_down.load(std::memory_order_acquire))
+        return;
+
+    const bool show_hud = g_show_hud_hints.load(std::memory_order_relaxed);
+    if (active && !show_hud) {
+        if (!g_hud_last_active.load(std::memory_order_acquire))
+            return;
+        active = false;
+    }
+
+    const uint64_t now_ms     = GetTickCount64();
+    const uint64_t image_base = g_image_base.load(std::memory_order_acquire);
+    const bool env_ok = g_enable_env_scrub.load(std::memory_order_relaxed) &&
+                        g_env_globals_verified.load(std::memory_order_relaxed);
+
+    NativePhotoHudState next{};
+    next.active  = active;
+    next.show    = show_hud;
+    next.push_ms = now_ms;
+
+    if (active) {
+        int32_t hour = 0;
+        int32_t min  = 0;
+        if (image_base != 0u && g_env_globals_verified.load(std::memory_order_relaxed)) {
+            (void)safe_read_pod(image_base + kRvaClockHour, hour);
+            (void)safe_read_pod(image_base + kRvaClockMin,  min);
+        }
+        next.hour        = std::clamp(hour, 0, 23);
+        next.minute      = std::clamp(min,  0, 59);
+        next.env_ok      = env_ok;
+        next.free_mode   = free_mode;
+        next.gameplay    = gameplay_session;
+        next.back_held   = back_held;
+        next.ui_locked   = ui_locked;
+        next.dirty       = g_env_dirty.load(std::memory_order_acquire);
+        next.kb_mode     = g_hud_last_kb.load(std::memory_order_relaxed);
+        next.user_hidden = g_hud_user_hidden.load(std::memory_order_relaxed);
+        const char* wx_label = resolve_live_weather_label(image_base, next.wx_idx, next.wx_total);
+        (void)std::snprintf(next.wx_label, sizeof(next.wx_label), "%s", wx_label ? wx_label : "Dynamic");
+    }
+
+    bool visual_changed = false;
+    {
+        std::lock_guard<std::mutex> lock(g_hud_state_mutex);
+        visual_changed = !next.visual_equals(g_hud_state);
+        g_hud_state = next;
+    }
+    if (active && show_hud && !ui_locked && !next.user_hidden) {
+        ensure_hud_thread_started();
+    }
+    if (visual_changed || !active) {
+        wake_hud_thread();
+    }
+
+    if (!g_host || !g_host.has_capability("events")) {
+        g_hud_last_active.store(active, std::memory_order_release);
+        return;
+    }
+
+    char buf[384];
+    int written = 0;
+    if (!active) {
+        written = std::snprintf(buf, sizeof(buf), "{\"active\":0}");
+    } else {
+        written = std::snprintf(
+            buf, sizeof(buf),
+            "{\"active\":1,\"show\":%d,\"env\":%d,\"free\":%d,\"gp\":%d,\"back\":%d,\"locked\":%d,\"dirty\":%d,\"kb\":%d,\"h\":%d,\"m\":%d,\"wx\":\"%s\",\"wx_i\":%d,\"wx_n\":%d}",
+            show_hud ? 1 : 0,
+            env_ok ? 1 : 0,
+            free_mode ? 1 : 0,
+            gameplay_session ? 1 : 0,
+            back_held ? 1 : 0,
+            ui_locked ? 1 : 0,
+            next.dirty ? 1 : 0,
+            next.kb_mode ? 1 : 0,
+            next.hour, next.minute,
+            next.wx_label,
+            next.wx_idx, next.wx_total);
+    }
+    if (written <= 0)
+        return;
+
+    const size_t len = std::min(static_cast<size_t>(written), sizeof(buf) - 1u);
+    const std::string_view payload(buf, len);
+
+    {
+        std::lock_guard<std::mutex> lock(g_hud_emit_mutex);
+        if (payload == g_last_hud_payload &&
+            (!active || (now_ms >= g_last_hud_emit_ms && (now_ms - g_last_hud_emit_ms) < 1000u))) {
+            return;
+        }
+        g_last_hud_payload.assign(payload.data(), payload.size());
+        g_last_hud_emit_ms = now_ms;
+        g_hud_last_active.store(active, std::memory_order_release);
+    }
+
+    (void)g_host.emit_event("cutscene_photo_cam:hud_state", payload,
+                            VISE_EVENT_EMIT_DEFERRED | VISE_EVENT_EMIT_EXCLUDE_SELF);
 }
 
 bool capture_env_snapshot_if_clean(void* cam)
@@ -1752,14 +2599,16 @@ bool restore_env_snapshot_if_dirty(const char* reason)
         (void)safe_write_pod(image_base + kRvaWeatherFrozen,      snap.weather_frozen);
         (void)safe_write_pod(image_base + kRvaWeatherForceIdx,    snap.weather_force_idx);
 
-        // Pulse CWeather::Update pause-bypass ONLY if Photo Mode pause is still active
+        // Pulse MasterWeatherTick + CPrecip_Update ONLY if Photo Mode pause is still active
         // (e.g. in-Photo-Mode user reset or live disable). On normal Photo Mode exit the game
-        // is already unpausing, so CWeather::Update evaluates naturally without zeroing pause bytes.
+        // is already unpausing, so weather evaluates naturally without zeroing pause bytes.
         uint8_t photo_flags = 0u;
         if (!g_shutting_down.load(std::memory_order_acquire) &&
             safe_read_pod(image_base + kRvaPhotoModeFlags, photo_flags) &&
             (photo_flags & 0x20u) != 0u) {
-            g_weather_refresh_frames.store(2, std::memory_order_release);
+            pulse_weather_refresh(35);
+            pulse_precip_refresh(40);
+            pulse_gpu_precip_sim(60);
         }
     }
 
@@ -1809,6 +2658,7 @@ void apply_env_time_delta(void* cam, double delta_minutes, bool is_step_log)
     (void)safe_write_pod(image_base + kRvaClockSec,  out.sec);
     (void)safe_write_pod(image_base + kRvaClockMs,   out.ms);
 
+    pulse_weather_refresh(2);
     g_env_scrub_count.fetch_add(1u, std::memory_order_relaxed);
     const uint64_t now_ms = GetTickCount64();
     if (is_step_log || now_ms < g_last_time_log_ms || (now_ms - g_last_time_log_ms) >= 500u) {
@@ -1823,15 +2673,19 @@ void apply_env_weather_step(void* cam, int direction)
     if (direction == 0)
         return;
     const uint64_t image_base = g_image_base.load(std::memory_order_acquire);
-    if (image_base == 0u || !resolve_weather_presets_if_needed() || g_weather_preset_count == 0u)
+    if (image_base == 0u || !resolve_weather_presets_if_needed())
         return;
     if (!capture_env_snapshot_if_clean(cam))
         return;
 
-    const int32_t n = static_cast<int32_t>(g_weather_preset_count);
+    int32_t n = 0;
     int32_t next_cursor = 0;
+    ResolvedWeatherPreset preset{};
     {
         std::lock_guard<std::mutex> lock(g_env_mutex);
+        if (!resolve_weather_presets_locked() || g_weather_preset_count == 0u)
+            return;
+        n = static_cast<int32_t>(g_weather_preset_count);
         if (g_env_weather_cursor < 0 || g_env_weather_cursor >= n) {
             int32_t cur_prev = -1;
             int32_t cur_next = -1;
@@ -1856,9 +2710,9 @@ void apply_env_weather_step(void* cam, int direction)
             next_cursor = (g_env_weather_cursor + (direction > 0 ? 1 : (n - 1))) % n;
         }
         g_env_weather_cursor = next_cursor;
+        preset = g_weather_presets[static_cast<size_t>(next_cursor)];
     }
 
-    const ResolvedWeatherPreset& preset = g_weather_presets[static_cast<size_t>(next_cursor)];
     const int32_t idx        = preset.index;
     const float   zero_f     = 0.0f;
     const int32_t neg_one    = -1;
@@ -1872,12 +2726,22 @@ void apply_env_weather_step(void* cam, int direction)
     (void)safe_write_pod(image_base + kRvaWeatherForceIdx,    neg_one);
     (void)safe_write_pod(image_base + kRvaWeatherPersist,     persist_on);
 
-    g_weather_refresh_frames.store(3, std::memory_order_release);
+    if (preset.rainy) {
+        pulse_weather_refresh(70);
+        pulse_precip_refresh(75);
+        pulse_gpu_precip_sim(150);
+        g_precip_log_countdown.store(75, std::memory_order_release);
+    } else {
+        pulse_weather_refresh(35);
+        pulse_precip_refresh(40);
+        pulse_gpu_precip_sim(60);
+    }
     g_env_scrub_count.fetch_add(1u, std::memory_order_relaxed);
     log_line(VISE_LOG_INFO, g_debug_log.load(std::memory_order_relaxed),
-             "env weather -> %s (%d/%d, idx=%d, hash=0x%08X)",
+             "env weather -> %s (%d/%d, idx=%d, hash=0x%08X, rainy=%d)",
              preset.name ? preset.name : "?",
-             next_cursor + 1, n, idx, static_cast<unsigned>(preset.hash));
+             next_cursor + 1, n, idx, static_cast<unsigned>(preset.hash),
+             preset.rainy ? 1 : 0);
 }
 
 // Polls Photo-Mode-ONLY Time & Weather controls across BOTH Free Cam and Vanilla Orbit Cam.
@@ -1916,10 +2780,12 @@ void poll_photo_env_scrub(void* cam, bool allowed, bool* out_back_mod_held)
     //      BACK + LS Down     : Reset Time & Weather (ly < -0.55 held >= 0.40s, one-shot)
     //    Any env input while BACK is held marks g_pad_toggle_state.contaminated = true so
     //    releasing BACK NEVER fires the Free<->Orbit toggle.
+    uint16_t combined_buttons = 0u;
+    bool any_pad_connected = false;
+    bool back_clean_pad    = false;
     if (is_gamepad_allowed()) {
         resolve_xinput();
         const auto xinput_fn = std::atomic_ref<XInputGetStateFn>(g_xinput_get_state).load(std::memory_order_acquire);
-        uint16_t combined_buttons = 0u;
         float rt_max = 0.0f;
         float lt_max = 0.0f;
         float lx_best = 0.0f;
@@ -1930,6 +2796,7 @@ void poll_photo_env_scrub(void* cam, bool allowed, bool* out_back_mod_held)
                 XInputState pad{};
                 if (xinput_fn(slot, &pad) != 0u)
                     continue;
+                any_pad_connected = true;
                 combined_buttons |= pad.Gamepad.wButtons;
                 if (pad.Gamepad.bRightTrigger > kTriggerDeadzone) {
                     const float v = static_cast<float>(pad.Gamepad.bRightTrigger - kTriggerDeadzone) /
@@ -1950,13 +2817,20 @@ void poll_photo_env_scrub(void* cam, bool allowed, bool* out_back_mod_held)
 
         const bool back_clean = ((combined_buttons & kPadBack) != 0u) &&
                                 ((combined_buttons & (kPadStart | kPadLeftShoulder | kPadRightShoulder)) == 0u);
+        back_clean_pad = back_clean;
+        if (!g_hud_input_seen.load(std::memory_order_relaxed)) {
+            g_hud_last_kb.store(!any_pad_connected, std::memory_order_relaxed);
+        }
         if (out_back_mod_held)
             *out_back_mod_held = back_clean;
 
         if (back_clean) {
+            g_hud_input_seen.store(true, std::memory_order_relaxed);
+            g_hud_last_kb.store(false, std::memory_order_relaxed);
             const int time_dir = (rt_max > 0.0f ? 1 : 0) - (lt_max > 0.0f ? 1 : 0);
             const float time_mag = (time_dir > 0) ? rt_max : ((time_dir < 0) ? lt_max : 0.0f);
             if (time_dir != 0) {
+                g_hud_last_kb.store(false, std::memory_order_relaxed);
                 g_pad_toggle_state.armed        = false;
                 g_pad_toggle_state.contaminated = true;
                 if (time_dir != g_env_input.pad_time_dir) {
@@ -1979,6 +2853,7 @@ void poll_photo_env_scrub(void* cam, bool allowed, bool* out_back_mod_held)
 
             const int wx_dir = (lx_best > 0.55f) ? 1 : ((lx_best < -0.55f) ? -1 : 0);
             if (wx_dir != 0) {
+                g_hud_last_kb.store(false, std::memory_order_relaxed);
                 g_pad_toggle_state.armed        = false;
                 g_pad_toggle_state.contaminated = true;
                 if (wx_dir != g_env_input.pad_weather_dir) {
@@ -1998,6 +2873,7 @@ void poll_photo_env_scrub(void* cam, bool allowed, bool* out_back_mod_held)
             }
 
             if (ly_best < -0.55f && std::fabs(lx_best) <= 0.55f) {
+                g_hud_last_kb.store(false, std::memory_order_relaxed);
                 g_pad_toggle_state.armed        = false;
                 g_pad_toggle_state.contaminated = true;
                 if (!g_env_input.pad_reset_fired) {
@@ -2042,6 +2918,8 @@ void poll_photo_env_scrub(void* cam, bool allowed, bool* out_back_mod_held)
 
         const int kb_time_dir = (dot_down ? 1 : 0) - (comma_down ? 1 : 0);
         if (kb_time_dir != 0) {
+            g_hud_input_seen.store(true, std::memory_order_relaxed);
+            g_hud_last_kb.store(true, std::memory_order_relaxed);
             if (kb_time_dir != g_env_input.kb_time_dir) {
                 const double step = shift_down ? 60.0 : step_minutes;
                 apply_env_time_delta(cam, static_cast<double>(kb_time_dir) * step, true);
@@ -2063,6 +2941,8 @@ void poll_photo_env_scrub(void* cam, bool allowed, bool* out_back_mod_held)
 
         const int kb_wx_dir = (plus_down ? 1 : 0) - (minus_down ? 1 : 0);
         if (kb_wx_dir != 0) {
+            g_hud_input_seen.store(true, std::memory_order_relaxed);
+            g_hud_last_kb.store(true, std::memory_order_relaxed);
             if (kb_wx_dir != g_env_input.kb_weather_dir) {
                 apply_env_weather_step(cam, kb_wx_dir);
                 g_env_input.kb_weather_dir        = kb_wx_dir;
@@ -2080,6 +2960,8 @@ void poll_photo_env_scrub(void* cam, bool allowed, bool* out_back_mod_held)
         }
 
         if (slash_down && !g_env_input.kb_reset_was_down) {
+            g_hud_input_seen.store(true, std::memory_order_relaxed);
+            g_hud_last_kb.store(true, std::memory_order_relaxed);
             (void)restore_env_snapshot_if_dirty("user_reset_kb");
         }
         g_env_input.kb_reset_was_down = slash_down;
@@ -2090,6 +2972,24 @@ void poll_photo_env_scrub(void* cam, bool allowed, bool* out_back_mod_held)
         g_env_input.kb_weather_repeat_sec = 0.0f;
         g_env_input.kb_reset_was_down     = false;
     }
+
+    // 3. Mirror GTA VI Photo Studio's native Hide HUD toggle (F on keyboard, clean Y on controller)
+    //    so hiding Photo Studio's HUD hides our top-right pill in lockstep for clean photos
+    //    without conflicting with LB+RB+Y screenshot chords or polling forbidden keys (VK_CONTROL).
+    const bool kb_f_clean =
+        is_game_foreground() &&
+        ((GetAsyncKeyState('F') & 0x8000) != 0) &&
+        ((GetAsyncKeyState(VK_MENU) & 0x8000) == 0);
+    const bool pad_y_clean =
+        any_pad_connected &&
+        ((combined_buttons & kHudPadY) != 0u) &&
+        ((combined_buttons & (kPadLeftShoulder | kPadRightShoulder | kPadBack | kPadStart)) == 0u);
+    const bool hide_key_down = kb_f_clean || pad_y_clean;
+    if (hide_key_down && !g_hud_hide_key_was_down) {
+        const bool next_hidden = !g_hud_user_hidden.load(std::memory_order_relaxed);
+        g_hud_user_hidden.store(next_hidden, std::memory_order_release);
+    }
+    g_hud_hide_key_was_down = hide_key_down;
 }
 
 // ---- Hook 1: camPhotoModeDirector::UpdateState (RVA 0x03223910) -------------------------------
@@ -2161,7 +3061,11 @@ void __fastcall detour_update_state(void* dir)
     // Photo Mode, UpdateState runs BEFORE CreateCameraSelect and BEFORE Update sets dir_state=1,
     // so dir_state is still 3 and active_cam is still nullptr on the exact frame we must unlock.
     if ((photo_flags & 0x20u) == 0 || (flags434 & 0x02u) == 0) {
+        g_photo_mode_active.store(false, std::memory_order_release);
+        g_gpu_precip_sim_frames.store(0, std::memory_order_release);
+        g_gpu_precip_last_qpc.store(0u, std::memory_order_relaxed);
         (void)restore_env_snapshot_if_dirty("photo_exit");
+        emit_photo_hud_state(false, false, false, false, false);
         reset_env_input_state();
         g_freecam_session.store(false, std::memory_order_release);
         g_session_is_gameplay.store(false, std::memory_order_release);
@@ -2177,13 +3081,19 @@ void __fastcall detour_update_state(void* dir)
 
     // Never override fixed-preview UI screens (screenHash == 0xA6D965B7); restore env & clear stale session (Trigger #2).
     if ((photo_flags & 0x10u) != 0) {
+        g_photo_mode_active.store(false, std::memory_order_release);
+        g_gpu_precip_sim_frames.store(0, std::memory_order_release);
+        g_gpu_precip_last_qpc.store(0u, std::memory_order_relaxed);
         (void)restore_env_snapshot_if_dirty("fixed_preview_ui");
+        emit_photo_hud_state(false, false, false, false, false);
         reset_env_input_state();
         g_freecam_session.store(false, std::memory_order_release);
         g_session_is_gameplay.store(false, std::memory_order_release);
         reset_freecam_state();
         return;
     }
+
+    g_photo_mode_active.store(true, std::memory_order_release);
 
     // Restore if active_cam dropped or swapped during reload/switch/cutscene transition (Trigger #5).
     if (g_env_dirty.load(std::memory_order_acquire)) {
@@ -2463,6 +3373,7 @@ void __fastcall detour_photo_cam_update(void* cam)
         !mode_wants_freecam) {
         if (!g_enabled.load(std::memory_order_relaxed)) {
             (void)restore_env_snapshot_if_dirty("disabled");
+            emit_photo_hud_state(false, false, false, false, false);
             reset_env_input_state();
         }
         bool was_our_cam = false;
@@ -2501,8 +3412,11 @@ void __fastcall detour_photo_cam_update(void* cam)
                 const bool light_editing_o = is_positioned_light_editing_active();
                 int32_t dir_ref2_o = 0;
                 const bool dir_locked_o    = is_dir_move_locked(d_orbit, dir_ref2_o);
-                poll_photo_env_scrub(cam, !alert_open_o && !light_editing_o && !dir_locked_o, &env_back_mod_held_o);
+                const bool locked_o        = alert_open_o || light_editing_o || dir_locked_o;
+                poll_photo_env_scrub(cam, !locked_o, &env_back_mod_held_o);
+                emit_photo_hud_state(true, false, is_gameplay, env_back_mod_held_o, locked_o);
             } else {
+                emit_photo_hud_state(false, false, false, false, false);
                 reset_env_input_state();
             }
             // Freeze Vanilla Orbit Cam pose while BACK is held for Time/Weather scrubbing
@@ -2674,8 +3588,10 @@ void __fastcall detour_photo_cam_update(void* cam)
     // Poll Photo-Mode-ONLY Time & Weather controls (while BACK is held with EnableEnvScrub=1,
     // suppress Free Cam gamepad move/look so RT/LT/LS don't budge the camera).
     bool env_back_mod_held = false;
-    const bool env_allowed = !camera_input_locked && is_photo_mode_active_now(d);
+    const bool photo_active_now = is_photo_mode_active_now(d);
+    const bool env_allowed = !camera_input_locked && photo_active_now;
     poll_photo_env_scrub(cam, env_allowed, &env_back_mod_held);
+    emit_photo_hud_state(photo_active_now, true, is_gameplay, env_back_mod_held, camera_input_locked);
 
     const bool fg = !camera_input_locked && is_game_foreground();
     const bool pad_ok = !camera_input_locked && !env_back_mod_held && is_gamepad_allowed();
@@ -2992,18 +3908,178 @@ void __fastcall detour_settings_on_activate(void* beh)
     }
 }
 
-// ---- Hook 4: CWeather::Update (RVA 0x00B0C990) ------------------------------------------------
-// 100% untouched pass-through when g_weather_refresh_frames <= 0 (all normal gameplay & idle
-// Photo Mode frames). When Photo Mode weather scrubbing or exit-restore requests a visual refresh
-// while paused, temporarily clears the 3 pause bytes checked at 0x00B0C996..0x00B0C9B7 and sets
-// weather-frozen [0x0AB461D0]=1 strictly around orig() so volumetric clouds, fog, rain, wetness,
-// and sky dome evaluate without advancing any weather cycle timer, then immediately restores the
-// exact 4 saved bytes before returning.
+// ---- Cross-thread refcounted Pause/DT bypass helpers for Hooks #4-#7 -------------------------
+// g_pause_bypass_mutex is NEVER held across orig(). Unified refcounting across all 3 pause bytes
+// (p0=0x0ABBE2E0, p1=0x07446278, p2=0x0ABBE2E1) plus dt0/dt1 (0x0ABBEF4C/0x0ABBEF54) eliminates
+// races between update/render threads and works identically whether Photo Mode was opened directly
+// from gameplay (p0=0, p1=0, p2=1) or via Pause Menu -> Photo Mode (p0/p1 also non-zero), while
+// staying 100% inert outside genuine Photo Mode (g_photo_mode_active && (photo_flags & 0x20)).
 
-void __fastcall detour_weather_update()
+constexpr float kPhotoPulseDt = 1.0f / 60.0f;
+
+bool enter_pause_bypass(uint64_t image_base, bool require_photo_mode) noexcept
+{
+    if (g_shutting_down.load(std::memory_order_acquire) ||
+        !g_env_globals_verified.load(std::memory_order_relaxed) ||
+        image_base == 0u) {
+        return false;
+    }
+    if (require_photo_mode) {
+        if (!g_enabled.load(std::memory_order_relaxed) ||
+            !g_photo_mode_active.load(std::memory_order_acquire)) {
+            return false;
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(g_pause_bypass_mutex);
+    if (require_photo_mode) {
+        uint8_t photo_flags = 0u;
+        if (!safe_read_pod(image_base + kRvaPhotoModeFlags, photo_flags) ||
+            (photo_flags & 0x20u) == 0u) {
+            return false;
+        }
+    }
+
+    if (g_pause_bypass_refs == 0u) {
+        uint8_t p0 = 0u;
+        uint8_t p1 = 0u;
+        uint8_t p2 = 0u;
+        if (!safe_read_pod(image_base + kRvaWeatherPauseByte0, p0) ||
+            !safe_read_pod(image_base + kRvaWeatherPauseByte1, p1) ||
+            !safe_read_pod(image_base + kRvaWeatherPauseByte2, p2)) {
+            return false;
+        }
+        if (require_photo_mode && p0 == 0u && p1 == 0u && p2 == 0u) {
+            return false;
+        }
+        g_p0_saved = p0;
+        g_p1_saved = p1;
+        g_p2_saved = p2;
+        const uint8_t zero = 0u;
+        if (p0 != 0u) (void)safe_write_pod(image_base + kRvaWeatherPauseByte0, zero);
+        if (p1 != 0u) (void)safe_write_pod(image_base + kRvaWeatherPauseByte1, zero);
+        if (p2 != 0u) (void)safe_write_pod(image_base + kRvaWeatherPauseByte2, zero);
+    }
+    ++g_pause_bypass_refs;
+    return true;
+}
+
+void leave_pause_bypass(uint64_t image_base) noexcept
+{
+    std::lock_guard<std::mutex> lock(g_pause_bypass_mutex);
+    if (g_pause_bypass_refs == 0u)
+        return;
+    --g_pause_bypass_refs;
+    if (g_pause_bypass_refs > 0u)
+        return;
+
+    const uint8_t s0 = g_p0_saved;
+    const uint8_t s1 = g_p1_saved;
+    const uint8_t s2 = g_p2_saved;
+    g_p0_saved = 0u;
+    g_p1_saved = 0u;
+    g_p2_saved = 0u;
+    if (image_base == 0u || (s0 == 0u && s1 == 0u && s2 == 0u))
+        return;
+
+    uint8_t cur_p0 = 0u;
+    uint8_t cur_p1 = 0u;
+    uint8_t cur_p2 = 0u;
+    uint8_t photo_flags = 0u;
+    const bool read_ok =
+        safe_read_pod(image_base + kRvaWeatherPauseByte0, cur_p0) &&
+        safe_read_pod(image_base + kRvaWeatherPauseByte1, cur_p1) &&
+        safe_read_pod(image_base + kRvaWeatherPauseByte2, cur_p2) &&
+        safe_read_pod(image_base + kRvaPhotoModeFlags, photo_flags);
+    if (!read_ok)
+        return;
+
+    if (s0 != 0u && cur_p0 == 0u) {
+        (void)safe_write_pod(image_base + kRvaWeatherPauseByte0, s0);
+    }
+    if (s1 != 0u && cur_p1 == 0u) {
+        (void)safe_write_pod(image_base + kRvaWeatherPauseByte1, s1);
+    }
+    // TOCTOU guard: only restore non-zero p2 if the game is still paused (Photo Mode bit 0x20
+    // or p0/p1 still set) AND p2 was not written non-zero by another engine subsystem meanwhile.
+    if (s2 != 0u && cur_p2 == 0u && ((photo_flags & 0x20u) != 0u || s0 != 0u || s1 != 0u || cur_p0 != 0u || cur_p1 != 0u)) {
+        (void)safe_write_pod(image_base + kRvaWeatherPauseByte2, s2);
+    }
+}
+
+bool enter_dt_bypass(uint64_t image_base) noexcept
+{
+    if (image_base == 0u)
+        return false;
+    std::lock_guard<std::mutex> lock(g_pause_bypass_mutex);
+    if (g_dt_bypass_refs == 0u) {
+        float dt0 = 0.0f;
+        float dt1 = 0.0f;
+        if (!safe_read_pod(image_base + kRvaWeatherDt0, dt0) ||
+            !safe_read_pod(image_base + kRvaWeatherDt1, dt1)) {
+            return false;
+        }
+        g_dt0_saved   = dt0;
+        g_dt1_saved   = dt1;
+        g_dt0_patched = (!std::isfinite(dt0) || dt0 < 1e-4f);
+        g_dt1_patched = (!std::isfinite(dt1) || dt1 < 1e-4f);
+        if (g_dt0_patched) {
+            (void)safe_write_pod(image_base + kRvaWeatherDt0, kPhotoPulseDt);
+        }
+        if (g_dt1_patched) {
+            (void)safe_write_pod(image_base + kRvaWeatherDt1, kPhotoPulseDt);
+        }
+    }
+    ++g_dt_bypass_refs;
+    return true;
+}
+
+void leave_dt_bypass(uint64_t image_base) noexcept
+{
+    std::lock_guard<std::mutex> lock(g_pause_bypass_mutex);
+    if (g_dt_bypass_refs == 0u)
+        return;
+    --g_dt_bypass_refs;
+    if (g_dt_bypass_refs > 0u)
+        return;
+
+    const bool p0 = g_dt0_patched;
+    const bool p1 = g_dt1_patched;
+    const float s0 = g_dt0_saved;
+    const float s1 = g_dt1_saved;
+    g_dt0_patched = false;
+    g_dt1_patched = false;
+    if (image_base == 0u)
+        return;
+
+    if (p0) {
+        float cur0 = 0.0f;
+        if (safe_read_pod(image_base + kRvaWeatherDt0, cur0) &&
+            std::fabs(cur0 - kPhotoPulseDt) < 1e-5f) {
+            (void)safe_write_pod(image_base + kRvaWeatherDt0, s0);
+        }
+    }
+    if (p1) {
+        float cur1 = 0.0f;
+        if (safe_read_pod(image_base + kRvaWeatherDt1, cur1) &&
+            std::fabs(cur1 - kPhotoPulseDt) < 1e-5f) {
+            (void)safe_write_pod(image_base + kRvaWeatherDt1, s1);
+        }
+    }
+}
+
+// ---- Hook 4: MasterWeatherTick (RVA 0x00B0BED0) -----------------------------------------------
+// 100% untouched pass-through when g_weather_refresh_frames <= 0 (all normal gameplay & idle
+// Photo Mode frames). When Photo Mode time/weather scrubbing or restore requests a visual
+// refresh while paused, temporarily clears the 3 pause bytes (refcounted), sets weather-frozen
+// [0x0AB461D0]=1, and pulses zeroed dt globals (0x0ABBEF4C/0x0ABBEF54 -> 1/60s) strictly
+// around orig() so volumetric clouds, fog, rain, wetness, lighting, and sky dome update
+// visually without advancing any weather cycle timer, then immediately restores saved values.
+
+void __fastcall detour_master_weather_tick()
 {
     ActiveHookScope hook_scope{};
-    const auto orig = std::atomic_ref<WeatherUpdateFn>(g_orig_weather_update).load(std::memory_order_acquire);
+    const auto orig = std::atomic_ref<MasterWeatherTickFn>(g_orig_master_weather_tick).load(std::memory_order_acquire);
     if (!orig)
         return;
 
@@ -3024,34 +4100,25 @@ void __fastcall detour_weather_update()
         return;
     }
 
-    uint8_t saved_p0     = 0u;
-    uint8_t saved_p1     = 0u;
-    uint8_t saved_p2     = 0u;
     uint8_t saved_frozen = 0u;
-    const bool read_ok =
-        safe_read_pod(image_base + kRvaWeatherPauseByte0, saved_p0) &&
-        safe_read_pod(image_base + kRvaWeatherPauseByte1, saved_p1) &&
-        safe_read_pod(image_base + kRvaWeatherPauseByte2, saved_p2) &&
-        safe_read_pod(image_base + kRvaWeatherFrozen,     saved_frozen);
-    if (!read_ok) {
+    if (!safe_read_pod(image_base + kRvaWeatherFrozen, saved_frozen) ||
+        !enter_pause_bypass(image_base, false)) {
         g_weather_refresh_frames.store(0, std::memory_order_release);
         orig();
         return;
     }
 
-    const uint8_t zero = 0u;
+    const bool dt_active = enter_dt_bypass(image_base);
     const uint8_t one  = 1u;
-    (void)safe_write_pod(image_base + kRvaWeatherPauseByte0, zero);
-    (void)safe_write_pod(image_base + kRvaWeatherPauseByte1, zero);
-    (void)safe_write_pod(image_base + kRvaWeatherPauseByte2, zero);
-    (void)safe_write_pod(image_base + kRvaWeatherFrozen,     one);
+    if (saved_frozen != one) (void)safe_write_pod(image_base + kRvaWeatherFrozen, one);
 
     orig();
 
-    (void)safe_write_pod(image_base + kRvaWeatherPauseByte0, saved_p0);
-    (void)safe_write_pod(image_base + kRvaWeatherPauseByte1, saved_p1);
-    (void)safe_write_pod(image_base + kRvaWeatherPauseByte2, saved_p2);
-    (void)safe_write_pod(image_base + kRvaWeatherFrozen,     saved_frozen);
+    if (saved_frozen != one) (void)safe_write_pod(image_base + kRvaWeatherFrozen, saved_frozen);
+    if (dt_active) {
+        leave_dt_bypass(image_base);
+    }
+    leave_pause_bypass(image_base);
 
     int32_t expected = g_weather_refresh_frames.load(std::memory_order_acquire);
     while (expected > 0 &&
@@ -3060,13 +4127,244 @@ void __fastcall detour_weather_update()
     }
 }
 
+// ---- Hooks 5-7: Photo Mode Live GPU Raindrop Rendering ----------------------------------------
+// 100% untouched pass-through in normal gameplay and regular Pause Menu. Strictly while genuine
+// Photo Mode is active (g_photo_mode_active && (photo_flags & 0x20) != 0):
+//   - GpuPrecipRender (0x011A8C00) clears pause bytes around CGpuPrecip_UpdateConsts / Sim / Draw
+//     AND supplies real render-frame dt whenever rain layers are active or a scrub pulse is running
+//     so 0x033A1470 spawns & simulates genuine falling raindrops around the Photo Mode camera
+//     (and keeps rain populated even as you fly the Free Cam across the scene!).
+//   - CPrecip_PrepareRender (0x0022F030) & CPrecip_Update (0x00E5F880) run unpaused when pulsed
+//     so scrubbing Sunny -> Rain creates the rain emitter, populates active layer count [0x09E6FDB0],
+//     and triggers GPU particle init [0x09E6FE58] without touching gameplay/save timers.
+
+float compute_photo_precip_wall_dt() noexcept
+{
+    LARGE_INTEGER now_qpc{};
+    QueryPerformanceCounter(&now_qpc);
+    const uint64_t now_u = static_cast<uint64_t>(now_qpc.QuadPart);
+    const uint64_t prev_u = g_gpu_precip_last_qpc.exchange(now_u, std::memory_order_relaxed);
+    if (g_qpc_inv_freq > 0.0 && prev_u > 0u && now_u > prev_u) {
+        const float wall_dt = static_cast<float>(static_cast<double>(now_u - prev_u) * g_qpc_inv_freq);
+        if (std::isfinite(wall_dt) && wall_dt > 0.0005f && wall_dt < 0.25f) {
+            return std::clamp(wall_dt, 1.0f / 120.0f, 1.0f / 30.0f);
+        }
+    }
+    return kPhotoPulseDt;
+}
+
+void __fastcall detour_gpu_precip_render(float dt)
+{
+    ActiveHookScope hook_scope{};
+    const auto orig = std::atomic_ref<GpuPrecipRenderFn>(g_orig_gpu_precip_render).load(std::memory_order_acquire);
+    if (!orig)
+        return;
+
+    const uint64_t image_base = g_image_base.load(std::memory_order_acquire);
+    if (!enter_pause_bypass(image_base, true)) {
+        orig(dt);
+        return;
+    }
+
+    int32_t active_layers = 0;
+    float   rain_rate     = 0.0f;
+    (void)safe_read_pod(image_base + kRvaPrecipActiveLayers, active_layers);
+    (void)safe_read_pod(image_base + kRvaPrecipRainRate, rain_rate);
+
+    const int32_t sim_frames = g_gpu_precip_sim_frames.load(std::memory_order_acquire);
+    const bool live_rain_active = (active_layers > 0 && std::isfinite(rain_rate) && rain_rate > 1e-4f);
+
+    float sim_dt = dt;
+    if ((!std::isfinite(sim_dt) || sim_dt < 1e-4f) && (sim_frames > 0 || live_rain_active)) {
+        sim_dt = compute_photo_precip_wall_dt();
+    } else if (!std::isfinite(sim_dt) || sim_dt < 1e-4f) {
+        g_gpu_precip_last_qpc.store(0u, std::memory_order_relaxed);
+    }
+
+    orig(sim_dt);
+    leave_pause_bypass(image_base);
+
+    if (sim_frames > 0) {
+        int32_t expected = sim_frames;
+        while (expected > 0 &&
+               !g_gpu_precip_sim_frames.compare_exchange_weak(
+                   expected, expected - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        }
+    }
+
+    int32_t log_cd = g_precip_log_countdown.load(std::memory_order_acquire);
+    if (log_cd > 0 &&
+        g_precip_log_countdown.compare_exchange_strong(
+            log_cd, log_cd - 1, std::memory_order_acq_rel, std::memory_order_acquire) &&
+        log_cd == 1) {
+        float   live_r0 = 0.0f;
+        float   tc_rain = 0.0f;
+        float   r_param = 0.0f;
+        float   ovr0    = 0.0f;
+        int32_t emitters = 0;
+        int32_t layers_after = 0;
+        float   rate_after = 0.0f;
+        uint8_t blk0 = 0u, blk1 = 0u;
+        uint8_t p0 = 0u, p1 = 0u, p2 = 0u;
+        uint64_t lm_ptr = 0u;
+        int32_t lm0 = -1;
+        (void)safe_read_pod(image_base + kRvaWeatherRain0, live_r0);
+        (void)safe_read_pod(image_base + kRvaTimecycleRain, tc_rain);
+        (void)safe_read_pod(image_base + kRvaWeatherRainParam, r_param);
+        (void)safe_read_pod(image_base + kRvaPrecipOverrideRain0, ovr0);
+        (void)safe_read_pod(image_base + kRvaPrecipEmitterCount, emitters);
+        (void)safe_read_pod(image_base + kRvaPrecipActiveLayers, layers_after);
+        (void)safe_read_pod(image_base + kRvaPrecipRainRate, rate_after);
+        (void)safe_read_pod(image_base + kRvaPrecipDisableFlag0, blk0);
+        (void)safe_read_pod(image_base + kRvaPrecipDisableFlag1, blk1);
+        (void)safe_read_pod(image_base + kRvaWeatherPauseByte0, p0);
+        (void)safe_read_pod(image_base + kRvaWeatherPauseByte1, p1);
+        (void)safe_read_pod(image_base + kRvaWeatherPauseByte2, p2);
+        if (safe_read_pod(image_base + kRvaPhotoLightMgrPtr, lm_ptr) && lm_ptr != 0u) {
+            (void)safe_read_pod(lm_ptr, lm0);
+        }
+        log_line(VISE_LOG_INFO, g_debug_log.load(std::memory_order_relaxed),
+                 "precip live state: r0=%.2f tcRain=%.2f rParam=%.2f ovr0=%.2f emitters=%d layers=%d rate=%.2f simDt=%.4f blk=(%u,%u) lm0=%d p=(%u,%u,%u)",
+                 static_cast<double>(live_r0), static_cast<double>(tc_rain),
+                 static_cast<double>(r_param), static_cast<double>(ovr0),
+                 emitters, layers_after,
+                 static_cast<double>(rate_after), static_cast<double>(sim_dt),
+                 static_cast<unsigned>(blk0), static_cast<unsigned>(blk1), lm0,
+                 static_cast<unsigned>(p0), static_cast<unsigned>(p1), static_cast<unsigned>(p2));
+    }
+}
+
+void __fastcall detour_precip_prepare_render()
+{
+    ActiveHookScope hook_scope{};
+    const auto orig = std::atomic_ref<PrecipPrepareRenderFn>(g_orig_precip_prepare).load(std::memory_order_acquire);
+    if (!orig)
+        return;
+
+    const uint64_t image_base = g_image_base.load(std::memory_order_acquire);
+    if (!enter_pause_bypass(image_base, true)) {
+        orig();
+        return;
+    }
+
+    orig();
+    leave_pause_bypass(image_base);
+}
+
+void __fastcall detour_precip_update()
+{
+    ActiveHookScope hook_scope{};
+    const auto orig = std::atomic_ref<PrecipUpdateFn>(g_orig_precip_update).load(std::memory_order_acquire);
+    if (!orig)
+        return;
+
+    const int32_t pulse_frames = g_precip_pulse_frames.load(std::memory_order_acquire);
+    const bool env_dirty = g_env_dirty.load(std::memory_order_acquire);
+    if (pulse_frames <= 0 && !env_dirty) {
+        orig();
+        return;
+    }
+
+    const uint64_t image_base = g_image_base.load(std::memory_order_acquire);
+    if (g_shutting_down.load(std::memory_order_acquire) ||
+        !g_enabled.load(std::memory_order_relaxed) ||
+        !g_photo_mode_active.load(std::memory_order_acquire) ||
+        !g_env_globals_verified.load(std::memory_order_relaxed) ||
+        image_base == 0u) {
+        orig();
+        return;
+    }
+
+    uint8_t photo_flags = 0u;
+    if (!safe_read_pod(image_base + kRvaPhotoModeFlags, photo_flags) ||
+        (photo_flags & 0x20u) == 0u) {
+        orig();
+        return;
+    }
+
+    // Binary-verified (CPrecip_Update 0x00E5F8C2/0x00E5F923/0x00E5FAEB + Photo-Mode freeze
+    // helper 0x0336E6D0/0x0336E760): while Photo Studio is active (*g_PhotoStudioLightingMgr == 2),
+    // CPrecip_Update intentionally bypasses CWeather rain [0x0AB4A03C]/[0x0AB4A040] and reads
+    // ONLY the Photo-Mode snapshot override [0x09E6FFD0]/[0x09E6FFD4]. Temporarily feed the
+    // freshly evaluated live CWeather rain into [0x09E6FFD0..4] strictly around orig() — without
+    // mutating *g_PhotoStudioLightingMgr (zero render-thread race) and restoring exact original
+    // snapshot bytes right after orig() so vanilla's 0x0336E760 exit restore remains untouched.
+    float saved_ovr0 = 0.0f;
+    float saved_ovr1 = 0.0f;
+    const bool have_ovr =
+        safe_read_pod(image_base + kRvaPrecipOverrideRain0, saved_ovr0) &&
+        safe_read_pod(image_base + kRvaPrecipOverrideRain1, saved_ovr1);
+
+    bool patched_ovr = false;
+    if (have_ovr) {
+        float live_r0 = 0.0f, live_r1 = 0.0f, live_r2 = 0.0f, live_r3 = 0.0f;
+        float sup0 = 0.0f, sup1 = 0.0f;
+        (void)safe_read_pod(image_base + kRvaWeatherRain0,      live_r0);
+        (void)safe_read_pod(image_base + kRvaTimecycleRain,     live_r1);
+        (void)safe_read_pod(image_base + kRvaWeatherRainExtra0, live_r2);
+        (void)safe_read_pod(image_base + kRvaWeatherRainExtra1, live_r3);
+        (void)safe_read_pod(image_base + kRvaWeatherRainSup0,   sup0);
+        (void)safe_read_pod(image_base + kRvaWeatherRainSup1,   sup1);
+
+        float target_r0 = 0.0f;
+        float target_r1 = 0.0f;
+        if (!(std::isfinite(sup0) && sup0 > 0.0f) && !(std::isfinite(sup1) && sup1 > 0.0f)) {
+            const float c0 = (std::isfinite(live_r0) && live_r0 > 0.0f) ? live_r0 : 0.0f;
+            const float c1 = (std::isfinite(live_r1) && live_r1 > 0.0f) ? live_r1 : 0.0f;
+            const float c2 = (std::isfinite(live_r2) && live_r2 > 0.0f) ? live_r2 : 0.0f;
+            const float c3 = (std::isfinite(live_r3) && live_r3 > 0.0f) ? live_r3 : 0.0f;
+            target_r0 = std::max(c0, c2);
+            target_r1 = std::max(c1, c3);
+            if (target_r0 <= 1e-4f && target_r1 > 1e-4f) {
+                target_r0 = target_r1;
+            }
+        }
+        (void)safe_write_pod(image_base + kRvaPrecipOverrideRain0, target_r0);
+        (void)safe_write_pod(image_base + kRvaPrecipOverrideRain1, target_r1);
+        patched_ovr = true;
+    }
+
+    bool pause_active = false;
+    bool dt_active = false;
+    if (pulse_frames > 0) {
+        pause_active = enter_pause_bypass(image_base, true);
+        if (pause_active) {
+            dt_active = enter_dt_bypass(image_base);
+        }
+    }
+
+    orig();
+
+    if (dt_active) {
+        leave_dt_bypass(image_base);
+    }
+    if (pause_active) {
+        leave_pause_bypass(image_base);
+    }
+    if (patched_ovr) {
+        (void)safe_write_pod(image_base + kRvaPrecipOverrideRain0, saved_ovr0);
+        (void)safe_write_pod(image_base + kRvaPrecipOverrideRain1, saved_ovr1);
+    }
+
+    if (pulse_frames > 0) {
+        int32_t expected = g_precip_pulse_frames.load(std::memory_order_acquire);
+        while (expected > 0 &&
+               !g_precip_pulse_frames.compare_exchange_weak(
+                   expected, expected - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        }
+    }
+}
+
 // Script-tick safety fallback: guarantees any dirty Photo Mode Time/Weather snapshot is
-// restored immediately if Photo Mode terminates via save reload, death, or cutscene abort
-// without another camPhotoModeDirector::UpdateState tick. Zero cost when g_env_dirty == false.
+// restored immediately and any active HUD pill is dismissed immediately if Photo Mode
+// terminates via save reload, death, or cutscene abort without another UpdateState tick.
 void VISE_CALL on_script_tick(void*, double)
 {
-    if (g_shutting_down.load(std::memory_order_acquire) ||
-        !g_env_dirty.load(std::memory_order_acquire)) {
+    if (g_shutting_down.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (!g_env_dirty.load(std::memory_order_acquire) &&
+        !g_hud_last_active.load(std::memory_order_acquire)) {
         return;
     }
     ActiveTickScope tick_scope{};
@@ -3076,6 +4374,7 @@ void VISE_CALL on_script_tick(void*, double)
     const auto* dir = static_cast<const uint8_t*>(get_live_photo_dir());
     if (!is_photo_mode_active_now(dir)) {
         (void)restore_env_snapshot_if_dirty("script_tick_exit");
+        emit_photo_hud_state(false, false, false, false, false);
         reset_env_input_state();
     }
 }
@@ -3105,8 +4404,14 @@ bool unregister_hook_with_retry(const char* label, vise_handle_t& handle)
 
 bool rollback_registrations()
 {
+    emit_photo_hud_state(false, false, false, false, false);
     g_shutting_down.store(true, std::memory_order_release);
+    g_photo_mode_active.store(false, std::memory_order_release);
     g_weather_refresh_frames.store(0, std::memory_order_release);
+    g_precip_pulse_frames.store(0, std::memory_order_release);
+    g_gpu_precip_sim_frames.store(0, std::memory_order_release);
+    g_precip_log_countdown.store(0, std::memory_order_release);
+    g_gpu_precip_last_qpc.store(0u, std::memory_order_relaxed);
 
     if (vise_handle_valid(g_tick_handle) && g_host) {
         const auto st = g_host.unregister_tick(g_tick_handle);
@@ -3116,7 +4421,10 @@ bool rollback_registrations()
     }
 
     bool all_unregistered = true;
-    all_unregistered &= unregister_hook_with_retry("CWeather::Update",                         g_hook_weather_update);
+    all_unregistered &= unregister_hook_with_retry("CPrecip_Update",                           g_hook_precip_update);
+    all_unregistered &= unregister_hook_with_retry("CPrecip_PrepareRender",                    g_hook_precip_prepare);
+    all_unregistered &= unregister_hook_with_retry("GpuPrecipRender",                          g_hook_gpu_precip_render);
+    all_unregistered &= unregister_hook_with_retry("MasterWeatherTick",                        g_hook_master_weather_tick);
     all_unregistered &= unregister_hook_with_retry("camPhotoModeSettingsBehavior::OnActivate", g_hook_settings_activate);
     all_unregistered &= unregister_hook_with_retry("PhotoCam_0x12FB39D9::Update",              g_hook_photo_cam_update);
     all_unregistered &= unregister_hook_with_retry("camPhotoModeDirector::UpdateState",        g_hook_update_state);
@@ -3133,6 +4441,7 @@ bool rollback_registrations()
     // Guaranteed fail-safe restore Trigger #6: restore snapshotted Time & Weather AFTER
     // quiescing all hooks/ticks (eliminates concurrent hook races) and BEFORE zeroing globals.
     (void)restore_env_snapshot_if_dirty("shutdown");
+    stop_hud_thread();
 
     g_freecam_session.store(false, std::memory_order_release);
     g_session_is_gameplay.store(false, std::memory_order_release);
@@ -3146,16 +4455,40 @@ bool rollback_registrations()
     // Per vise.h:332, preserve g_orig_* trampolines whenever ANY hook failed to unregister so
     // still-attached detours always forward safely to vanilla instead of dropping camera updates.
     if (all_unregistered && drained) {
-        std::atomic_ref<WeatherUpdateFn>(g_orig_weather_update).store(nullptr, std::memory_order_release);
+        std::atomic_ref<PrecipUpdateFn>(g_orig_precip_update).store(nullptr, std::memory_order_release);
+        std::atomic_ref<PrecipPrepareRenderFn>(g_orig_precip_prepare).store(nullptr, std::memory_order_release);
+        std::atomic_ref<GpuPrecipRenderFn>(g_orig_gpu_precip_render).store(nullptr, std::memory_order_release);
+        std::atomic_ref<MasterWeatherTickFn>(g_orig_master_weather_tick).store(nullptr, std::memory_order_release);
         std::atomic_ref<SettingsOnActivateFn>(g_orig_settings_activate).store(nullptr, std::memory_order_release);
         std::atomic_ref<PhotoCamUpdateFn>(g_orig_photo_cam_update).store(nullptr, std::memory_order_release);
         std::atomic_ref<UpdateStateFn>(g_orig_update_state).store(nullptr, std::memory_order_release);
         std::atomic_ref<XInputGetStateFn>(g_xinput_get_state).store(nullptr, std::memory_order_release);
         g_xinput_resolve_tried.store(false, std::memory_order_release);
         g_env_globals_verified.store(false, std::memory_order_release);
-        g_weather_preset_count   = 0u;
-        g_weather_table_cached   = 0u;
-        g_weather_count_cached   = 0u;
+        {
+            std::lock_guard<std::mutex> lock(g_hud_emit_mutex);
+            g_last_hud_payload.clear();
+            g_last_hud_emit_ms = 0u;
+            g_hud_last_active.store(false, std::memory_order_release);
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_pause_bypass_mutex);
+            g_pause_bypass_refs = 0u;
+            g_p0_saved          = 0u;
+            g_p1_saved          = 0u;
+            g_p2_saved          = 0u;
+            g_dt_bypass_refs    = 0u;
+            g_dt0_saved         = 0.0f;
+            g_dt1_saved         = 0.0f;
+            g_dt0_patched       = false;
+            g_dt1_patched       = false;
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_env_mutex);
+            g_weather_preset_count = 0u;
+            g_weather_table_cached = 0u;
+            g_weather_count_cached = 0u;
+        }
         g_unlocked_this_entry    = false;
         g_logged_cam_this_entry  = false;
         g_logged_disabled_notice = false;
@@ -3229,7 +4562,11 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         verify_signature("camPhotoModeDirector::EnsureCamera", kRvaEnsureCamera, kSigEnsureCamera) &&
         verify_signature("PhotoCam_0x12FB39D9::Update", kRvaPhotoCamUpdate, kSigPhotoCamUpdate) &&
         verify_signature("camPhotoModeSettingsBehavior::OnActivate", kRvaSettingsOnActivate, kSigSettingsOnActivate) &&
+        verify_signature("MasterWeatherTick", kRvaMasterWeatherTick, kSigMasterWeatherTick) &&
         verify_signature("CWeather::Update", kRvaWeatherUpdate, kSigWeatherUpdate) &&
+        verify_signature("GpuPrecipRender", kRvaGpuPrecipRender, kSigGpuPrecipRender) &&
+        verify_signature("CPrecip_PrepareRender", kRvaPrecipPrepareRender, kSigPrecipPrepareRender) &&
+        verify_signature("CPrecip_Update", kRvaPrecipUpdate, kSigPrecipUpdate) &&
         verify_signature("GetPhotoModeDirector", kRvaGetPhotoModeDirector, kSigGetPhotoModeDirector) &&
         verify_signature("GetActiveDirector", kRvaGetActiveDirector, kSigGetActiveDirector) &&
         verify_signature("IsPhotoPauseActive", kRvaIsPhotoPauseActive, kSigIsPhotoPauseActive);
@@ -3248,7 +4585,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         log_line(VISE_LOG_WARN, true, "Photo Studio Lightbox editing global signature mismatch — light-edit lock disabled");
     }
 
-    // Verify Clock, Weather, and Pause global RVAs (init-only VirtualQuery).
+    // Verify Clock, Weather, dt, and Pause global RVAs (init-only VirtualQuery).
     const bool env_globals_ok =
         is_readable_range(img.base_address + kRvaClockHour, 4u * sizeof(int32_t)) &&
         is_readable_range(img.base_address + kRvaWeatherCount, sizeof(uint32_t)) &&
@@ -3256,7 +4593,17 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         is_readable_range(img.base_address + kRvaWeatherPrevIdx, (kRvaWeatherFrozen - kRvaWeatherPrevIdx) + 1u) &&
         is_readable_range(img.base_address + kRvaWeatherForceIdx, sizeof(int32_t)) &&
         is_readable_range(img.base_address + kRvaWeatherPauseByte0, 2u) &&
-        is_readable_range(img.base_address + kRvaWeatherPauseByte1, 1u);
+        is_readable_range(img.base_address + kRvaWeatherPauseByte1, 1u) &&
+        is_readable_range(img.base_address + kRvaWeatherDt0, sizeof(float)) &&
+        is_readable_range(img.base_address + kRvaWeatherDt1, sizeof(float)) &&
+        is_readable_range(img.base_address + kRvaPrecipRainRate, sizeof(float)) &&
+        is_readable_range(img.base_address + kRvaPrecipActiveLayers, sizeof(int32_t)) &&
+        is_readable_range(img.base_address + kRvaPrecipEmitterCount, sizeof(int32_t)) &&
+        is_readable_range(img.base_address + kRvaPrecipOverrideRain0, 2u * sizeof(float)) &&
+        is_readable_range(img.base_address + kRvaPrecipDisableFlag0, 2u) &&
+        is_readable_range(img.base_address + kRvaWeatherRainSup0, 2u * sizeof(float)) &&
+        is_readable_range(img.base_address + kRvaWeatherRainParam, sizeof(float)) &&
+        is_readable_range(img.base_address + kRvaWeatherRain0, 4u * sizeof(float));
     g_env_globals_verified.store(env_globals_ok, std::memory_order_release);
     if (!env_globals_ok) {
         log_line(VISE_LOG_WARN, true, "Photo Mode Time/Weather global RVAs unreadable — env scrubbing disabled");
@@ -3285,7 +4632,10 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         install("camPhotoModeDirector::UpdateState", kRvaUpdateState, &detour_update_state, &g_orig_update_state, &g_hook_update_state, kSigUpdateState) &&
         install("PhotoCam_0x12FB39D9::Update", kRvaPhotoCamUpdate, &detour_photo_cam_update, &g_orig_photo_cam_update, &g_hook_photo_cam_update, kSigPhotoCamUpdate) &&
         install("camPhotoModeSettingsBehavior::OnActivate", kRvaSettingsOnActivate, &detour_settings_on_activate, &g_orig_settings_activate, &g_hook_settings_activate, kSigSettingsOnActivate) &&
-        install("CWeather::Update", kRvaWeatherUpdate, &detour_weather_update, &g_orig_weather_update, &g_hook_weather_update, kSigWeatherUpdate);
+        install("MasterWeatherTick", kRvaMasterWeatherTick, &detour_master_weather_tick, &g_orig_master_weather_tick, &g_hook_master_weather_tick, kSigMasterWeatherTick) &&
+        install("GpuPrecipRender", kRvaGpuPrecipRender, &detour_gpu_precip_render, &g_orig_gpu_precip_render, &g_hook_gpu_precip_render, kSigGpuPrecipRender) &&
+        install("CPrecip_PrepareRender", kRvaPrecipPrepareRender, &detour_precip_prepare_render, &g_orig_precip_prepare, &g_hook_precip_prepare, kSigPrecipPrepareRender) &&
+        install("CPrecip_Update", kRvaPrecipUpdate, &detour_precip_update, &g_orig_precip_update, &g_hook_precip_update, kSigPrecipUpdate);
 
     if (!ok) {
         rollback_registrations();
@@ -3302,14 +4652,18 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     }
 
     log_line(VISE_LOG_INFO, true,
-             "hooked 4/4 photo mode hooks (UpdateState=0x%08llX #%u, PhotoCamUpdate=0x%08llX #%u, SettingsOnActivate=0x%08llX #%u, WeatherUpdate=0x%08llX #%u, tick=%u, lightEditGate=%s, envScrub=%s, base=0x%llX, zero DX12 hooks)",
+             "hooked 7/7 photo mode hooks (UpdateState=0x%08llX #%u, PhotoCamUpdate=0x%08llX #%u, SettingsOnActivate=0x%08llX #%u, MasterWeatherTick=0x%08llX #%u, GpuPrecipRender=0x%08llX #%u, PrecipPrepare=0x%08llX #%u, PrecipUpdate=0x%08llX #%u, tick=%u, lightEditGate=%s, envScrub=%s, hudHints=%d, base=0x%llX, zero DX12 hooks)",
              kRvaUpdateState, g_hook_update_state.id,
              kRvaPhotoCamUpdate, g_hook_photo_cam_update.id,
              kRvaSettingsOnActivate, g_hook_settings_activate.id,
-             kRvaWeatherUpdate, g_hook_weather_update.id,
+             kRvaMasterWeatherTick, g_hook_master_weather_tick.id,
+             kRvaGpuPrecipRender, g_hook_gpu_precip_render.id,
+             kRvaPrecipPrepareRender, g_hook_precip_prepare.id,
+             kRvaPrecipUpdate, g_hook_precip_update.id,
              tick_registered ? static_cast<unsigned>(g_tick_handle.id) : 0u,
              light_mgr_ok ? "ready" : "off",
              (env_globals_ok && g_enable_env_scrub.load(std::memory_order_relaxed)) ? "ready" : "off",
+             g_show_hud_hints.load(std::memory_order_relaxed) ? 1 : 0,
              img.base_address);
     return VISE_OK;
 }
@@ -3322,17 +4676,21 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
     const bool had_hooks = vise_handle_valid(g_hook_update_state) ||
                            vise_handle_valid(g_hook_photo_cam_update) ||
                            vise_handle_valid(g_hook_settings_activate) ||
-                           vise_handle_valid(g_hook_weather_update);
+                           vise_handle_valid(g_hook_master_weather_tick) ||
+                           vise_handle_valid(g_hook_gpu_precip_render) ||
+                           vise_handle_valid(g_hook_precip_prepare) ||
+                           vise_handle_valid(g_hook_precip_update);
 
     if (had_hooks) {
         log_line(VISE_LOG_INFO, true,
-                 "shutdown: unregistering all 4 hooks (total_unlocks=%llu freecam_frames=%llu mode_toggles=%llu light_lock_frames=%llu env_scrubs=%llu env_restores=%llu)",
+                 "shutdown: unregistering all 7 hooks (total_unlocks=%llu freecam_frames=%llu mode_toggles=%llu light_lock_frames=%llu env_scrubs=%llu env_restores=%llu hud_paints=%llu)",
                  static_cast<unsigned long long>(g_unlock_count.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_freecam_frames.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_mode_toggles.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_light_lock_frames.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_env_scrub_count.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(g_env_restore_count.load(std::memory_order_relaxed)));
+                 static_cast<unsigned long long>(g_env_restore_count.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_hud_paint_count.load(std::memory_order_relaxed)));
     } else {
         log_line(VISE_LOG_INFO, true, "shutdown: inert (no active hooks)");
     }

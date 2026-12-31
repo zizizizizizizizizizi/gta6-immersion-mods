@@ -1,4 +1,4 @@
--- gym_showers.luau -- Working interactive gym & club showers for GTA VI (1.0.2.1) v3.5.1
+-- gym_showers.luau -- Working interactive gym & club showers for GTA VI (1.0.2.1) v3.6.0
 -- Runtime-only VISE Luau mod (no save-file writes, no new hotkeys — uses PromptHub).
 --
 -- Features (v3.4.0 — exact vanilla safehouse shower Focus restore & temporary Focus buff + strict calibrated stalls):
@@ -63,6 +63,9 @@ local NOZZLE_ABOVE_FLOOR_M = 2.065 -- visually verified dead-center on chrome ra
 local VALVE_OUT_FROM_WALL_M = 0.08
 local NOZZLE_OUT_FROM_WALL_M = 0.345 -- visually verified dead-center on rain-shower disc from bare upper tiled wall
 local STAND_OUT_FROM_WALL_M = 0.56 -- directly under the 15-deg tilted downward water cone
+local BEACH_POLE_ARM_OUT_M = 0.45 -- verified prop_am_beach_shower_01a bbox max_y=0.579 (arm extends along local +Y)
+local BEACH_POLE_HEAD_ABOVE_FLOOR_M = 2.05 -- verified prop_am_beach_shower_01a bbox max_z=2.150
+local BEACH_POLE_STAND_OUT_M = 0.65 -- directly beneath outdoor beach pole nozzle spray cone
 local WALL_SNAP_PROBE_M = 1.80
 local WALL_SNAP_MIN_DIST_M = 0.20
 local WALL_SNAP_MAX_DIST_M = 1.70
@@ -162,26 +165,27 @@ type KnownShowerSpot = {
 
 local KNOWN_SHOWER_SPOTS: { KnownShowerSpot } = {
 	-- NB24_GYM_2_GFA_BESPOKE (0x86CE73241F87C368, room 0xB785CAC8, floor_z=6.286):
-	-- Visually verified square overhead rain-showerhead is on SOUTH plumbing wall (-Y, inward normal 0 deg = +Y), dead-centered on stall X!
-	{ id = "spot2_gym_locker_a", room_key = 0xB785CAC8, floor_z = 6.286, center_x = 1407.992, center_y = 1736.607, valve_x = 1407.992, valve_y = 1735.640, wall_nx = 0.0, wall_ny = 1.0, wall_hdg_deg = 0.0, lat_offset = 0.0, head_out = 0.36, head_above_floor = 2.15 },
-	{ id = "spot3_gym_locker_b", room_key = 0xB785CAC8, floor_z = 6.286, center_x = 1406.637, center_y = 1736.607, valve_x = 1406.637, valve_y = 1735.640, wall_nx = 0.0, wall_ny = 1.0, wall_hdg_deg = 0.0, lat_offset = 0.0, head_out = 0.36, head_above_floor = 2.15 },
-	{ id = "spot2_gym_locker_c_east", room_key = 0xB785CAC8, floor_z = 6.286, center_x = 1409.100, center_y = 1736.685, valve_x = 1409.850, valve_y = 1736.685, wall_nx = -1.0, wall_ny = 0.0, wall_hdg_deg = 90.0, lat_offset = 0.0, head_out = 0.34, head_above_floor = 2.15 },
+	-- Visually verified square overhead rain-showerhead is on SOUTH plumbing wall (-Y, inward normal 0 deg = +Y), dead-centered on stall X.
+	-- (Removed bogus spot2_gym_locker_c_east — visually verified towel cubby/shelf, not a shower stall.)
+	{ id = "spot2_gym_locker_a", room_key = 0xB785CAC8, floor_z = 6.286, center_x = 1407.992, center_y = 1736.607, valve_x = 1407.992, valve_y = 1735.640, wall_nx = 0.0, wall_ny = 1.0, wall_hdg_deg = 0.0, lat_offset = 0.0, snap_bare_lat = 0.0, head_out = 0.36, head_above_floor = 2.15 },
+	{ id = "spot3_gym_locker_b", room_key = 0xB785CAC8, floor_z = 6.286, center_x = 1406.637, center_y = 1736.607, valve_x = 1406.637, valve_y = 1735.640, wall_nx = 0.0, wall_ny = 1.0, wall_hdg_deg = 0.0, lat_offset = 0.0, snap_bare_lat = 0.0, head_out = 0.36, head_above_floor = 2.15 },
 	-- NB05_APT_1_F1A_BESPOKE (0x6AFC58C7F2B8C16C, rooms 0xF5498857 & 0x0393A4EB, floor_z=22.060):
-	-- Visually verified chrome showerhead sits on opposite tiled wall (+0.766, -0.643; inward normal 50 deg = (-0.766, +0.643)), shifted -0.55m left of ceiling light.
-	{ id = "spot6_venue_shower_a", room_key = 0xF5498857, floor_z = 22.060, center_x = 1485.217, center_y = 2643.170, valve_x = 1486.095, valve_y = 2643.151, wall_nx = -0.766, wall_ny = 0.643, wall_hdg_deg = 50.0, lat_offset = -0.55, snap_bare_lat = 0.0, head_out = 0.28, head_above_floor = 1.92 },
-	{ id = "spot7_venue_shower_b", room_key = 0x0393A4EB, floor_z = 22.060, center_x = 1488.899, center_y = 2640.081, valve_x = 1489.777, valve_y = 2640.062, wall_nx = -0.766, wall_ny = 0.643, wall_hdg_deg = 50.0, lat_offset = -0.55, snap_bare_lat = 0.0, head_out = 0.28, head_above_floor = 1.92 },
+	-- Visually verified chrome showerhead sits on opposite tiled wall (+0.766, -0.643; inward normal 50 deg = (-0.766, +0.643)), shifted -0.63m left, out=0.25m, z=+1.88m.
+	{ id = "spot6_venue_shower_a", room_key = 0xF5498857, floor_z = 22.060, center_x = 1485.217, center_y = 2643.170, valve_x = 1486.095, valve_y = 2643.151, wall_nx = -0.766, wall_ny = 0.643, wall_hdg_deg = 50.0, lat_offset = -0.63, snap_bare_lat = 0.0, head_out = 0.25, head_above_floor = 1.88 },
+	{ id = "spot7_venue_shower_b", room_key = 0x0393A4EB, floor_z = 22.060, center_x = 1488.899, center_y = 2640.081, valve_x = 1489.777, valve_y = 2640.062, wall_nx = -0.766, wall_ny = 0.643, wall_hdg_deg = 50.0, lat_offset = -0.63, snap_bare_lat = 0.0, head_out = 0.25, head_above_floor = 1.88 },
 	-- NM09_GYM_1_GFA (0xB4F9D1D9D4238915, room 0x10BC07D0, floor_z=2.191):
 	-- Laser + front/side close-up verified: bare upper tiled wall is 1.008m along 340 deg (+0.342,+0.940);
 	-- chrome rain-shower disc centers sit at lat=+0.065m (Stall A) and +0.165m (Stall B) along tangent (+0.940,-0.342),
 	-- out=0.345m from bare upper wall, z=floor_z+2.065m (snap_bare_lat=-0.25m avoids the chrome riser rail collision box!).
 	{ id = "spot10_spa_shower_a", room_key = 0x10BC07D0, floor_z = 2.191, center_x = -357.953, center_y = 1500.898, valve_x = -357.574, valve_y = 1501.748, wall_nx = -0.342, wall_ny = -0.940, wall_hdg_deg = 160.0, lat_offset = 0.065, snap_bare_lat = -0.25, head_out = 0.345, head_above_floor = 2.065 },
 	{ id = "spot11_spa_shower_b", room_key = 0x10BC07D0, floor_z = 2.191, center_x = -356.732, center_y = 1500.453, valve_x = -356.259, valve_y = 1501.269, wall_nx = -0.342, wall_ny = -0.940, wall_hdg_deg = 160.0, lat_offset = 0.165, snap_bare_lat = -0.25, head_out = 0.345, head_above_floor = 2.065 },
-	-- DN32C_GYM_1_GFA (0xE1EF4992A98DF4BB, rooms 0x9F506139 Jason & 0x91E0C65A Lucia, floor_z=1.971): visually verified showerhead +0.58m right on green-tile wall, z=+1.93m
+	-- DN32C_GYM_1_GFA (0xE1EF4992A98DF4BB, rooms 0x9F506139 Jason & 0x91E0C65A Lucia, floor_z=1.971):
+	-- Stall B uses snap_bare_lat=0.25 to clear chrome showerhead prop 0xC00C23037D92F775 (which hit at d=0.185, nz=+0.44 causing snap=false).
 	{ id = "spot12_club_shower_a", room_key = 0x9F506139, floor_z = 1.971, center_x = -845.160, center_y = -558.096, valve_x = -845.890, valve_y = -558.893, wall_nx = 0.174, wall_ny = 0.985, wall_hdg_deg = 350.0, lat_offset = 0.58, snap_bare_lat = 0.0, head_out = 0.28, head_above_floor = 1.93 },
-	{ id = "spot13_club_shower_b", room_key = 0x91E0C65A, floor_z = 1.971, center_x = -844.541, center_y = -550.772, valve_x = -844.420, valve_y = -550.150, wall_nx = -0.174, wall_ny = -0.985, wall_hdg_deg = 170.0, lat_offset = 0.0, head_out = 0.28, head_above_floor = 1.93 },
-	-- DS09_APT_1_F1A_BESPOKE (0xD2D03D3546702A73, rooms 0xA79140CB & 0xE8B17F65, floor_z=35.505): visually verified showerhead -0.65m left on beige-tile wall, z=+1.90m
-	{ id = "spot14_penthouse_bath_a", room_key = 0xA79140CB, floor_z = 35.505, center_x = -1022.070, center_y = -972.190, valve_x = -1021.619, valve_y = -972.354, wall_nx = -0.940, wall_ny = 0.342, wall_hdg_deg = 70.0, lat_offset = 0.0, head_out = 0.28, head_above_floor = 1.90 },
-	{ id = "spot15_penthouse_shower", room_key = 0xE8B17F65, floor_z = 35.505, center_x = -1027.753, center_y = -977.535, valve_x = -1028.043, valve_y = -976.429, wall_nx = -0.342, wall_ny = -0.940, wall_hdg_deg = 160.0, lat_offset = -0.65, snap_bare_lat = 0.0, head_out = 0.28, head_above_floor = 1.90 },
+	{ id = "spot13_club_shower_b", room_key = 0x91E0C65A, floor_z = 1.971, center_x = -844.541, center_y = -550.772, valve_x = -844.474, valve_y = -550.390, wall_nx = -0.174, wall_ny = -0.985, wall_hdg_deg = 170.0, lat_offset = 0.04, snap_bare_lat = 0.25, head_out = 0.25, head_above_floor = 1.88 },
+	-- DS09_APT_1_F1A_BESPOKE (0xD2D03D3546702A73, rooms 0xA79140CB & 0xE8B17F65, floor_z=35.505): visually verified showerhead left of stall center on beige-tile wall, z=+1.88m
+	{ id = "spot14_penthouse_bath_a", room_key = 0xA79140CB, floor_z = 35.505, center_x = -1022.070, center_y = -972.190, valve_x = -1021.619, valve_y = -972.354, wall_nx = -0.940, wall_ny = 0.342, wall_hdg_deg = 70.0, lat_offset = -0.65, snap_bare_lat = 0.0, head_out = 0.25, head_above_floor = 1.88 },
+	{ id = "spot15_penthouse_shower", room_key = 0xE8B17F65, floor_z = 35.505, center_x = -1027.753, center_y = -977.535, valve_x = -1028.043, valve_y = -976.429, wall_nx = -0.342, wall_ny = -0.940, wall_hdg_deg = 160.0, lat_offset = -0.75, snap_bare_lat = 0.0, head_out = 0.25, head_above_floor = 1.88 },
 }
 
 local NULL_U64 = "0x0000000000000000"
@@ -216,6 +220,7 @@ local st_buf_ent = buffer.create(16)
 local elapsed_sec = 0.0
 local next_scan_sec = SCAN_INTERVAL_SEC
 local next_warn_sec = 0.0
+local last_snap_warn_sec: { [string]: number } = {}
 
 local active = false
 local active_valve_x = 0.0
@@ -1400,6 +1405,13 @@ local function scan_nearest_shower(ped: string, px: number, py: number, pz: numb
 						ped, spot.center_x, spot.center_y, spot.floor_z, spot.valve_x, spot.valve_y, spot.wall_nx, spot.wall_ny, spot.wall_hdg_deg, false,
 						spot.lat_offset, spot.snap_bare_lat, spot.head_out, spot.head_above_floor
 					)
+					if not snapped then
+						local prev_sw = last_snap_warn_sec[spot.id] or -1000.0
+						if (elapsed_sec - prev_sw) >= 30.0 then
+							last_snap_warn_sec[spot.id] = elapsed_sec
+							vise.log(LOG_PREFIX .. "WARN: " .. string.format("wall snap missed for %s (fallback valve=%.2f,%.2f)", spot.id, vx, vy))
+						end
+					end
 					local vd2 = math.sqrt((vx - px) * (vx - px) + (vy - py) * (vy - py))
 					if vd2 <= PROMPT_RANGE_M then
 						local cand: ShowerCandidate = {
@@ -1504,11 +1516,11 @@ local function scan_nearest_shower(ped: string, px: number, py: number, pz: numb
 											valve_x = vx,
 											valve_y = vy,
 											valve_z = vz,
-											head_x = vx,
-											head_y = vy,
-											head_z = floor_z + NOZZLE_ABOVE_FLOOR_M,
-											stand_x = vx + wnx * STAND_OUT_FROM_WALL_M,
-											stand_y = vy + wny * STAND_OUT_FROM_WALL_M,
+											head_x = vx + wnx * BEACH_POLE_ARM_OUT_M,
+											head_y = vy + wny * BEACH_POLE_ARM_OUT_M,
+											head_z = floor_z + BEACH_POLE_HEAD_ABOVE_FLOOR_M,
+											stand_x = vx + wnx * BEACH_POLE_STAND_OUT_M,
+											stand_y = vy + wny * BEACH_POLE_STAND_OUT_M,
 											floor_z = floor_z,
 											wall_nx = wnx,
 											wall_ny = wny,
@@ -1932,7 +1944,7 @@ local function tick(dt: number)
 	tick_prompt_hub(step_dt)
 end
 
-log_info("loaded v3.5.1 (vanilla Focus restore & temporary Focus buff + verified KNOWN_SHOWER_SPOTS across 5 interiors + beach shower pole only, zero locker prop guessing + downward radians PTFX + real S_APPLY_OUTFIT undress/re-dress + upright standing wash + FP/fade-safe)")
+log_info("loaded v3.6.0 (vanilla Focus restore & temporary Focus buff + verified KNOWN_SHOWER_SPOTS across 5 interiors + beach shower pole only, zero locker prop guessing + downward radians PTFX + real S_APPLY_OUTFIT undress/re-dress + upright standing wash + FP/fade-safe)")
 
 vise.on_tick(function(dt: number)
 	local ok, err = pcall(tick, dt)

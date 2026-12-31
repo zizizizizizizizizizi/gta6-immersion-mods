@@ -1,6 +1,6 @@
 {
   "schema": "gta6-mod-pack.v1",
-  "pack_version": "2026.12.30-r3",
+  "pack_version": "2026.12.31-r1",
   "target_game_build": "1.0.2.1",
   "requires": {
     "runner": "recompdev/tequila (v1.0.0+, tested on v1.0.0) or skuza-oss/vodka (v0.8.0+)",
@@ -169,7 +169,7 @@
       "id": "cutscene_photo_cam",
       "name": "Photo Mode Free Camera (All Gameplay & Cutscenes)",
       "type": "asi",
-      "version": "3.5.1",
+      "version": "3.6.3",
       "source": "src/cutscene_photo_cam/CutscenePhotoCam.cpp",
       "hotkeys": [
         "End",
@@ -178,22 +178,22 @@
         "Back + LS L/R (Weather)"
       ],
       "save_safe": true,
-      "summary": "Turns Photo Mode into a true zero-jump 60 m free camera everywhere (normal on-foot/in-vehicle gameplay AND story cutscenes, cinematics, and forced cameras) while preserving exact entry pose, upright roll, and FOV, with razor-sharp DLSS/Ray Reconstruction/FG motion clarity (clears engine camera-cut reset bits on moving frames), full Lighting/Lightbox move & rotate/aim support, Photo-Mode-ONLY Time & Weather scrubbing (Back+RT/LT, Back+LS L/R, Back+LS Down reset; keyboard , . - = /) with atomic script-thread exit/shutdown restore, VarIableWeather pause & real_garages day-change guard, AlertScreen pause guard, UI Roll baseline latching, brisk 2.4 m/s framing movement, live Free <-> Orbit toggle on Back/End outside cutscenes, working Reset Camera, Tequila Native support, System32 multi-slot XInput (0..3), and zero hot-path hitches.",
+      "summary": "Turns Photo Mode into a true zero-jump 60 m free camera everywhere (normal on-foot/in-vehicle gameplay AND story cutscenes, cinematics, and forced cameras) while preserving exact entry pose, upright roll, and FOV, with razor-sharp DLSS/Ray Reconstruction/FG motion clarity (clears engine camera-cut reset bits on moving frames), full Lighting/Lightbox move & rotate/aim support, Photo-Mode-ONLY Time & Weather scrubbing (Back+RT/LT, Back+LS L/R, Back+LS Down reset; keyboard , . - = /) with genuine live falling GPU raindrops (direct and Pause-Menu Photo Mode entry via scoped frozen-precip sync + real wall-clock sim_dt), built-in zero-DX12-hook click-through WS_EX_LAYERED top-right HUD hint pill (ShowHudHints=1, auto-hides with Hide HUD F/Y, Lightbox, or exit), atomic script-thread exit/shutdown restore, weather-mod pause & real_garages day-change guard, AlertScreen pause guard, UI Roll baseline latching, brisk 2.4 m/s framing movement, live Free <-> Orbit toggle on Back/End outside cutscenes, working Reset Camera, Tequila Native support, System32 multi-slot XInput (0..3), and zero hot-path hitches.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/CutscenePhotoCam.asi",
           "install_rel": "bin/plugins/CutscenePhotoCam.asi",
-          "sha256": "3e63bd371cedf0f64e916b934605d0a769f39c754d776a41f3bc307744cc0dd5",
-          "size_bytes": 289280,
+          "sha256": "8d548a9635de819fa05e06a414f483f105c25ea1bcf6a3744d2e16d6342a853b",
+          "size_bytes": 311808,
           "preserve_if_exists": false
         },
         {
           "kind": "config",
           "pack_rel": "pack/bin/plugins/CutscenePhotoCam.ini",
           "install_rel": "bin/plugins/CutscenePhotoCam.ini",
-          "sha256": "fdd6e13a0c2d8e617b94bd033a6b8917948b89cf78fce5cd05c2f9f216ef02fd",
-          "size_bytes": 4179,
+          "sha256": "85c251b073566508789a8946f8b5b44858ec6858aec802258f0b61ebf967fd73",
+          "size_bytes": 4349,
           "preserve_if_exists": true
         }
       ],
@@ -237,17 +237,17 @@
       "id": "criminal_profile_rework",
       "name": "Criminal Profile Rework (Realistic Police Knowledge)",
       "type": "asi",
-      "version": "2.0.2",
+      "version": "2.0.3",
       "source": "src/criminal_profile_rework/CriminalProfileRework.cpp",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Reworks GTA VI's Criminal Profile system so it reflects what law enforcement and the public actually know and attribute to Jason or Lucia — eliminating omniscient sky-karma via a bounded witness/mask escrow queue, honoring real face-concealed masks, suppressing petty prop mischief and legitimate self-defense/Good Samaritan/minor-accident penalties (integrating with InnocentBystander via vise.events), micro-batching nearby-ped scans (8 peds/tick) with a 500 ms post-loading settle gate and initial scan stagger to eliminate Story-handoff frame hitches, keeping genuine positives plus slow clean-record cooling capped at Level 5 Hardened, and preserving story-mission beats 100% vanilla by default.",
+      "summary": "Reworks GTA VI's Criminal Profile system so it reflects what law enforcement and the public actually know and attribute to Jason or Lucia — eliminating omniscient sky-karma via a bounded witness/mask escrow queue, honoring real face-concealed masks, suppressing petty prop mischief and legitimate self-defense/Good Samaritan/minor-accident penalties (integrating with InnocentBystander via vise.events), separating live mission state (mis=) from cutscene state (cut=) in status telemetry, micro-batching nearby-ped scans (8 peds/tick) with a 500 ms post-loading settle gate and initial scan stagger to eliminate Story-handoff frame hitches, keeping genuine positives plus slow clean-record cooling capped at Level 5 Hardened, and preserving story-mission beats 100% vanilla by default.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/CriminalProfileRework.asi",
           "install_rel": "bin/plugins/CriminalProfileRework.asi",
-          "sha256": "4e0d8170f74ea24a6e6e9d8e7599315ae40518e57b599d184b17ec63e4635b95",
+          "sha256": "ca13a617d124e7044f106233f357d34d23b9708f57303cfeddc0eb1ae386c3c0",
           "size_bytes": 285696,
           "preserve_if_exists": false
         },
@@ -373,17 +373,17 @@
       "id": "gym_showers",
       "name": "Gym Bathroom Showers",
       "type": "luau",
-      "version": "3.5.1",
+      "version": "3.6.0",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Interactive gym, club, and beach showers with true vanilla safehouse parity: dead-center chrome rain-showerhead water alignment and wall-valve prompt anchoring strictly calibrated to verified indoor shower stalls (zero false prompts on lockers) plus verified outdoor beach shower poles, native GTA VI SHOWER audio (with looped spatial fallback), real inventory-based Modmee-compatible undress with guaranteed exact re-dress across every exit/interruption/respawn path, natural prop-free upright standing shower pose, exact vanilla Shower Focus restore & temporary Focus boost, blood/dirt/sweat cleaning with wetness ramp, loading/pause PromptHub safety & shutdown-safe unload, prime-staggered scan cadence, and auto-sync with shower_cam_unlock.",
+      "summary": "Interactive gym, club, and beach showers with true vanilla safehouse parity: dead-center chrome rain-showerhead water alignment (including 3-tier back-bias + multi-offset SHAPETEST wall-snap and divider-wall prop exclusion calibrated across all 10 verified indoor stalls including Zenith Gym) and wall-valve prompt anchoring strictly calibrated to verified indoor shower stalls (zero false prompts on lockers) plus verified outdoor beach shower poles, native GTA VI SHOWER audio (with looped spatial fallback), real inventory-based Modmee-compatible undress with guaranteed exact re-dress across every exit/interruption/respawn path, natural prop-free upright standing shower pose, exact vanilla Shower Focus restore & temporary Focus boost, blood/dirt/sweat cleaning with wetness ramp, loading/pause PromptHub safety & shutdown-safe unload, prime-staggered scan cadence, and auto-sync with shower_cam_unlock.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/gym_showers.luau",
           "install_rel": "bin/scripts/gym_showers.luau",
-          "sha256": "e2290b101d40d9055b6827f988ee360d662fd112709910f6108a5d36b985a46e",
-          "size_bytes": 77975,
+          "sha256": "2fa756e8465202f551c654f8157e411d423298e5ae1bd22b1a20795ffd639cfe",
+          "size_bytes": 78735,
           "preserve_if_exists": false
         },
         {
@@ -425,17 +425,17 @@
       "id": "world_seating",
       "name": "World Seating",
       "type": "luau",
-      "version": "1.4.1",
+      "version": "1.4.2",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Sit on verified cafe/patio chairs, armchairs, barstools, benches, sofas, beach loungers, and Marbles Diner double-sided diner booths with line-of-sight & occupancy checks, automatic Partner Auto-Sit, 1.5 s stuck-seat recovery, hardened entity/loading/pause PromptHub safety & shutdown-safe unload, prime-staggered scan cadence, clean PromptHub cooperation with motel_sleep indoor couch rest, and instant stand-up on movement, aiming, damage, wanted level, or missions.",
+      "summary": "Sit on verified cafe/patio chairs, armchairs, barstools, benches, sofas, beach/pool loungers (all 31 lounger models classified into flat vs raised backrest families so flat daybeds/pool loungers use flat-lying poses instead of leaning back into empty air), and Marbles Diner double-sided diner booths with line-of-sight & occupancy checks, automatic Partner Auto-Sit, 1.5 s stuck-seat recovery, hardened entity/loading/pause PromptHub safety & shutdown-safe unload, prime-staggered scan cadence, clean PromptHub cooperation with motel_sleep indoor couch rest, and instant stand-up on movement, aiming, damage, wanted level, or missions.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/world_seating.luau",
           "install_rel": "bin/scripts/world_seating.luau",
-          "sha256": "790faac3d033e3bb2ca09fd2d9594cf5e4d268b7cf91a50486787f6097b828f7",
-          "size_bytes": 69318,
+          "sha256": "1bddfc8a9881b293854738a80a9cab8d3566c20fdb89b5bd36583f18a21263b6",
+          "size_bytes": 70768,
           "preserve_if_exists": false
         }
       ],
@@ -481,17 +481,17 @@
       "id": "motel_sleep",
       "name": "Motel, Hotel & Safehouse Sleeping",
       "type": "luau",
-      "version": "3.2.1",
+      "version": "3.3.0",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Complete runtime-only rest & motel overhaul with zero save writes: smooth vanilla-style fade transitions with anti-deadlock watchdog, true upstream Story Vitals tiredness reset & both-protagonist sync (paired with SleepRestBridge.asi) across 28 Pause-Map-only lodging pins (BLIP_MODIFIER_PAUSE_MAP_ONLY with hardened retry queue & clean unload modifier removal, hidden on minimap and in vehicle hold-Down look mode), verified closed-exterior hotel front-door reachability, safehouses, 33 indoor bed props, indoor couches, stock RV/camper mobile beds (Journey, Moocher, Trotter, Voyager), Pause Menu parked car naps (duration picker with vehicle freeze/handbrake, capped at 2 consecutive), prime-staggered scan cadence, and clean coexistence with Leonida Motels, Vice Living, and world_seating.",
+      "summary": "Complete runtime-only rest & motel overhaul with zero save writes: smooth vanilla-style fade transitions with anti-deadlock watchdog, true upstream Story Vitals tiredness reset & both-protagonist sync (paired with SleepRestBridge.asi) across 31 Pause-Map-only lodging pins (BLIP_MODIFIER_PAUSE_MAP_ONLY with hardened retry queue & clean unload modifier removal, hidden on minimap and in vehicle hold-Down look mode, street POIs relocated off roads onto real front doors/entrances), open-lobby front-desk clerk check-in sleep prompts (Tequesta Tides Hotel & Spa and Rico Huxley Hotels, with exterior door fallback), realistic mission-gated weather progression on sleep (plus motel_sleep:slept event broadcast), safehouses, 33 indoor bed props, indoor couches, stock RV/camper mobile beds (Journey, Moocher, Trotter, Voyager), Pause Menu parked car naps (duration picker with vehicle freeze/handbrake, capped at 2 consecutive), prime-staggered scan cadence, and clean coexistence with Leonida Motels, Vice Living, and world_seating.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/motel_sleep.luau",
           "install_rel": "bin/scripts/motel_sleep.luau",
-          "sha256": "4dfb2d0b43c5195038325b5ce21a5a5118ce7d383dd6044878b5ebef87312491",
-          "size_bytes": 127673,
+          "sha256": "a2b9083724caf372eee7b5927b3fc5bfa3f9eda12ba48fa4a8c3cbed61f22daf",
+          "size_bytes": 148053,
           "preserve_if_exists": false
         }
       ],

@@ -380,6 +380,7 @@ struct ProfileReworkConfig {
 enum class ProfileVerdict : uint8_t {
     PassVanilla = 0,
     SkippedMission,
+    SkippedCutscene,
     SuppressPropOrPetty,
     SuppressUnseenAnimal,
     SuppressSelfDefense,
@@ -586,9 +587,15 @@ inline ProfileDecision evaluate_v2_event(float raw_delta,
     }
 
     // Gate 0 — Mission / Cutscene Hygiene: preserve scripted story beats 100% vanilla by default.
-    if ((snap.in_mission || snap.in_cutscene) && !cfg.rework_in_missions) {
-        dec.verdict = ProfileVerdict::SkippedMission;
-        return dec;
+    if (!cfg.rework_in_missions) {
+        if (snap.in_mission) {
+            dec.verdict = ProfileVerdict::SkippedMission;
+            return dec;
+        }
+        if (snap.in_cutscene) {
+            dec.verdict = ProfileVerdict::SkippedCutscene;
+            return dec;
+        }
     }
 
     // ---- Positive Vanilla Event (keep genuine positives; no silly unseen stealth/KO flips!) ----
@@ -1034,6 +1041,7 @@ inline const char* verdict_name(ProfileVerdict v) noexcept
     switch (v) {
         case ProfileVerdict::PassVanilla:                 return "pass_vanilla";
         case ProfileVerdict::SkippedMission:              return "skipped_mission";
+        case ProfileVerdict::SkippedCutscene:             return "skipped_cutscene";
         case ProfileVerdict::SuppressPropOrPetty:         return "suppress_prop_petty";
         case ProfileVerdict::SuppressUnseenAnimal:        return "suppress_unseen_animal";
         case ProfileVerdict::SuppressSelfDefense:         return "suppress_self_defense";

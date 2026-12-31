@@ -1,5 +1,5 @@
-// CriminalProfileRework.cpp — First-party Realistic Police-Knowledge Criminal Profile Rework v2.0.2
-// VISE ABI 1.6+ plugin for GTA VI 1.0.2.1.
+// CriminalProfileRework.cpp — First-party Realistic Police-Knowledge Criminal Profile Rework v2.0.3
+// VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (supersedes ForgivingProfile.asi).
 //
 // Core invariant:
 //   A Criminal Profile reflects what Law Enforcement / the public actually know and attribute to
@@ -59,7 +59,7 @@ namespace {
 using namespace criminal_profile_rework;
 
 constexpr const char* kPluginName    = "CriminalProfileRework";
-constexpr const char* kPluginVersion = "2.0.2";
+constexpr const char* kPluginVersion = "2.0.3";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 // Verified GTA VI 1.0.2.1 (game_scarlett_master.exe) PE identity + Tequila Native tolerance.
@@ -425,6 +425,7 @@ std::atomic<uint64_t> g_cnt_pro_pass{0u};
 std::atomic<uint64_t> g_cnt_gs_pro{0u};
 std::atomic<uint64_t> g_cnt_clean_rec{0u};
 std::atomic<uint64_t> g_cnt_mission_skip{0u};
+std::atomic<uint64_t> g_cnt_cutscene_skip{0u};
 std::atomic<uint64_t> g_cnt_hud_suppressed{0u};
 
 // Script-thread-only observer state (Rule 4: cleaned on transitions/unload).
@@ -2176,6 +2177,9 @@ float __fastcall detour_transform_event_delta(void* char_obj,
         case ProfileVerdict::SkippedMission:
             g_cnt_mission_skip.fetch_add(1u, std::memory_order_relaxed);
             break;
+        case ProfileVerdict::SkippedCutscene:
+            g_cnt_cutscene_skip.fetch_add(1u, std::memory_order_relaxed);
+            break;
         case ProfileVerdict::SuppressPropOrPetty:
         case ProfileVerdict::SuppressUnseenAnimal:
             g_cnt_sup_petty.fetch_add(1u, std::memory_order_relaxed);
@@ -2372,12 +2376,13 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
         const uint64_t gs   = g_cnt_gs_pro.load(std::memory_order_relaxed);
         const uint64_t cool = g_cnt_clean_rec.load(std::memory_order_relaxed);
         const uint64_t mis  = g_cnt_mission_skip.load(std::memory_order_relaxed);
+        const uint64_t cut  = g_cnt_cutscene_skip.load(std::memory_order_relaxed);
         const uint64_t hsu  = g_cnt_hud_suppressed.load(std::memory_order_relaxed);
-        const uint64_t sum  = sp + sd + sa + ewi + emi + ewc + emc + ewd + emd + dir + pro + gs + cool + mis + hsu;
+        const uint64_t sum  = sp + sd + sa + ewi + emi + ewc + emc + ewd + emd + dir + pro + gs + cool + mis + cut + hsu;
         if (sum != g_last_sum_total) {
             g_last_sum_total = sum;
             log_line(VISE_LOG_INFO, false,
-                     "periodic summary: petty=%llu selfdef=%llu acc=%llu wit_esc=%llu(c=%llu,d=%llu) msk_esc=%llu(c=%llu,d=%llu) direct=%llu pro=%llu gs_pro=%llu cool=%llu mis=%llu hud_sup=%llu",
+                     "periodic summary: petty=%llu selfdef=%llu acc=%llu wit_esc=%llu(c=%llu,d=%llu) msk_esc=%llu(c=%llu,d=%llu) direct=%llu pro=%llu gs_pro=%llu cool=%llu mis=%llu cut=%llu hud_sup=%llu",
                      static_cast<unsigned long long>(sp),
                      static_cast<unsigned long long>(sd),
                      static_cast<unsigned long long>(sa),
@@ -2392,6 +2397,7 @@ void VISE_CALL on_script_tick(void* /*user_data*/, double /*dt*/)
                      static_cast<unsigned long long>(gs),
                      static_cast<unsigned long long>(cool),
                      static_cast<unsigned long long>(mis),
+                     static_cast<unsigned long long>(cut),
                      static_cast<unsigned long long>(hsu));
         }
     }
@@ -2991,7 +2997,7 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
     if (g_host.get() != host) return;
 
     log_line(VISE_LOG_INFO, true,
-             "shutting down (petty=%llu selfdef=%llu acc=%llu wit_esc=%llu(c=%llu,d=%llu) msk_esc=%llu(c=%llu,d=%llu) direct=%llu pro=%llu gs_pro=%llu cool=%llu mis=%llu hud_sup=%llu)",
+             "shutting down (petty=%llu selfdef=%llu acc=%llu wit_esc=%llu(c=%llu,d=%llu) msk_esc=%llu(c=%llu,d=%llu) direct=%llu pro=%llu gs_pro=%llu cool=%llu mis=%llu cut=%llu hud_sup=%llu)",
              static_cast<unsigned long long>(g_cnt_sup_petty.load()),
              static_cast<unsigned long long>(g_cnt_sup_selfdef.load()),
              static_cast<unsigned long long>(g_cnt_sup_accident.load()),
@@ -3006,6 +3012,7 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
              static_cast<unsigned long long>(g_cnt_gs_pro.load()),
              static_cast<unsigned long long>(g_cnt_clean_rec.load()),
              static_cast<unsigned long long>(g_cnt_mission_skip.load()),
+             static_cast<unsigned long long>(g_cnt_cutscene_skip.load()),
              static_cast<unsigned long long>(g_cnt_hud_suppressed.load()));
     const bool drained = rollback_registrations();
     if (drained) {
