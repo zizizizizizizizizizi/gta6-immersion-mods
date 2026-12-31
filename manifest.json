@@ -1,6 +1,6 @@
 {
   "schema": "gta6-mod-pack.v1",
-  "pack_version": "2026.12.31-r2",
+  "pack_version": "2026.12.31-r3",
   "target_game_build": "1.0.2.1",
   "requires": {
     "runner": "recompdev/tequila (v1.0.0+, tested on v1.0.0) or skuza-oss/vodka (v0.8.0+)",
@@ -169,7 +169,7 @@
       "id": "cutscene_photo_cam",
       "name": "Photo Mode Free Camera (All Gameplay & Cutscenes)",
       "type": "asi",
-      "version": "3.6.3",
+      "version": "3.6.4",
       "source": "src/cutscene_photo_cam/CutscenePhotoCam.cpp",
       "hotkeys": [
         "End",
@@ -178,14 +178,14 @@
         "Back + LS L/R (Weather)"
       ],
       "save_safe": true,
-      "summary": "Turns Photo Mode into a true zero-jump 60 m free camera everywhere (normal on-foot/in-vehicle gameplay AND story cutscenes, cinematics, and forced cameras) while preserving exact entry pose, upright roll, and FOV, with razor-sharp DLSS/Ray Reconstruction/FG motion clarity (clears engine camera-cut reset bits on moving frames), full Lighting/Lightbox move & rotate/aim support, Photo-Mode-ONLY Time & Weather scrubbing (Back+RT/LT, Back+LS L/R, Back+LS Down reset; keyboard , . - = /) with genuine live falling GPU raindrops (direct and Pause-Menu Photo Mode entry via scoped frozen-precip sync + real wall-clock sim_dt), built-in zero-DX12-hook click-through WS_EX_LAYERED top-right HUD hint pill (ShowHudHints=1, auto-hides with Hide HUD F/Y, Lightbox, or exit), atomic script-thread exit/shutdown restore, weather-mod pause & real_garages day-change guard, AlertScreen pause guard, UI Roll baseline latching, brisk 2.4 m/s framing movement, live Free <-> Orbit toggle on Back/End outside cutscenes, working Reset Camera, Tequila Native support, System32 multi-slot XInput (0..3), and zero hot-path hitches.",
+      "summary": "Turns Photo Mode into a true zero-jump 60 m free camera everywhere (normal on-foot/in-vehicle gameplay AND story cutscenes, cinematics, and forced cameras) while preserving exact entry pose, upright roll, and FOV, with razor-sharp DLSS/Ray Reconstruction/FG motion clarity (clears engine camera-cut reset bits on moving frames), full Lighting/Lightbox move & rotate/aim support, Photo-Mode-ONLY Time & Weather scrubbing (Back+RT/LT, Back+LS L/R, Back+LS Down reset; keyboard , . - = /) with genuine live falling GPU raindrops (direct and Pause-Menu Photo Mode entry via scoped game-thread frozen-precip sync + real wall-clock sim_dt with zero cross-thread render-thread pause writes), built-in zero-DX12-hook click-through WS_EX_LAYERED top-right HUD hint pill (ShowHudHints=1, synced directly to GTA VI's live Photo Studio UI visibility ViewModel field so Hide HUD F/Y, Lighting tab, and Back-button auto-unhide never invert), atomic script-thread exit/shutdown restore, weather-mod pause & real_garages day-change guard, AlertScreen pause guard, UI Roll baseline latching, brisk 2.4 m/s framing movement, live Free <-> Orbit toggle on Back/End outside cutscenes, working Reset Camera, Tequila Native support, System32 multi-slot XInput (0..3), and zero hot-path hitches.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/CutscenePhotoCam.asi",
           "install_rel": "bin/plugins/CutscenePhotoCam.asi",
-          "sha256": "8d548a9635de819fa05e06a414f483f105c25ea1bcf6a3744d2e16d6342a853b",
-          "size_bytes": 311808,
+          "sha256": "261cd524cb6bc364a640b09caf5e8a12f1a2b4465907fd1927bfa841b3f89895",
+          "size_bytes": 314368,
           "preserve_if_exists": false
         },
         {

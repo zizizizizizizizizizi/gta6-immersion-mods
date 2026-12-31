@@ -1,4 +1,4 @@
-// CutscenePhotoCam.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (v3.6.3)
+// CutscenePhotoCam.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1 (v3.6.4)
 //
 // Turns GTA VI's native Photo Mode into a true zero-jump free camera EVERYWHERE —
 // normal gameplay (on-foot and in-vehicle) AND cutscenes, load-in city cinematics,
@@ -67,15 +67,23 @@
 //      (0x0ABBEF4C/0x0ABBEF54 -> 1/60s) strictly around orig() so volumetric clouds, fog,
 //      rain, wetness, lighting, and sky dome update visually while Photo Mode stays paused,
 //      then immediately restores all 6 exact saved values.
-//   5. GpuPrecipRender (RVA 0x011A8C00, sole caller of CGpuPrecip_UpdateConsts/Sim/Draw),
-//   6. CPrecip_PrepareRender (RVA 0x0022F030),
-//   7. CPrecip_Update (RVA 0x00E5F880):
+//   5. GpuPrecipRender (RVA 0x011A8C00, sole caller of CGpuPrecip_UpdateConsts/Sim/Draw):
 //      100% untouched pass-through outside Photo Mode and during regular Pause Menu. Strictly
-//      while genuine Photo Mode is active (g_photo_mode_active && (photo_flags & 0x20) != 0,
-//      working whether entered from gameplay or Pause Menu), temporarily clears pause bytes
-//      p0/p1/p2 via unified cross-thread refcounting around precipitation update/prep/render
-//      and supplies real render-frame dt to GpuPrecipRender when rain layers are active or
-//      pulsed so genuine falling GPU raindrops spawn and render around the Photo Mode camera!
+//      while genuine Photo Mode is active (g_photo_mode_active && (photo_flags & 0x20) != 0),
+//      supplies real render-frame wall-clock sim_dt whenever rain layers are active or pulsed so
+//      genuine falling GPU raindrops spawn and render around the Photo Mode camera with ZERO
+//      render-thread writes to main-thread pause globals p0/p1/p2 (preventing cross-thread
+//      pause-byte races and 30s main-thread watchdog stalls).
+//   6. CPrecip_Update (RVA 0x00E5F880):
+//      Main-thread-only scoped Photo-Mode frozen precip override sync ([0x09E6FFD0..4]) and
+//      scrub-pulse pause/dt bypass so scrubbing Sunny -> Rain spawns real falling raindrops
+//      immediately while preserving vanilla exit restore untouched.
+//   7. UI_NotifyField (RVA 0x01517F10, soft-optional / chains cleanly alongside BetterAtm.asi):
+//      Authoritative GTA VI Photo Studio ViewModel HUD visibility listener (type hash
+//      0x1AA960A3, bool field hash 0x1F87B720 via GC_FindObj 0x0133BDA0 + g_ScriptDbTypeRegistry
+//      0x09E24DB0, cached per ViewModel type) so our top-right HUD pill stays 100% in lockstep
+//      with Photo Studio's real UI visibility across F/Y toggles, Lighting Slot auto-unhide,
+//      and modal transitions — zero raw keypress desync.
 //
 // Zero DX12 swapchain hooks, zero overlay UI, 100% runtime-only (zero save writes),
 // fail-closed on any build/signature mismatch, clean unload on shutdown.
@@ -109,7 +117,7 @@
 namespace {
 
 constexpr const char* kPluginName    = "CutscenePhotoCam";
-constexpr const char* kPluginVersion = "3.6.3";
+constexpr const char* kPluginVersion = "3.6.4";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 constexpr float kPi     = 3.14159265358979323846f;
@@ -142,8 +150,15 @@ constexpr uint64_t kRvaSettingsOnActivate   = 0x0425CBA0ull; // camPhotoModeSett
 constexpr uint64_t kRvaMasterWeatherTick    = 0x00B0BED0ull; // MasterWeatherTick (calls CWeather::Update + rain/precip/atmosphere)
 constexpr uint64_t kRvaWeatherUpdate        = 0x00B0C990ull; // CWeather::Update (verified init-only sanity signature)
 constexpr uint64_t kRvaGpuPrecipRender      = 0x011A8C00ull; // GpuPrecipRender(float dt) — sole caller of UpdateConsts/Sim/Draw
-constexpr uint64_t kRvaPrecipPrepareRender  = 0x0022F030ull; // CPrecip_PrepareRender()
 constexpr uint64_t kRvaPrecipUpdate         = 0x00E5F880ull; // CPrecip_Update()
+constexpr uint64_t kRvaUiNotifyField        = 0x01517F10ull; // UIEVENTS::_EVENTS_UI_NOTIFY_FIELD_CHANGED (Photo Studio HUD vis)
+constexpr uint64_t kRvaGcFindObj            = 0x0133BDA0ull; // void* GC_FindObj(void* ptr, uint8_t* out_found)
+constexpr uint64_t kRvaScriptDbTypeRegistry = 0x09E24DB0ull; // void* g_ScriptDbTypeRegistry (vtbl[6] LookupType)
+constexpr size_t   kOffScriptTypeHash8      = 0x08u;         // uint32_t script ViewModel type hash
+constexpr size_t   kOffScriptTypeParent     = 0x20u;         // owner_type parent inheritance chain
+constexpr uint32_t kHashPhotoStudioVmType   = 0x1AA960A3u;   // Verified Photo Studio root ViewModel type hash
+constexpr uint32_t kHashPhotoHudVisField    = 0x1F87B720u;   // Verified Photo Studio HUD visibility bool field (1=shown, 0=hidden)
+constexpr uint8_t  kFieldTypeBool           = 0x00u;         // ScriptDbTypeRegistry bool type enum
 constexpr uint64_t kRvaPrecipRainRate       = 0x09E6FC4Cull; // float active precip emitter intensity*scale
 constexpr uint64_t kRvaPrecipActiveLayers   = 0x09E6FDB0ull; // int32_t active GPU precip layer count (checked by GpuPrecipDraw)
 constexpr uint64_t kRvaPrecipEmitterCount   = 0x09E6FFC8ull; // int32_t active precip emitter count
@@ -301,13 +316,21 @@ constexpr std::array<uint8_t, 16> kSigGpuPrecipRender = {
     0x48, 0x83, 0xEC, 0x48, 0xC5, 0xF8, 0x29, 0x7C,
     0x24, 0x30, 0xC5, 0xF8, 0x29, 0x74, 0x24, 0x20
 };
-constexpr std::array<uint8_t, 16> kSigPrecipPrepareRender = {
-    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
-    0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x28
-};
 constexpr std::array<uint8_t, 16> kSigPrecipUpdate = {
     0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC,
     0xC8, 0x00, 0x00, 0x00, 0xC5, 0x78, 0x29, 0x94
+};
+constexpr std::array<uint8_t, 16> kSigUiNotifyField = {
+    0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48,
+    0x89, 0xCE, 0xE8, 0x21, 0xFB, 0x26, 0xFF, 0x48
+};
+constexpr std::array<uint8_t, 16> kSigUiNotifyFieldBody18 = {
+    0x89, 0xD9, 0xE8, 0x21, 0x00, 0x00, 0x00, 0x48,
+    0x89, 0xF9, 0x48, 0x89, 0xF2, 0x49, 0x89, 0xD8
+};
+constexpr std::array<uint8_t, 16> kSigGcFindObj = {
+    0x48, 0x8B, 0x05, 0xD1, 0x23, 0x89, 0x09, 0x49,
+    0x89, 0xC8, 0x48, 0x39, 0xC8, 0x77, 0x3D, 0x48
 };
 
 // Curated GTA VI 1.0.2.1 weather presets (resolved dynamically by JOAAT hash from g_WeatherTable,
@@ -413,8 +436,10 @@ using PhotoCamUpdateFn        = void(__fastcall*)(void* cam);
 using SettingsOnActivateFn    = void(__fastcall*)(void* beh);
 using MasterWeatherTickFn     = void(__fastcall*)();
 using GpuPrecipRenderFn       = void(__fastcall*)(float dt);
-using PrecipPrepareRenderFn   = void(__fastcall*)();
 using PrecipUpdateFn          = void(__fastcall*)();
+using UiNotifyFieldFn         = void(__fastcall*)(void* field_ptr);
+using GcFindObjFn             = void*(__fastcall*)(void* ptr, uint8_t* out_found);
+using LookupTypeFn            = void*(__fastcall*)(void* reg, void* script_type);
 using IsAFn                   = uint8_t(__fastcall*)(const void* obj, uint32_t class_hash);
 using XInputGetStateFn        = uint32_t(WINAPI*)(uint32_t dwUserIndex, XInputState* pState);
 
@@ -463,8 +488,8 @@ vise_handle_t g_hook_photo_cam_update{};
 vise_handle_t g_hook_settings_activate{};
 vise_handle_t g_hook_master_weather_tick{};
 vise_handle_t g_hook_gpu_precip_render{};
-vise_handle_t g_hook_precip_prepare{};
 vise_handle_t g_hook_precip_update{};
+vise_handle_t g_hook_ui_notify_field{};
 vise_handle_t g_tick_handle{};
 
 UpdateStateFn           g_orig_update_state        = nullptr;
@@ -472,8 +497,9 @@ PhotoCamUpdateFn        g_orig_photo_cam_update    = nullptr;
 SettingsOnActivateFn    g_orig_settings_activate   = nullptr;
 MasterWeatherTickFn     g_orig_master_weather_tick = nullptr;
 GpuPrecipRenderFn       g_orig_gpu_precip_render   = nullptr;
-PrecipPrepareRenderFn   g_orig_precip_prepare      = nullptr;
 PrecipUpdateFn          g_orig_precip_update       = nullptr;
+UiNotifyFieldFn         g_orig_ui_notify_field     = nullptr;
+GcFindObjFn             g_gc_find_obj              = nullptr;
 XInputGetStateFn        g_xinput_get_state         = nullptr;
 
 std::atomic<bool>     g_shutting_down{false};
@@ -516,6 +542,9 @@ std::atomic<bool>  g_show_hud_hints{true};
 std::atomic<bool> g_xinput_resolve_tried{false};
 std::atomic<bool> g_light_mgr_verified{false};
 std::atomic<bool> g_env_globals_verified{false};
+std::atomic<bool> g_ui_notify_verified{false};
+std::atomic<void*>    g_photo_vm_type_cached{nullptr};
+std::atomic<uint64_t> g_photo_ui_vis_off_cached{UINT64_MAX};
 
 // Photo-Mode-ONLY Time & Weather runtime state (lazy snapshot, atomic idempotent restore).
 std::atomic<bool>     g_photo_mode_active{false};
@@ -529,14 +558,11 @@ std::atomic<void*>    g_env_last_cam{nullptr};
 std::atomic<bool>     g_hud_last_kb{false};
 std::atomic<bool>     g_hud_input_seen{false};
 std::atomic<bool>     g_hud_user_hidden{false};
-bool                  g_hud_hide_key_was_down = false;
 std::atomic<bool>     g_hud_last_active{false};
 std::mutex            g_hud_emit_mutex;
 std::string           g_last_hud_payload{};
 uint64_t              g_last_hud_emit_ms = 0u;
 std::atomic<uint64_t> g_hud_paint_count{0u};
-
-constexpr uint16_t kHudPadY = 0x8000u;
 
 struct NativePhotoHudState {
     bool     active      = false;
@@ -1299,6 +1325,7 @@ bool is_positioned_light_editing_active();
 bool is_dir_move_locked(const uint8_t* dir, int32_t& out_ref2) noexcept;
 bool restore_env_snapshot_if_dirty(const char* reason);
 void reset_env_input_state();
+void reset_photo_hud_visibility();
 
 // Clean-release trigger for PadModeToggle (eliminates rising-edge chord race with
 // VODKA LB+RB+Back and Moonlight Back+Start when PadModeToggle=BACK or START, and caps
@@ -1413,6 +1440,7 @@ void poll_toggle_hotkey()
                 g_enabled.store(next, std::memory_order_relaxed);
                 if (!next) {
                     (void)restore_env_snapshot_if_dirty("live_disable");
+                    reset_photo_hud_visibility();
                     reset_env_input_state();
                 }
                 log_line(VISE_LOG_INFO, true, "live toggle -> %s", next ? "ENABLED" : "DISABLED");
@@ -1748,8 +1776,14 @@ void reset_env_input_state()
 {
     g_env_input = EnvInputState{};
     g_hud_input_seen.store(false, std::memory_order_relaxed);
+}
+
+// Reset authoritative Photo Studio HUD visibility mirror ONLY on genuine Photo Mode exit,
+// live disable, or shutdown — NEVER inside reset_env_input_state() (which runs on Lighting
+// tab / modal UI locks where GTA VI's 0x1F87B720 bool may legitimately stay hidden!).
+void reset_photo_hud_visibility()
+{
     g_hud_user_hidden.store(false, std::memory_order_release);
-    g_hud_hide_key_was_down = false;
 }
 
 // Caller must hold g_env_mutex.
@@ -2972,24 +3006,6 @@ void poll_photo_env_scrub(void* cam, bool allowed, bool* out_back_mod_held)
         g_env_input.kb_weather_repeat_sec = 0.0f;
         g_env_input.kb_reset_was_down     = false;
     }
-
-    // 3. Mirror GTA VI Photo Studio's native Hide HUD toggle (F on keyboard, clean Y on controller)
-    //    so hiding Photo Studio's HUD hides our top-right pill in lockstep for clean photos
-    //    without conflicting with LB+RB+Y screenshot chords or polling forbidden keys (VK_CONTROL).
-    const bool kb_f_clean =
-        is_game_foreground() &&
-        ((GetAsyncKeyState('F') & 0x8000) != 0) &&
-        ((GetAsyncKeyState(VK_MENU) & 0x8000) == 0);
-    const bool pad_y_clean =
-        any_pad_connected &&
-        ((combined_buttons & kHudPadY) != 0u) &&
-        ((combined_buttons & (kPadLeftShoulder | kPadRightShoulder | kPadBack | kPadStart)) == 0u);
-    const bool hide_key_down = kb_f_clean || pad_y_clean;
-    if (hide_key_down && !g_hud_hide_key_was_down) {
-        const bool next_hidden = !g_hud_user_hidden.load(std::memory_order_relaxed);
-        g_hud_user_hidden.store(next_hidden, std::memory_order_release);
-    }
-    g_hud_hide_key_was_down = hide_key_down;
 }
 
 // ---- Hook 1: camPhotoModeDirector::UpdateState (RVA 0x03223910) -------------------------------
@@ -3066,6 +3082,7 @@ void __fastcall detour_update_state(void* dir)
         g_gpu_precip_last_qpc.store(0u, std::memory_order_relaxed);
         (void)restore_env_snapshot_if_dirty("photo_exit");
         emit_photo_hud_state(false, false, false, false, false);
+        reset_photo_hud_visibility();
         reset_env_input_state();
         g_freecam_session.store(false, std::memory_order_release);
         g_session_is_gameplay.store(false, std::memory_order_release);
@@ -3086,6 +3103,7 @@ void __fastcall detour_update_state(void* dir)
         g_gpu_precip_last_qpc.store(0u, std::memory_order_relaxed);
         (void)restore_env_snapshot_if_dirty("fixed_preview_ui");
         emit_photo_hud_state(false, false, false, false, false);
+        reset_photo_hud_visibility();
         reset_env_input_state();
         g_freecam_session.store(false, std::memory_order_release);
         g_session_is_gameplay.store(false, std::memory_order_release);
@@ -3152,6 +3170,7 @@ void __fastcall detour_update_state(void* dir)
 
     if (!g_enabled.load(std::memory_order_relaxed)) {
         (void)restore_env_snapshot_if_dirty("disabled");
+        reset_photo_hud_visibility();
         reset_env_input_state();
         g_freecam_session.store(false, std::memory_order_release);
         g_session_is_gameplay.store(false, std::memory_order_release);
@@ -3374,6 +3393,7 @@ void __fastcall detour_photo_cam_update(void* cam)
         if (!g_enabled.load(std::memory_order_relaxed)) {
             (void)restore_env_snapshot_if_dirty("disabled");
             emit_photo_hud_state(false, false, false, false, false);
+            reset_photo_hud_visibility();
             reset_env_input_state();
         }
         bool was_our_cam = false;
@@ -3417,6 +3437,7 @@ void __fastcall detour_photo_cam_update(void* cam)
                 emit_photo_hud_state(true, false, is_gameplay, env_back_mod_held_o, locked_o);
             } else {
                 emit_photo_hud_state(false, false, false, false, false);
+                reset_photo_hud_visibility();
                 reset_env_input_state();
             }
             // Freeze Vanilla Orbit Cam pose while BACK is held for Time/Weather scrubbing
@@ -4127,16 +4148,21 @@ void __fastcall detour_master_weather_tick()
     }
 }
 
-// ---- Hooks 5-7: Photo Mode Live GPU Raindrop Rendering ----------------------------------------
+// ---- Hooks 5-6: Photo Mode Live GPU Raindrop Rendering & Hook 7: Photo Studio UI Vis ----------
 // 100% untouched pass-through in normal gameplay and regular Pause Menu. Strictly while genuine
 // Photo Mode is active (g_photo_mode_active && (photo_flags & 0x20) != 0):
-//   - GpuPrecipRender (0x011A8C00) clears pause bytes around CGpuPrecip_UpdateConsts / Sim / Draw
-//     AND supplies real render-frame dt whenever rain layers are active or a scrub pulse is running
-//     so 0x033A1470 spawns & simulates genuine falling raindrops around the Photo Mode camera
-//     (and keeps rain populated even as you fly the Free Cam across the scene!).
-//   - CPrecip_PrepareRender (0x0022F030) & CPrecip_Update (0x00E5F880) run unpaused when pulsed
-//     so scrubbing Sunny -> Rain creates the rain emitter, populates active layer count [0x09E6FDB0],
-//     and triggers GPU particle init [0x09E6FE58] without touching gameplay/save timers.
+//   - GpuPrecipRender (0x011A8C00, render thread) supplies real wall-clock sim_dt whenever rain
+//     layers are active or a scrub pulse is running so 0x033A1470 spawns & simulates genuine
+//     falling raindrops around the Photo Mode camera with ZERO render-thread pause-byte writes
+//     (binary disassembly confirmed UpdateConsts/Sim/Draw do not skip GPU raindrop sim/draw when
+//     p0/p1/p2 are non-zero, eliminating the cross-thread pause-byte race behind 30s main-thread
+//     watchdog stalls!).
+//   - CPrecip_Update (0x00E5F880, main thread) runs unpaused strictly during active scrub pulses
+//     and syncs [0x09E6FFD0..4] strictly around orig() so scrubbing Sunny -> Rain creates the rain
+//     emitter and populates active layer count [0x09E6FDB0] without touching gameplay/save timers.
+//   - UI_NotifyField (0x01517F10, script thread) reads GTA VI's real Photo Studio ViewModel HUD
+//     visibility bool (type 0x1AA960A3, field 0x1F87B720) so our top-right HUD pill mirrors Photo
+//     Studio's UI state with 100% accuracy (even across Lighting Slot R/Back auto-unhide).
 
 float compute_photo_precip_wall_dt() noexcept
 {
@@ -4161,7 +4187,18 @@ void __fastcall detour_gpu_precip_render(float dt)
         return;
 
     const uint64_t image_base = g_image_base.load(std::memory_order_acquire);
-    if (!enter_pause_bypass(image_base, true)) {
+    if (g_shutting_down.load(std::memory_order_acquire) ||
+        !g_enabled.load(std::memory_order_relaxed) ||
+        !g_photo_mode_active.load(std::memory_order_acquire) ||
+        !g_env_globals_verified.load(std::memory_order_relaxed) ||
+        image_base == 0u) {
+        orig(dt);
+        return;
+    }
+
+    uint8_t photo_flags = 0u;
+    if (!safe_read_pod(image_base + kRvaPhotoModeFlags, photo_flags) ||
+        (photo_flags & 0x20u) == 0u) {
         orig(dt);
         return;
     }
@@ -4181,8 +4218,8 @@ void __fastcall detour_gpu_precip_render(float dt)
         g_gpu_precip_last_qpc.store(0u, std::memory_order_relaxed);
     }
 
+    // Zero render-thread writes to main-thread pause bytes p0/p1/p2 (v3.6.4 watchdog fix).
     orig(sim_dt);
-    leave_pause_bypass(image_base);
 
     if (sim_frames > 0) {
         int32_t expected = sim_frames;
@@ -4234,21 +4271,151 @@ void __fastcall detour_gpu_precip_render(float dt)
     }
 }
 
-void __fastcall detour_precip_prepare_render()
+// Walks g_ScriptDbTypeRegistry ([0x09E24DB0], vtbl[6] LookupType) once per ViewModel owner_type
+// to locate GTA VI's Photo Studio HUD visibility bool field (hash 0x1F87B720, type 0x00, size 1).
+bool resolve_photo_hud_vis_offset(void* owner_type, uint64_t image_base, uint64_t image_size, uint64_t& out_off) noexcept
 {
-    ActiveHookScope hook_scope{};
-    const auto orig = std::atomic_ref<PrecipPrepareRenderFn>(g_orig_precip_prepare).load(std::memory_order_acquire);
-    if (!orig)
+    if (!owner_type || image_base == 0u || image_size == 0u)
+        return false;
+
+    void* reg = nullptr;
+    if (!safe_read_pod(image_base + kRvaScriptDbTypeRegistry, reg) || !reg)
+        return false;
+    void* const* vtbl = nullptr;
+    if (!safe_read_pod(reinterpret_cast<uint64_t>(reg), vtbl) || !vtbl)
+        return false;
+    void* lookup_ptr = nullptr;
+    if (!safe_read_pod(reinterpret_cast<uint64_t>(vtbl) + 6u * sizeof(void*), lookup_ptr) || !lookup_ptr)
+        return false;
+    const uint64_t lookup_addr = reinterpret_cast<uint64_t>(lookup_ptr);
+    if (lookup_addr < image_base || (lookup_addr - image_base) >= image_size)
+        return false;
+    const auto lookup_type = reinterpret_cast<LookupTypeFn>(lookup_ptr);
+
+    void* cur_type = owner_type;
+    for (int depth = 0; depth < 8 && cur_type != nullptr; ++depth) {
+        void* next_parent = nullptr;
+        if (!safe_read_pod(reinterpret_cast<uint64_t>(cur_type) + kOffScriptTypeParent, next_parent))
+            break;
+
+        void* type_entry = lookup_type(reg, cur_type);
+        if (type_entry) {
+            const uint64_t te_addr = reinterpret_cast<uint64_t>(type_entry);
+            uint32_t raw_gc = 0u;
+            const uint8_t* groups = nullptr;
+            if (safe_read_pod(te_addr, raw_gc) && safe_read_pod(te_addr + 0x10u, groups) && groups) {
+                const uint32_t group_count = raw_gc & 0x0FFFFFFFu;
+                if (group_count > 0u && group_count <= 64u) {
+                    const uint64_t groups_addr = reinterpret_cast<uint64_t>(groups);
+                    for (uint32_t g = 0u; g < group_count; ++g) {
+                        const uint64_t grp_addr = groups_addr + static_cast<size_t>(g) * 0x210u;
+                        for (uint32_t i = 0u; i < 16u; ++i) {
+                            uint8_t ctrl = 0x80u;
+                            if (!safe_read_pod(grp_addr + i, ctrl) || (ctrl & 0x80u) != 0u)
+                                continue;
+                            const uint64_t slot_addr = grp_addr + 0x10u + static_cast<size_t>(i) * 0x20u;
+                            const void* fdesc = nullptr;
+                            if (!safe_read_pod(slot_addr + 0x08u, fdesc) || !fdesc)
+                                continue;
+                            uint32_t fhash = 0u;
+                            uint64_t foff  = 0u;
+                            uint8_t  ftyp  = 0xFFu;
+                            uint8_t  fsz   = 0u;
+                            if (!safe_read_pod(slot_addr + 0x00u, fhash) ||
+                                !safe_read_pod(slot_addr + 0x10u, foff) ||
+                                !safe_read_pod(slot_addr + 0x1Eu, ftyp) ||
+                                !safe_read_pod(slot_addr + 0x1Fu, fsz) ||
+                                foff > 0x4000u) {
+                                continue;
+                            }
+                            if (fhash == kHashPhotoHudVisField && ftyp == kFieldTypeBool && fsz == 1u) {
+                                out_off = foff;
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cur_type = next_parent;
+    }
+    return false;
+}
+
+void inspect_photo_hud_vis_field(void* field_ptr)
+{
+    const auto gc_find_obj = std::atomic_ref<GcFindObjFn>(g_gc_find_obj).load(std::memory_order_acquire);
+    const uint64_t image_base = g_image_base.load(std::memory_order_acquire);
+    const uint64_t image_size = g_image_size.load(std::memory_order_acquire);
+    if (!gc_find_obj || !field_ptr || image_base == 0u || image_size == 0u)
         return;
 
-    const uint64_t image_base = g_image_base.load(std::memory_order_acquire);
-    if (!enter_pause_bypass(image_base, true)) {
-        orig();
+    uint8_t found = 0u;
+    void* obj_start = gc_find_obj(field_ptr, &found);
+    if (found == 0u || !obj_start)
+        return;
+
+    const uint64_t oa = reinterpret_cast<uint64_t>(obj_start);
+    const uint64_t fa = reinterpret_cast<uint64_t>(field_ptr);
+    if (fa < oa + 8u || (fa - oa) > 0x4000u)
+        return;
+
+    void* owner_type = nullptr;
+    if (!safe_read_pod(oa, owner_type) || !owner_type)
+        return;
+
+    uint32_t type_hash8 = 0u;
+    if (!safe_read_pod(reinterpret_cast<uint64_t>(owner_type) + kOffScriptTypeHash8, type_hash8) ||
+        type_hash8 != kHashPhotoStudioVmType) {
         return;
     }
 
-    orig();
-    leave_pause_bypass(image_base);
+    const uint64_t target_off = fa - oa - 8u;
+    uint64_t vis_off = UINT64_MAX;
+    if (g_photo_vm_type_cached.load(std::memory_order_acquire) == owner_type) {
+        vis_off = g_photo_ui_vis_off_cached.load(std::memory_order_relaxed);
+    } else if (resolve_photo_hud_vis_offset(owner_type, image_base, image_size, vis_off)) {
+        g_photo_ui_vis_off_cached.store(vis_off, std::memory_order_relaxed);
+        g_photo_vm_type_cached.store(owner_type, std::memory_order_release);
+    }
+
+    if (vis_off == UINT64_MAX || target_off != vis_off)
+        return;
+
+    uint8_t vis = 1u;
+    if (!safe_read_pod(oa + 8u + vis_off, vis))
+        return;
+
+    const bool now_hidden  = (vis == 0u);
+    const bool prev_hidden = g_hud_user_hidden.exchange(now_hidden, std::memory_order_acq_rel);
+    if (now_hidden != prev_hidden) {
+        {
+            std::lock_guard<std::mutex> lock(g_hud_state_mutex);
+            g_hud_state.user_hidden = now_hidden;
+        }
+        wake_hud_thread();
+        log_line(VISE_LOG_INFO, g_debug_log.load(std::memory_order_relaxed),
+                 "photo studio UI visibility -> %s (type=0x%08X fhash=0x%08X off=0x%llX val=%u)",
+                 now_hidden ? "hidden" : "visible",
+                 kHashPhotoStudioVmType, kHashPhotoHudVisField,
+                 static_cast<unsigned long long>(vis_off), static_cast<unsigned>(vis));
+    }
+}
+
+void __fastcall detour_ui_notify_field(void* field_ptr)
+{
+    ActiveHookScope hook_scope{};
+    const auto orig = std::atomic_ref<UiNotifyFieldFn>(g_orig_ui_notify_field).load(std::memory_order_acquire);
+    if (!g_shutting_down.load(std::memory_order_acquire) &&
+        g_enabled.load(std::memory_order_relaxed) &&
+        g_photo_mode_active.load(std::memory_order_acquire) &&
+        g_ui_notify_verified.load(std::memory_order_acquire) &&
+        field_ptr != nullptr) {
+        inspect_photo_hud_vis_field(field_ptr);
+    }
+    if (orig) {
+        orig(field_ptr);
+    }
 }
 
 void __fastcall detour_precip_update()
@@ -4375,6 +4542,7 @@ void VISE_CALL on_script_tick(void*, double)
     if (!is_photo_mode_active_now(dir)) {
         (void)restore_env_snapshot_if_dirty("script_tick_exit");
         emit_photo_hud_state(false, false, false, false, false);
+        reset_photo_hud_visibility();
         reset_env_input_state();
     }
 }
@@ -4421,8 +4589,8 @@ bool rollback_registrations()
     }
 
     bool all_unregistered = true;
+    all_unregistered &= unregister_hook_with_retry("UI_NotifyField",                           g_hook_ui_notify_field);
     all_unregistered &= unregister_hook_with_retry("CPrecip_Update",                           g_hook_precip_update);
-    all_unregistered &= unregister_hook_with_retry("CPrecip_PrepareRender",                    g_hook_precip_prepare);
     all_unregistered &= unregister_hook_with_retry("GpuPrecipRender",                          g_hook_gpu_precip_render);
     all_unregistered &= unregister_hook_with_retry("MasterWeatherTick",                        g_hook_master_weather_tick);
     all_unregistered &= unregister_hook_with_retry("camPhotoModeSettingsBehavior::OnActivate", g_hook_settings_activate);
@@ -4448,6 +4616,7 @@ bool rollback_registrations()
     g_photo_dir.store(nullptr, std::memory_order_release);
     g_cached_main_game_hwnd.store(nullptr, std::memory_order_release);
     g_cached_main_game_hwnd_ms.store(0u, std::memory_order_relaxed);
+    reset_photo_hud_visibility();
     reset_env_input_state();
 
     const bool drained = (g_hook_in_flight.load(std::memory_order_acquire) == 0u) &&
@@ -4455,8 +4624,9 @@ bool rollback_registrations()
     // Per vise.h:332, preserve g_orig_* trampolines whenever ANY hook failed to unregister so
     // still-attached detours always forward safely to vanilla instead of dropping camera updates.
     if (all_unregistered && drained) {
+        std::atomic_ref<UiNotifyFieldFn>(g_orig_ui_notify_field).store(nullptr, std::memory_order_release);
+        std::atomic_ref<GcFindObjFn>(g_gc_find_obj).store(nullptr, std::memory_order_release);
         std::atomic_ref<PrecipUpdateFn>(g_orig_precip_update).store(nullptr, std::memory_order_release);
-        std::atomic_ref<PrecipPrepareRenderFn>(g_orig_precip_prepare).store(nullptr, std::memory_order_release);
         std::atomic_ref<GpuPrecipRenderFn>(g_orig_gpu_precip_render).store(nullptr, std::memory_order_release);
         std::atomic_ref<MasterWeatherTickFn>(g_orig_master_weather_tick).store(nullptr, std::memory_order_release);
         std::atomic_ref<SettingsOnActivateFn>(g_orig_settings_activate).store(nullptr, std::memory_order_release);
@@ -4465,6 +4635,9 @@ bool rollback_registrations()
         std::atomic_ref<XInputGetStateFn>(g_xinput_get_state).store(nullptr, std::memory_order_release);
         g_xinput_resolve_tried.store(false, std::memory_order_release);
         g_env_globals_verified.store(false, std::memory_order_release);
+        g_ui_notify_verified.store(false, std::memory_order_release);
+        g_photo_vm_type_cached.store(nullptr, std::memory_order_release);
+        g_photo_ui_vis_off_cached.store(UINT64_MAX, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lock(g_hud_emit_mutex);
             g_last_hud_payload.clear();
@@ -4565,7 +4738,6 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         verify_signature("MasterWeatherTick", kRvaMasterWeatherTick, kSigMasterWeatherTick) &&
         verify_signature("CWeather::Update", kRvaWeatherUpdate, kSigWeatherUpdate) &&
         verify_signature("GpuPrecipRender", kRvaGpuPrecipRender, kSigGpuPrecipRender) &&
-        verify_signature("CPrecip_PrepareRender", kRvaPrecipPrepareRender, kSigPrecipPrepareRender) &&
         verify_signature("CPrecip_Update", kRvaPrecipUpdate, kSigPrecipUpdate) &&
         verify_signature("GetPhotoModeDirector", kRvaGetPhotoModeDirector, kSigGetPhotoModeDirector) &&
         verify_signature("GetActiveDirector", kRvaGetActiveDirector, kSigGetActiveDirector) &&
@@ -4634,12 +4806,52 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         install("camPhotoModeSettingsBehavior::OnActivate", kRvaSettingsOnActivate, &detour_settings_on_activate, &g_orig_settings_activate, &g_hook_settings_activate, kSigSettingsOnActivate) &&
         install("MasterWeatherTick", kRvaMasterWeatherTick, &detour_master_weather_tick, &g_orig_master_weather_tick, &g_hook_master_weather_tick, kSigMasterWeatherTick) &&
         install("GpuPrecipRender", kRvaGpuPrecipRender, &detour_gpu_precip_render, &g_orig_gpu_precip_render, &g_hook_gpu_precip_render, kSigGpuPrecipRender) &&
-        install("CPrecip_PrepareRender", kRvaPrecipPrepareRender, &detour_precip_prepare_render, &g_orig_precip_prepare, &g_hook_precip_prepare, kSigPrecipPrepareRender) &&
         install("CPrecip_Update", kRvaPrecipUpdate, &detour_precip_update, &g_orig_precip_update, &g_hook_precip_update, kSigPrecipUpdate);
 
     if (!ok) {
         rollback_registrations();
         return VISE_OK;
+    }
+
+    // Hook #7 (soft-optional, detour-tolerant for BetterAtm.asi chaining on 0x01517F10):
+    // Mirror GTA VI's real Photo Studio ViewModel HUD visibility bool (0x1AA960A3 / 0x1F87B720).
+    bool ui_notify_hooked = false;
+    const bool gc_and_reg_ok =
+        verify_signature("GC_FindObj", kRvaGcFindObj, kSigGcFindObj) &&
+        is_readable_range(img.base_address + kRvaScriptDbTypeRegistry, sizeof(void*));
+    if (gc_and_reg_ok && is_readable_range(img.base_address + kRvaUiNotifyField, 0x28u)) {
+        const auto* fn_bytes = reinterpret_cast<const uint8_t*>(img.base_address + kRvaUiNotifyField);
+        const bool exact_prologue =
+            std::memcmp(fn_bytes, kSigUiNotifyField.data(), kSigUiNotifyField.size()) == 0;
+        const bool is_detour_opcode =
+            fn_bytes[0] == 0xE9u ||
+            (fn_bytes[0] == 0xFFu && fn_bytes[1] == 0x25u) ||
+            (fn_bytes[0] == 0x48u && fn_bytes[1] == 0xB8u) ||
+            (fn_bytes[0] == 0x49u && fn_bytes[1] == 0xBBu);
+        const bool body18_ok =
+            std::memcmp(fn_bytes + 0x18u, kSigUiNotifyFieldBody18.data(), kSigUiNotifyFieldBody18.size()) == 0;
+
+        if (exact_prologue || (is_detour_opcode && body18_ok)) {
+            std::atomic_ref<GcFindObjFn>(g_gc_find_obj).store(
+                reinterpret_cast<GcFindObjFn>(img.base_address + kRvaGcFindObj), std::memory_order_release);
+            g_ui_notify_verified.store(true, std::memory_order_release);
+            auto st_ui = api.register_hook(
+                kRvaUiNotifyField, &detour_ui_notify_field, &g_orig_ui_notify_field, &g_hook_ui_notify_field,
+                exact_prologue ? std::span<const uint8_t>(kSigUiNotifyField) : std::span<const uint8_t>{});
+            if (st_ui == VISE_OK) {
+                ui_notify_hooked = true;
+            } else {
+                g_ui_notify_verified.store(false, std::memory_order_release);
+                g_hook_ui_notify_field = {};
+                log_line(VISE_LOG_WARN, true,
+                         "register_hook(UI_NotifyField 0x%llX) skipped (%s) — continuing with 6 core hooks",
+                         kRvaUiNotifyField, vise_status_name(st_ui));
+            }
+        } else {
+            log_line(VISE_LOG_WARN, true,
+                     "UI_NotifyField (0x%llX) signature mismatch — HUD ViewModel visibility sync disabled",
+                     kRvaUiNotifyField);
+        }
     }
 
     bool tick_registered = false;
@@ -4652,18 +4864,20 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     }
 
     log_line(VISE_LOG_INFO, true,
-             "hooked 7/7 photo mode hooks (UpdateState=0x%08llX #%u, PhotoCamUpdate=0x%08llX #%u, SettingsOnActivate=0x%08llX #%u, MasterWeatherTick=0x%08llX #%u, GpuPrecipRender=0x%08llX #%u, PrecipPrepare=0x%08llX #%u, PrecipUpdate=0x%08llX #%u, tick=%u, lightEditGate=%s, envScrub=%s, hudHints=%d, base=0x%llX, zero DX12 hooks)",
+             "hooked %d/7 photo mode hooks (UpdateState=0x%08llX #%u, PhotoCamUpdate=0x%08llX #%u, SettingsOnActivate=0x%08llX #%u, MasterWeatherTick=0x%08llX #%u, GpuPrecipRender=0x%08llX #%u, PrecipUpdate=0x%08llX #%u, UiNotifyField=0x%08llX #%u, tick=%u, lightEditGate=%s, envScrub=%s, hudHints=%d, hudVisSync=%s, base=0x%llX, zero DX12 hooks)",
+             ui_notify_hooked ? 7 : 6,
              kRvaUpdateState, g_hook_update_state.id,
              kRvaPhotoCamUpdate, g_hook_photo_cam_update.id,
              kRvaSettingsOnActivate, g_hook_settings_activate.id,
              kRvaMasterWeatherTick, g_hook_master_weather_tick.id,
              kRvaGpuPrecipRender, g_hook_gpu_precip_render.id,
-             kRvaPrecipPrepareRender, g_hook_precip_prepare.id,
              kRvaPrecipUpdate, g_hook_precip_update.id,
+             kRvaUiNotifyField, ui_notify_hooked ? g_hook_ui_notify_field.id : 0u,
              tick_registered ? static_cast<unsigned>(g_tick_handle.id) : 0u,
              light_mgr_ok ? "ready" : "off",
              (env_globals_ok && g_enable_env_scrub.load(std::memory_order_relaxed)) ? "ready" : "off",
              g_show_hud_hints.load(std::memory_order_relaxed) ? 1 : 0,
+             ui_notify_hooked ? "viewmodel" : "off",
              img.base_address);
     return VISE_OK;
 }
@@ -4678,12 +4892,12 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
                            vise_handle_valid(g_hook_settings_activate) ||
                            vise_handle_valid(g_hook_master_weather_tick) ||
                            vise_handle_valid(g_hook_gpu_precip_render) ||
-                           vise_handle_valid(g_hook_precip_prepare) ||
-                           vise_handle_valid(g_hook_precip_update);
+                           vise_handle_valid(g_hook_precip_update) ||
+                           vise_handle_valid(g_hook_ui_notify_field);
 
     if (had_hooks) {
         log_line(VISE_LOG_INFO, true,
-                 "shutdown: unregistering all 7 hooks (total_unlocks=%llu freecam_frames=%llu mode_toggles=%llu light_lock_frames=%llu env_scrubs=%llu env_restores=%llu hud_paints=%llu)",
+                 "shutdown: unregistering all hooks (total_unlocks=%llu freecam_frames=%llu mode_toggles=%llu light_lock_frames=%llu env_scrubs=%llu env_restores=%llu hud_paints=%llu)",
                  static_cast<unsigned long long>(g_unlock_count.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_freecam_frames.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_mode_toggles.load(std::memory_order_relaxed)),
