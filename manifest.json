@@ -1,6 +1,6 @@
 {
   "schema": "gta6-mod-pack.v1",
-  "pack_version": "2026.12.31-r1",
+  "pack_version": "2026.12.31-r2",
   "target_game_build": "1.0.2.1",
   "requires": {
     "runner": "recompdev/tequila (v1.0.0+, tested on v1.0.0) or skuza-oss/vodka (v0.8.0+)",
@@ -481,17 +481,17 @@
       "id": "motel_sleep",
       "name": "Motel, Hotel & Safehouse Sleeping",
       "type": "luau",
-      "version": "3.3.0",
+      "version": "3.3.1",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Complete runtime-only rest & motel overhaul with zero save writes: smooth vanilla-style fade transitions with anti-deadlock watchdog, true upstream Story Vitals tiredness reset & both-protagonist sync (paired with SleepRestBridge.asi) across 31 Pause-Map-only lodging pins (BLIP_MODIFIER_PAUSE_MAP_ONLY with hardened retry queue & clean unload modifier removal, hidden on minimap and in vehicle hold-Down look mode, street POIs relocated off roads onto real front doors/entrances), open-lobby front-desk clerk check-in sleep prompts (Tequesta Tides Hotel & Spa and Rico Huxley Hotels, with exterior door fallback), realistic mission-gated weather progression on sleep (plus motel_sleep:slept event broadcast), safehouses, 33 indoor bed props, indoor couches, stock RV/camper mobile beds (Journey, Moocher, Trotter, Voyager), Pause Menu parked car naps (duration picker with vehicle freeze/handbrake, capped at 2 consecutive), prime-staggered scan cadence, and clean coexistence with Leonida Motels, Vice Living, and world_seating.",
+      "summary": "Complete runtime-only rest & motel overhaul with zero save writes: smooth vanilla-style fade transitions with anti-deadlock watchdog, true upstream Story Vitals tiredness reset & both-protagonist sync (paired with SleepRestBridge.asi) across 32 Pause-Map-only lodging pins (BLIP_MODIFIER_PAUSE_MAP_ONLY with hardened retry queue & clean unload modifier removal, hidden on minimap and in vehicle hold-Down look mode), open-lobby front-desk clerk check-in sleep prompts across all 7 enterable-lobby hotels (Rico Huxley Hotels, Tequesta Tides Hotel & Spa, The High Life Hotel, High Tide Hotel, The Emerald Hotel, Y Hotel, and Ozius Hotel — zero stray exterior street prompts), all 13 closed-exterior hotels verified on solid dry off-road front entrances, realistic mission-gated weather progression on sleep (plus motel_sleep:slept event broadcast), safehouses, 33 indoor bed props, indoor couches, stock RV/camper mobile beds (Journey, Moocher, Trotter, Voyager), Pause Menu parked car naps (duration picker with vehicle freeze/handbrake, capped at 2 consecutive), prime-staggered scan cadence, and clean coexistence with Leonida Motels, Vice Living, and world_seating.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/motel_sleep.luau",
           "install_rel": "bin/scripts/motel_sleep.luau",
-          "sha256": "a2b9083724caf372eee7b5927b3fc5bfa3f9eda12ba48fa4a8c3cbed61f22daf",
-          "size_bytes": 148053,
+          "sha256": "4d5ed97a6c70d8d317cd829dfbf1c3410fc4e26126209ab618cb1a9d7e916ebe",
+          "size_bytes": 148568,
           "preserve_if_exists": false
         }
       ],

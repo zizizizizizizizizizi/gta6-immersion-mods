@@ -1,7 +1,7 @@
--- motel_sleep.luau -- Complete Rest & Motel Overhaul (v3.3.0, Lobby Front-Desk Clerk Check-In + Off-Road Building POIs + Sleep Weather Bridge + Pause Menu Car Nap / Camper Bed + Upstream Vitals Bridge)
+-- motel_sleep.luau -- Complete Rest & Motel Overhaul (v3.3.1, Live-Verified Lobby Front-Desk Clerk Check-In + Off-Road Building POIs + Sleep Weather Bridge + Pause Menu Car Nap / Camper Bed + Upstream Vitals Bridge)
 -- Runtime-only VISE Luau mod (100% runtime-only, zero save writes, zero in-car hotkeys, zero automatic car hints).
 --
--- Features (v3.3.0):
+-- Features (v3.3.1):
 -- 1. True Upstream Vitals / Tiredness Reset + Both-Protagonist Sync (via SleepRestBridge.asi):
 --    - Emits `sleep_rest_bridge:apply_rest` after advancing the clock during the pitch-black rest hold so
 --      SleepRestBridge.asi invokes GTA VI's real upstream Story Vitals `OnSlept()` for the active
@@ -27,8 +27,8 @@
 --      and explicit Confirm / Cancel. Cancel does nothing; Confirm runs the full smooth fade-to-black.
 --    - Car Nap stays capped at 2 consecutive naps (resets on any motel, bed, couch, camper, or vanilla sleep).
 --    - Camper Bed (Journey, Moocher, Trotter, Voyager) offers unlimited full bed rest + Well-Rested buff.
--- 3. Enterable Hotel Lobby Front-Desk Clerk Check-In + Off-Road Building POIs + Indoor / Garage Couch
---    & Sofa Rest + 33 Bed Props + 31 Pause-Map-Only Blips.
+-- 3. Live-Verified Enterable Hotel Lobby Front-Desk Clerk Check-In + Off-Road Building POIs + Indoor / Garage Couch
+--    & Sofa Rest + 33 Bed Props + 32 Pause-Map-Only Blips.
 
 local PromptHub = require("prompt_hub")
 local ok_ui_kit, UI_KIT = pcall(require, "ui_kit")
@@ -233,26 +233,28 @@ local LODGING_SPOTS: { LodgingSpot } = {
 	{ id = "break_inn", name = "Break Inn", kind = "inn", fee = MOTEL_FEE_DOLLARS, x = -475.80, y = 316.00, z = 3.10, radius = LODGING_ZONE_RADIUS_M },
 	{ id = "easy_inn", name = "Easy Inn", kind = "inn", fee = MOTEL_FEE_DOLLARS, x = -6105.10, y = 4371.60, z = 17.00, radius = LODGING_ZONE_RADIUS_M },
 	{ id = "sweetbay_inn", name = "Sweetbay Inn", kind = "inn", fee = MOTEL_FEE_DOLLARS, x = -6823.70, y = 158.70, z = 15.90, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "albany_hotel", name = "Albany Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1964.60, y = 1815.00, z = 7.50, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "annabelle_hotel", name = "Annabelle Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1845.30, y = -245.40, z = 8.70, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "albany_hotel", name = "Albany Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1964.60, y = 1841.00, z = 4.94, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "annabelle_hotel", name = "Annabelle Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1862.62, y = -235.40, z = 6.59, radius = LODGING_ZONE_RADIUS_M },
 	{ id = "banner_hotel", name = "Banner Hotel & Spa", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = -734.60, y = -461.90, z = 3.70, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "boardwalk_hotel", name = "Boardwalk Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1935.00, y = 564.90, z = 2.00, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "boardwalk_hotel", name = "Boardwalk Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1913.30, y = 552.80, z = 2.21, radius = LODGING_ZONE_RADIUS_M },
 	{ id = "charleston_hotel", name = "Charleston Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1951.60, y = 844.10, z = 2.67, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "high_tide_hotel", name = "High Tide Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1964.60, y = 1865.10, z = 5.03, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "hotel_sapphire", name = "Hotel Sapphire", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1659.70, y = 1832.60, z = 2.09, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "kowaachobee_hotel", name = "Kowaachobee Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = -4061.60, y = 683.20, z = 3.60, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "rico_huxley_hotels", name = "Rico Huxley Hotels", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = -572.60, y = -560.30, z = 3.10, radius = LOBBY_ZONE_RADIUS_M, has_lobby = true },
-	{ id = "high_life_hotel", name = "The High Life Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1982.30, y = -328.70, z = 8.10, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "kimberley_hotel", name = "The Kimberley Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1954.40, y = 972.40, z = 6.10, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "y_hotel", name = "Y Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1958.10, y = 1590.80, z = 3.45, radius = LOBBY_ZONE_RADIUS_M, has_lobby = true },
-	{ id = "sumerian_hotel", name = "The Sumerian Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = -290.10, y = 833.80, z = 4.70, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "tequesta_tides_hotel", name = "Tequesta Tides Hotel & Spa", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = -466.30, y = -824.10, z = 2.41, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "doigt_dor_hotel", name = "Doigt d'Or", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1929.90, y = 1147.20, z = 3.90, radius = LOBBY_ZONE_RADIUS_M, has_lobby = true },
-	{ id = "emerald_hotel", name = "The Emerald Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1728.70, y = 1058.80, z = 5.00, radius = LODGING_ZONE_RADIUS_M },
-	-- Additional confirmed 1.0.2.1 enterable lobby hotels (clarissa_hotel verified closed-exterior in live Story Mode)
-	{ id = "ocean_view_hotel", name = "Ocean View Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1945.80, y = 649.10, z = 2.50, radius = LOBBY_ZONE_RADIUS_M, has_lobby = true },
-	{ id = "clarissa_hotel", name = "Clarissa Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = -271.80, y = -500.70, z = 3.50, radius = LODGING_ZONE_RADIUS_M },
-	{ id = "x_hotel", name = "X Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = -1753.80, y = -506.50, z = 3.50, radius = LOBBY_ZONE_RADIUS_M, has_lobby = true },
+	{ id = "high_tide_hotel", name = "High Tide Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1935.11, y = 1871.64, z = 6.42, radius = LOBBY_ZONE_RADIUS_M, has_lobby = true },
+	{ id = "hotel_sapphire", name = "Hotel Sapphire", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1659.70, y = 1800.60, z = 2.74, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "kowaachobee_hotel", name = "Kowaachobee Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = -4078.92, y = 673.20, z = 2.70, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "rico_huxley_hotels", name = "Rico Huxley Hotels", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = -570.30, y = -575.40, z = 2.45, radius = LOBBY_ZONE_RADIUS_M, has_lobby = true },
+	{ id = "high_life_hotel", name = "The High Life Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1992.81, y = -300.78, z = 7.35, radius = LOBBY_ZONE_RADIUS_M, has_lobby = true },
+	{ id = "kimberley_hotel", name = "The Kimberley Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1954.40, y = 998.40, z = 6.09, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "y_hotel", name = "Y Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1957.86, y = 1582.24, z = 3.94, radius = LOBBY_ZONE_RADIUS_M, has_lobby = true },
+	{ id = "sumerian_hotel", name = "The Sumerian Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = -290.10, y = 813.80, z = 3.56, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "tequesta_tides_hotel", name = "Tequesta Tides Hotel & Spa", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = -508.50, y = -795.70, z = 3.70, radius = 65.0, has_lobby = true },
+	{ id = "doigt_dor_hotel", name = "Doigt d'Or", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1929.90, y = 1147.20, z = 3.90, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "emerald_hotel", name = "The Emerald Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1723.50, y = 1061.49, z = 5.26, radius = LOBBY_ZONE_RADIUS_M, has_lobby = true },
+	-- Additional GTA VI 1.0.2.1 hotels (ozius_hotel live-verified enterable lobby w/ front-desk clerk;
+	-- ocean_view_hotel, clarissa_hotel, x_hotel live-verified closed-exterior in Story Mode, placed on dry off-road entrances)
+	{ id = "ozius_hotel", name = "Ozius Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = -492.21, y = 1516.13, z = 2.41, radius = LOBBY_ZONE_RADIUS_M, has_lobby = true },
+	{ id = "ocean_view_hotel", name = "Ocean View Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = 1918.40, y = 658.40, z = 2.83, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "clarissa_hotel", name = "Clarissa Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = -285.80, y = -500.70, z = 1.44, radius = LODGING_ZONE_RADIUS_M },
+	{ id = "x_hotel", name = "X Hotel", kind = "hotel", fee = MOTEL_FEE_DOLLARS, x = -1743.80, y = -523.82, z = 2.38, radius = LODGING_ZONE_RADIUS_M },
 	-- Mount Kalaga Retreat & Lakeside Cabins (1 consolidated map blip at Angler's Retreat; all 5 sleepable)
 	{ id = "anglers_retreat", name = "Angler's Retreat", kind = "inn", fee = MOTEL_FEE_DOLLARS, x = -1957.90, y = 7046.20, z = 45.30, radius = LODGING_ZONE_RADIUS_M },
 	{ id = "creaking_pine_cabin", name = "Creaking Pine Cabin", kind = "inn", fee = MOTEL_FEE_DOLLARS, x = -1983.40, y = 6990.90, z = 57.60, radius = LODGING_ZONE_RADIUS_M, map_blip = false },
@@ -422,6 +424,8 @@ local CLERK_SCENARIO_HASHES: { [number]: boolean } = {
 	[0xC6315488] = true, -- stand_wait
 	[0x219B88D6] = true, -- stand_generic
 	[0xE713B2CA] = true, -- lean_counter
+	[0x7F5C846D] = true, -- live-verified front-desk clerk stand/work (Tequesta Tides, Emerald, Rico Huxley)
+	[0x4B88B206] = true, -- live-verified front-desk clerk desk interaction (High Life, Grand Majestic)
 	[0xEA94426F] = true, -- sit_chair_atdesk_computer
 	[0xEA729A0C] = true, -- sit_officechair_atdesk_computer
 	[0x05F5805C] = true, -- sit_officechair_atdesk_laptop
@@ -2145,7 +2149,7 @@ local function refresh_onfoot_sleep_option(ped: string)
 					return
 				end
 				local dist_to_lobby_desk = math.sqrt((px - spot.x) ^ 2 + (py - spot.y) ^ 2)
-				if dist_to_lobby_desk <= LODGING_PROMPT_RANGE_M then
+				if dist_to_lobby_desk <= CLERK_PROMPT_RANGE_M then
 					local txt = if spot.fee > 0
 						then string.format("Check In %dh ($%d)", SLEEP_HOURS, spot.fee)
 						else string.format("Check In %dh", SLEEP_HOURS)
@@ -3610,7 +3614,7 @@ vise.on_unload(function(reason: string?)
 end)
 
 log_info(string.format(
-	"loaded v3.3.0 (motel_fee=$%d, sleep=+%dh, couch=+%dh, car_nap=pause_menu/max%d, fade=%d/%d/%dms layer=%d, bed_props=33, clerk_models=18, camper_beds=4, leonida_hybrid=%s, motel_door_unlock=%s, map_blips=%s)",
+	"loaded v3.3.1 (motel_fee=$%d, sleep=+%dh, couch=+%dh, car_nap=pause_menu/max%d, fade=%d/%d/%dms layer=%d, bed_props=33, clerk_models=18, camper_beds=4, leonida_hybrid=%s, motel_door_unlock=%s, map_blips=%s)",
 	MOTEL_FEE_DOLLARS,
 	SLEEP_HOURS,
 	COUCH_REST_HOURS,
