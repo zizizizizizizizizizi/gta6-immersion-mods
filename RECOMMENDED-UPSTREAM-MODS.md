@@ -26,7 +26,7 @@ These runtimes and companion mods are maintained by their original authors and a
 
 ### 3. Modmee Character Editor *(Custom-Patched Upstream Included in This Repo)*
 - **Official repo:** <https://github.com/Modmee/modmee-character-editor> (GPL-3.0)
-- **Version in this repo:** `v0.43.8+bugfix9` (`7da0ead9` + 6 source patches in [`patches/modmee/`](patches/modmee/))
+- **Version in this repo:** `v0.43.8+bugfix10` (`7da0ead9` + 7 source patches in [`patches/modmee/`](patches/modmee/))
 - **Hotkeys:** `F3` / `RB + D-Pad Right` (on-foot unpaused freeroam only; Studio finder remapped to `Ctrl+N` / `Ctrl+T`).
 
 ---
@@ -37,7 +37,7 @@ These runtimes and companion mods are maintained by their original authors and a
 
 | Mod | Author | Tested Version | Official Repo | Conflict-Free Config & Notes |
 |---|---|---|---|---|
-| **ExtendedShops** | `iMex6K` | `v1.3.4` | <https://github.com/iMex6K/ExtendedShops> | Expanded clothing, barber, and NPC/locked shop styles (includes upstream `#668` boot-save fix). For quiet Modmee coexistence in `ExtendedShops.ini`: set `other_look_mods=0`, `redress_after_load=0`, `[Developer] companion_look=0`, `check_updates=0`, `auto_update=0`, `update_check_minutes=0`, `notifications=0`, `shop_notices=0`, `start_message=0`, `ready_message=0`, `remove_alert=0`, `setup_done=1`, and `[Random] pad_messages=0`. Always preserve `bin/plugins/ExtendedShops/data/KeptStyles.txt` on updates. |
+| **ExtendedShops** | `iMex6K` | `v1.3.5` | <https://github.com/iMex6K/ExtendedShops> | Expanded clothing, barber, and NPC/locked shop styles (includes upstream `#668` boot-save fix). For quiet Modmee coexistence in `ExtendedShops.ini`: set `other_look_mods=0`, `redress_after_load=1` (restores kept styles behind the loading screen rather than delaying after spawn), `[Developer] companion_look=0`, `check_updates=0`, `auto_update=0`, `update_check_minutes=0`, `notifications=0`, `shop_notices=0`, `start_message=0`, `ready_message=0`, `remove_alert=0`, `setup_done=1`, and `[Random] pad_messages=0`. Always preserve `bin/plugins/ExtendedShops/data/KeptStyles.txt` on updates. |
 | **Hair Control** | `Vausito` | `v1.1.0` | <https://github.com/Vausito/hair-control> | Tie-up hair toggle (`L` key) and Outfits wheel prompt (`tie_up_hair.asi`). |
 | **Merge Da Bags** | `NaveeleaL` | `v1.1.0` | <https://github.com/NaveeleaL/VItamins> | Trunk/duffel bag item merging. Remap its toggle key off `PageDown` to **`NumPad 0`** so it does not collide with *Snappy Menus*, and omit sample `ui_kit` `F10`/`LB+RB` scripts. |
 | **Mirror Styles** | `Vausito` | `v1.0.3` | <https://github.com/Vausito/mirror-styles> | Switch hairstyles directly at mirrors (`mirror.asi` + `mirror_tracker.luau`). |

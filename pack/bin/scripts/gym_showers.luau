@@ -1,4 +1,4 @@
--- gym_showers.luau -- Working interactive gym & club showers for GTA VI (1.0.2.1) v3.6.0
+-- gym_showers.luau -- Working interactive gym & club showers for GTA VI (1.0.2.1) v3.6.1
 -- Runtime-only VISE Luau mod (no save-file writes, no new hotkeys — uses PromptHub).
 --
 -- Features (v3.4.0 — exact vanilla safehouse shower Focus restore & temporary Focus buff + strict calibrated stalls):
@@ -78,7 +78,7 @@ local PED_HIDDEN_GRACE_SEC = 0.75 -- ignore transient camera-close / outfit-swap
 local UNDRESS_APPLY_DELAY_SEC = 0.05 -- ~3 frames so Modmee's shower_tick arms activity_holds_target first
 local OUTFIT_LOAD_TIMEOUT_SEC = 5.0
 local RESTORE_LOAD_TIMEOUT_SEC = 3.0
-local RESTORE_SETTLE_DELAY_SEC = 0.08 -- keep 0xA714BF1A armed ~80ms after S_APPLY_OUTFIT so Modmee stays yielded while settling
+local RESTORE_SETTLE_DELAY_SEC = 0.08 -- wait ~80ms after restoring prev_hash so Modmee drops shower g_activity before saved_coll applies
 local RESTORE_HARD_CEILING_SEC = 45.0 -- max deferred restore wait across respawn/cutscene/arrest
 
 -- Verified GTA VI 1.0.2.1 streamable faucet-only PTFX dictionaries & effects (extracted from data.rpf).
@@ -275,8 +275,9 @@ local restore_hash = 0
 local restore_coll: number? = nil
 local restore_deadline = 0.0
 local restore_hard_deadline = 0.0
-local restore_applied = false
-local restore_release_at = 0.0
+local restore_slot_cleared = false
+local restore_apply_at = 0.0
+local perschar_dirt_cleared = false
 
 -- Verified indoor shower-washing scenario state
 local scenario_launched = false
@@ -865,8 +866,8 @@ local function clear_restore_state()
 	restore_coll = nil
 	restore_deadline = 0.0
 	restore_hard_deadline = 0.0
-	restore_applied = false
-	restore_release_at = 0.0
+	restore_slot_cleared = false
+	restore_apply_at = 0.0
 end
 
 local function finalize_pending_restore(allow_natives: boolean, force_now: boolean, player_idx: number?)
@@ -882,57 +883,101 @@ local function finalize_pending_restore(allow_natives: boolean, force_now: boole
 		return
 	end
 
-	-- Phase 2: S_APPLY_OUTFIT already succeeded; keep 0xA714BF1A armed for ~80ms so Modmee stays
-	-- yielded until the outfit swap settles, then release the collection and restore prev_hash.
-	if restore_applied then
-		if not force_now and elapsed_sec < restore_release_at then
+	local ped = tracked_ped
+	if ped == nil then
+		local ok_ped, live_ped = safe_call("PLAYER::PLAYER_PED_ID", "->h")
+		if ok_ped and is_valid_handle(live_ped) then
+			ped = live_ped :: string
+		end
+	end
+
+	local ped_ok = is_ped_alive(ped)
+	local who_matches = true
+	if ped_ok and who ~= 0 then
+		local pidx = player_idx
+		if pidx == nil then
+			local ok_idx, pidx_raw = safe_call("PLAYER::GET_PLAYER_INDEX", "->i32")
+			if ok_idx and is_finite_number(pidx_raw) then
+				pidx = math.floor(pidx_raw :: number)
+			end
+		end
+		if pidx ~= nil then
+			local ok_who, cur_who_raw = safe_call("PLAYER::_GET_PLAYER_CHARACTER_HASH", "i32->u32", pidx :: number)
+			if ok_who and is_finite_number(cur_who_raw) then
+				who_matches = (math.floor(cur_who_raw :: number) == who)
+			end
+		end
+	end
+
+	if not (ped_ok and who_matches) then
+		if not force_now and elapsed_sec < restore_hard_deadline then
+			-- Ped is currently dead/respawning/cutscene/switched: keep restore_coll alive until a living
+			-- ped matching restore_who returns to freeroam, and push the stream deadline out cleanly.
+			restore_deadline = math.max(restore_deadline, elapsed_sec + RESTORE_LOAD_TIMEOUT_SEC)
 			return
 		end
+		local slot_was_cleared = restore_slot_cleared
 		clear_restore_state()
 		release_collection_safe(sc, true)
-		if who ~= 0 and prev_hash ~= 0 then
+		if not slot_was_cleared and who ~= 0 and prev_hash ~= 0 then
 			safe_call("PERSCHAR::_SET_ACTIVE_PERSCHAR_OUTFIT_HASH", "u32,u32,b->", who, prev_hash, false)
-			log_info(string.format("re-dressed to saved outfit 0x%08X (applied=true)", prev_hash))
+			log_info(string.format("re-dressed to saved outfit 0x%08X (applied=false)", prev_hash))
 		end
 		emit_shower_event(false)
 		return
 	end
 
-	local ped_ok = is_ped_alive(tracked_ped)
-	local who_matches = true
-	if ped_ok and who ~= 0 and player_idx ~= nil then
-		local ok_who, cur_who_raw = safe_call("PLAYER::_GET_PLAYER_CHARACTER_HASH", "i32->u32", player_idx :: number)
-		if ok_who and is_finite_number(cur_who_raw) then
-			who_matches = (math.floor(cur_who_raw :: number) == who)
+	-- Phase 1: Restore PERSCHAR back to prev_hash FIRST so Modmee clears shower g_activity before
+	-- S_APPLY_OUTFIT fires. Applying saved_coll while 0xA714BF1A is still active bumps g_story_dresses
+	-- and triggers Modmee to re-apply the shower outfit over the restored shoes & jewelry.
+	if not restore_slot_cleared then
+		if who ~= 0 and prev_hash ~= 0 then
+			safe_call("PERSCHAR::_SET_ACTIVE_PERSCHAR_OUTFIT_HASH", "u32,u32,b->", who, prev_hash, false)
+		end
+		restore_slot_cleared = true
+		if sc ~= nil and not force_now then
+			restore_apply_at = elapsed_sec + RESTORE_SETTLE_DELAY_SEC
+			return
 		end
 	end
 
+	-- Phase 2: After ~80ms settle (so Modmee has dropped 0xA714BF1A), apply the exact saved collection
+	-- unless a mission/script already switched PERSCHAR onto a different outfit in the meantime.
 	local applied = false
-	if sc ~= nil and ped_ok and who_matches then
-		local is_ready, did_apply = try_apply_loaded_collection(sc, tracked_ped :: string)
-		if is_ready then
-			applied = did_apply
-			if did_apply and not force_now then
-				restore_applied = true
-				restore_release_at = elapsed_sec + RESTORE_SETTLE_DELAY_SEC
-				return
-			end
-		elseif not force_now and elapsed_sec < restore_deadline then
-			-- Still streaming saved_coll while 0xA714BF1A keeps Modmee yielded; poll again next tick.
+	local skipped_changed = false
+	if sc ~= nil then
+		if not force_now and elapsed_sec < restore_apply_at then
 			return
 		end
-	elseif not force_now and elapsed_sec < restore_hard_deadline then
-		-- Ped is currently dead/respawning/cutscene/switched: keep restore_coll alive until a living
-		-- ped matching restore_who returns to freeroam, and push the stream deadline out cleanly.
-		restore_deadline = math.max(restore_deadline, elapsed_sec + RESTORE_LOAD_TIMEOUT_SEC)
-		return
+		if who ~= 0 and prev_hash ~= 0 then
+			local ok_cur, cur_raw = safe_call("PERSCHAR::_GET_ACTIVE_PERSCHAR_OUTFIT_HASH", "u32,b->u32", who, false)
+			if ok_cur and is_finite_number(cur_raw) then
+				local cur_h = math.floor(cur_raw :: number)
+				if cur_h ~= 0 and cur_h ~= prev_hash and cur_h ~= SHOWER_OUTFIT_HASH then
+					skipped_changed = true
+				end
+			end
+		end
+		if not skipped_changed then
+			local is_ready, did_apply = try_apply_loaded_collection(sc, ped :: string)
+			if not is_ready then
+				if not force_now and elapsed_sec < restore_deadline then
+					return
+				end
+			else
+				applied = did_apply
+			end
+		end
 	end
 
 	clear_restore_state()
 	release_collection_safe(sc, true)
 	if who ~= 0 and prev_hash ~= 0 then
-		safe_call("PERSCHAR::_SET_ACTIVE_PERSCHAR_OUTFIT_HASH", "u32,u32,b->", who, prev_hash, false)
-		log_info(string.format("re-dressed to saved outfit 0x%08X (applied=%s)", prev_hash, tostring(applied)))
+		log_info(string.format(
+			"re-dressed to saved outfit 0x%08X (applied=%s)",
+			prev_hash,
+			if skipped_changed then "skipped_outfit_changed" else tostring(applied)
+		))
 	end
 	emit_shower_event(false)
 end
@@ -1079,8 +1124,8 @@ local function restore_saved_outfit(allow_natives: boolean, force_drop: boolean,
 		restore_who = who
 		restore_hash = prev_hash
 		restore_coll = sc
-		restore_applied = false
-		restore_release_at = 0.0
+		restore_slot_cleared = false
+		restore_apply_at = 0.0
 		restore_deadline = elapsed_sec + RESTORE_LOAD_TIMEOUT_SEC
 		restore_hard_deadline = elapsed_sec + RESTORE_HARD_CEILING_SEC
 		if defer_apply ~= true then
@@ -1339,6 +1384,7 @@ local function stop_shower(reason: string?, allow_natives: boolean, hard_abort: 
 	restore_saved_outfit(allow_natives, drop_restore, reason == "ped_hidden")
 	active = false
 	focus_buff_applied = false
+	perschar_dirt_cleared = false
 	next_heartbeat_sec = 0.0
 	prev_damaged_by_ped = false
 	if was_active then
@@ -1352,7 +1398,22 @@ local function stop_shower(reason: string?, allow_natives: boolean, hard_abort: 
 	end
 end
 
-local function apply_cleanliness(ped: string, player_idx: number, wetness: number)
+local function clear_perschar_dirt_once(player_idx: number)
+	if perschar_dirt_cleared then
+		return
+	end
+	perschar_dirt_cleared = true
+	-- Invoke PERSCHAR dirt reset at most once per shower: calling it on the 0.45s cleanliness loop
+	-- triggers a ~455ms engine re-dress storm on every tick while the shower slot is active.
+	local ok_who, who_raw = safe_call("PLAYER::_GET_PLAYER_CHARACTER_HASH", "i32->u32", player_idx)
+	local who = if ok_who and is_finite_number(who_raw) then math.floor(who_raw :: number) else 0
+	if who == PERSCHAR_JASON or who == PERSCHAR_LUCIA then
+		safe_call("PERSCHAR::_RESET_PERSCHAR_DIRT", "u32->", who)
+		safe_call("PERSCHAR::_SET_PERSCHAR_DIRT_INTENSITY", "u32,f32->", who, 0.0)
+	end
+end
+
+local function apply_cleanliness(ped: string, wetness: number)
 	safe_call("PED::CLEAR_PED_BLOOD_DAMAGE", "h->", ped)
 	safe_call("PED::CLEAR_PED_ENV_DIRT", "h->", ped)
 	safe_call("PED::_CLEAR_PED_SWEAT", "h->", ped)
@@ -1362,13 +1423,6 @@ local function apply_cleanliness(ped: string, player_idx: number, wetness: numbe
 	safe_call("PED::_SET_PED_WETNESS_AMOUNT", "h,f32->", ped, wetness)
 	safe_call("PED::_SET_PED_WETNESS_FADE_TARGET", "h,f32->", ped, wetness)
 	safe_call("PED::_SET_PED_HAIR_WETNESS", "h,f32->", ped, wetness)
-
-	local ok_who, who_raw = safe_call("PLAYER::_GET_PLAYER_CHARACTER_HASH", "i32->u32", player_idx)
-	local who = if ok_who and is_finite_number(who_raw) then math.floor(who_raw :: number) else 0
-	if who == PERSCHAR_JASON or who == PERSCHAR_LUCIA then
-		safe_call("PERSCHAR::_RESET_PERSCHAR_DIRT", "u32->", who)
-		safe_call("PERSCHAR::_SET_PERSCHAR_DIRT_INTENSITY", "u32,f32->", who, 0.0)
-	end
 end
 
 -- ============================================================================
@@ -1565,6 +1619,7 @@ local function start_shower(cand: ShowerCandidate, ped: string, player_idx: numb
 	next_clean_sec = elapsed_sec
 	next_heartbeat_sec = elapsed_sec + HEARTBEAT_INTERVAL_SEC
 	focus_buff_applied = false
+	perschar_dirt_cleared = false
 
 	ptfx_stage = 0
 	ptfx_stage_started_sec = elapsed_sec
@@ -1592,7 +1647,8 @@ local function start_shower(cand: ShowerCandidate, ped: string, player_idx: numb
 
 	begin_undress_for_shower(ped, player_idx)
 	emit_shower_event(true)
-	apply_cleanliness(ped, player_idx, 0.20)
+	clear_perschar_dirt_once(player_idx)
+	apply_cleanliness(ped, 0.20)
 	ensure_ptfx_running()
 	ensure_shower_animation(ped)
 	log_info(string.format(
@@ -1649,8 +1705,8 @@ local function reset_tracking(reason: string?, allow_natives: boolean, drop_rest
 	stop_shower(reason, allow_natives, true, force_drop)
 	if force_drop or not allow_natives then
 		finalize_pending_restore(allow_natives, true, nil)
-	elseif restore_pending and restore_applied and reason ~= "ped_hidden" then
-		-- Phase-2 cleanup (S_APPLY_OUTFIT already succeeded; wait 80ms settle then release sc & restore prev_hash)
+	elseif restore_pending and restore_slot_cleared and reason ~= "ped_hidden" then
+		-- Phase-2 cleanup (prev_hash already restored; wait ~80ms settle then apply & release saved_coll)
 		finalize_pending_restore(true, false, nil)
 	end
 	current_candidate = nil
@@ -1917,7 +1973,7 @@ local function tick(dt: number)
 				if elapsed_sec >= next_clean_sec then
 					next_clean_sec = elapsed_sec + CLEAN_INTERVAL_SEC
 					local progress = clamp(active_age / WETNESS_RAMP_SEC, 0.20, 1.0)
-					apply_cleanliness(ped :: string, player_idx, clamp(progress * MAX_WETNESS, 0.20, MAX_WETNESS))
+					apply_cleanliness(ped :: string, clamp(progress * MAX_WETNESS, 0.20, MAX_WETNESS))
 					if not focus_buff_applied and active_age >= SHOWER_FOCUS_BUFF_DELAY_SEC then
 						apply_vanilla_shower_focus_buff(ped :: string)
 					end
@@ -1944,7 +2000,7 @@ local function tick(dt: number)
 	tick_prompt_hub(step_dt)
 end
 
-log_info("loaded v3.6.0 (vanilla Focus restore & temporary Focus buff + verified KNOWN_SHOWER_SPOTS across 5 interiors + beach shower pole only, zero locker prop guessing + downward radians PTFX + real S_APPLY_OUTFIT undress/re-dress + upright standing wash + FP/fade-safe)")
+log_info("loaded v3.6.1 (vanilla Focus restore & temporary Focus buff + verified KNOWN_SHOWER_SPOTS across 5 interiors + beach shower pole only, zero locker prop guessing + downward radians PTFX + two-phase prev_hash-first S_APPLY_OUTFIT undress/re-dress + once-per-shower PERSCHAR dirt reset + upright standing wash + FP/fade-safe)")
 
 vise.on_tick(function(dt: number)
 	local ok, err = pcall(tick, dt)

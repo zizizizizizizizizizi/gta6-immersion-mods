@@ -1,6 +1,6 @@
 {
   "schema": "gta6-mod-pack.v1",
-  "pack_version": "2026.12.31-r3",
+  "pack_version": "2027.01.01-r1",
   "target_game_build": "1.0.2.1",
   "requires": {
     "runner": "recompdev/tequila (v1.0.0+, tested on v1.0.0) or skuza-oss/vodka (v0.8.0+)",
@@ -43,7 +43,7 @@
       "id": "modmee",
       "name": "Modmee Character Editor (Patched)",
       "type": "asi",
-      "version": "0.43.8+bugfix9",
+      "version": "0.43.8+bugfix10",
       "upstream": {
         "repo": "https://github.com/Modmee/modmee-character-editor",
         "tag": "v0.43.8",
@@ -56,13 +56,13 @@
         "RB + D-Pad Right"
       ],
       "save_safe": true,
-      "summary": "Upstream by Modmee (GPL-3.0), rebased on v0.43.8 and included only because this build applies 6 custom source patches in patches/modmee/: full body/armpit/leg/pubic/fine hair + salon & partial-load support, Jason lower-torso vs. pubic hair split, Wardrobe 'No clothes (Naked)' in ui3/classic UI, Lucia/Jason body persistence through sleep & showers, 3rd-person camera restore, on-foot freeroam gamepad open gating (rejecting LB chord conflicts), Studio finder hotkey remap off F3/F6 to Ctrl+N/Ctrl+T, and F3 / RB+D-Pad Right hotkeys.",
+      "summary": "Upstream by Modmee (GPL-3.0), rebased on v0.43.8 and included only because this build applies 7 custom source patches in patches/modmee/: full body/armpit/leg/pubic/fine hair + salon & partial-load support, Jason lower-torso vs. pubic hair split, Wardrobe 'No clothes (Naked)' in ui3/classic UI, Lucia/Jason body persistence through sleep & showers, full shower stripping of fitted/converted garments and earrings (MISC::_GET_KIT_CATEGORY fallback + kind 39) with gym-outfit shower re-dress loop and salon-pollution guards, 3rd-person camera restore, on-foot freeroam gamepad open gating (rejecting LB chord conflicts), Studio finder hotkey remap off F3/F6 to Ctrl+N/Ctrl+T, and F3 / RB+D-Pad Right hotkeys.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/modmee.asi",
           "install_rel": "bin/plugins/modmee.asi",
-          "sha256": "c36a8214d3dd767358d4f97eab51111c7319a4318ea5bc080c026d4559167faa",
+          "sha256": "43677f6ac743c5877fc537cf669e6de668a5180e629e60309706bdfbe4efa8fd",
           "size_bytes": 339968,
           "preserve_if_exists": false
         },
@@ -70,8 +70,8 @@
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/modmee_core/modmee_core.dll",
           "install_rel": "bin/plugins/modmee_core/modmee_core.dll",
-          "sha256": "7fa5da07d7a9352564f19aad0a084c44e5b7f5e549f36b7ebabb3ae999f29674",
-          "size_bytes": 10760192,
+          "sha256": "f77cfde765d0c2c123b2d990236d870d622ebe48b68c95887793eab29a953dae",
+          "size_bytes": 10765312,
           "preserve_if_exists": false
         },
         {
@@ -373,17 +373,17 @@
       "id": "gym_showers",
       "name": "Gym Bathroom Showers",
       "type": "luau",
-      "version": "3.6.0",
+      "version": "3.6.1",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Interactive gym, club, and beach showers with true vanilla safehouse parity: dead-center chrome rain-showerhead water alignment (including 3-tier back-bias + multi-offset SHAPETEST wall-snap and divider-wall prop exclusion calibrated across all 10 verified indoor stalls including Zenith Gym) and wall-valve prompt anchoring strictly calibrated to verified indoor shower stalls (zero false prompts on lockers) plus verified outdoor beach shower poles, native GTA VI SHOWER audio (with looped spatial fallback), real inventory-based Modmee-compatible undress with guaranteed exact re-dress across every exit/interruption/respawn path, natural prop-free upright standing shower pose, exact vanilla Shower Focus restore & temporary Focus boost, blood/dirt/sweat cleaning with wetness ramp, loading/pause PromptHub safety & shutdown-safe unload, prime-staggered scan cadence, and auto-sync with shower_cam_unlock.",
+      "summary": "Interactive gym, club, and beach showers with true vanilla safehouse parity: dead-center chrome rain-showerhead water alignment (including 3-tier back-bias + multi-offset SHAPETEST wall-snap and divider-wall prop exclusion calibrated across all 10 verified indoor stalls including Zenith Gym) and wall-valve prompt anchoring strictly calibrated to verified indoor shower stalls (zero false prompts on lockers) plus verified outdoor beach shower poles, native GTA VI SHOWER audio (with looped spatial fallback), real inventory-based Modmee-compatible undress with two-phase prev_hash-first 80 ms settle re-dress guaranteeing exact head-to-shoes and jewelry restore across every exit/interruption/respawn path, natural prop-free upright standing shower pose, exact vanilla Shower Focus restore & temporary Focus boost, blood/dirt/sweat cleaning with wetness ramp, loading/pause PromptHub safety & shutdown-safe unload, prime-staggered scan cadence, and auto-sync with shower_cam_unlock.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/gym_showers.luau",
           "install_rel": "bin/scripts/gym_showers.luau",
-          "sha256": "2fa756e8465202f551c654f8157e411d423298e5ae1bd22b1a20795ffd639cfe",
-          "size_bytes": 78735,
+          "sha256": "76b433817537ef4dc96c2d02853c68fe5c75bd5e91f440acd7c1b03f6784dc8b",
+          "size_bytes": 80517,
           "preserve_if_exists": false
         },
         {

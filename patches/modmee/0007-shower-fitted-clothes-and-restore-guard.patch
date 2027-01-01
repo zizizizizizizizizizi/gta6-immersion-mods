@@ -1,0 +1,167 @@
+diff --git a/source/src/dressgate.inc b/source/src/dressgate.inc
+index 146ee89..f4b4a1b 100644
+--- a/source/src/dressgate.inc
++++ b/source/src/dressgate.inc
+@@ -2214,7 +2214,8 @@ void gt_body(GtRegs* r, const uint8_t* look, uintptr_t caller, uint64_t token)
+         if (activity_answer(r,who,token,false,game)) return;
+         if (g_activity.who == who) g_activity.asked = game;
+         ++g_gt_left;
+-        gt_say("game activity outfit on %08x: game request passed through", who);
++        gt_say("game activity outfit on %08x (%u pieces, asked from game+%llx): game request passed through",
++               who, n, static_cast<unsigned long long>(caller));
+         return;
+     }
+     if (sleep_in::left_over(who, game)) {  // made of what is still worn after the bed: never their outfit for the day (bed_up_tick)
+@@ -3371,10 +3372,11 @@ void activity_tick(uint32_t who, uintptr_t actor, uint32_t id)
+     }
+     // The named sleep slot stays selected across multiple scripted dresses,
+     // including waking up. Recheck once per genuinely new game request, never
+-    // re-triggering on the async callback from our own apply_request().
++    // re-triggering on the async callback from our own apply_request() or on
++    // shower exit restores while the shower slot is being cleared.
+     if (plan.seq != g_story_dresses.load()) {
+         plan.seq = g_story_dresses.load();
+-        if (g_now - plan.last_apply > 0.6 && plan.attempts < 3) {
++        if (id != ShowerOutfit::key && g_now - plan.last_apply > 0.6 && plan.attempts < 3) {
+             plan.done = false;
+             plan.deadline = g_now + 2.0;
+         }
+@@ -3423,10 +3425,25 @@ void activity_tick(uint32_t who, uintptr_t actor, uint32_t id)
+             for (const auto& p:ps::PLACES) if (p.slot==slot) return p.kind>=0 && p.kind<=30;
+             return false;
+         });
+-        auto clothing = [](const Item& i) {
+-            if (story_body::essential(story_body::place(i.h))) return false;
++        wd_resolve_live_slots(selected);
++        wd_resolve_live_slots(native);
++        auto clothing = [&](const Item& i) {
++            const uint32_t sl = story_body::place(i.h);
++            if (story_body::essential(sl)) return false;
++            if (i.h == 0x7998a2d4 || i.h == 0x41bc0fed) return true;
+             const int k = wd_kind_of(i.h);
+-            return i.h == 0x7998a2d4 || i.h == 0x41bc0fed || (k >= 0 ? k <= 30 : is_wearable(i.h));
++            if (k >= 0) return k <= 30 || (id == ShowerOutfit::key && k == 39);
++            if (is_wearable(i.h)) return true;
++            if (sl == 0x9D283797u || sl == 0xEBE0092Eu ||
++                sl == story_body::hair || sl == story_body::colour ||
++                appearance_slots::baked_slot(i.h) == story_body::hair ||
++                i.h == NK_JASON_LAYER ||
++                is_known_identity(i.h) ||
++                story_body::identity_piece(story_body::jason, i.h) ||
++                story_body::identity_piece(story_body::lucia, i.h) ||
++                in(zt::CHILD_ITEMS, i.h))
++                return false;
++            return ol_clothing(i.h);
+         };
+         auto want = ShowerOutfit::combine(selected,native,clothing);
+         if (want.empty() || want.size()>GT_MAX || !story_ok(who,want)) return;
+@@ -3475,7 +3492,8 @@ void activity_tick(uint32_t who, uintptr_t actor, uint32_t id)
+     const auto target = story_body::inspect(out.want);
+     const auto shown = story_body::inspect(worn);
+     const bool already = shown.h == target.h && shown.u == target.u && shown.l == target.l &&
+-        std::all_of(out.want.begin(),out.want.end(),[&](const Item& i){return std::find(worn.begin(),worn.end(),i)!=worn.end();});
++        worn.size() == out.want.size() &&
++        std::is_permutation(out.want.begin(),out.want.end(),worn.begin(),worn.end());
+     if (!already && g_cfg.sleep_look) {
+         // Eight times in a row taken off again within a moment: the game will not have it. Its own outfit stays on, as long
+         // as it shows the chosen head on a whole body.
+@@ -3512,7 +3530,7 @@ void activity_tick(uint32_t who, uintptr_t actor, uint32_t id)
+         }
+         bed_look::shape(who,actor);
+     }
+-    logf("wardrobe: activity %08x game clothing with selected body, head %08x -> %08x already=%d applied=%d",id,shown.h.h,target.h.h,already,ok);
++    logf("wardrobe: activity %08x game clothing with selected body, head %08x -> %08x worn=%zu want=%zu already=%d applied=%d",id,shown.h.h,target.h.h,worn.size(),out.want.size(),already,ok);
+ }
+ void choose_after_sleep(uint32_t who)
+ {
+@@ -3728,6 +3746,8 @@ void shower_tick()
+     }
+     if (held) {
+         logf("wardrobe: activity ended for %08x, checking current outfit", held);
++        if (const auto me = real_player_ped(); me.valid() && exists(me))
++            wd_resolve_live_slots(capture(me));
+         if (same_actor && who_fresh()) {
+             g_wd_keep_kick = g_now;
+             gt_kick_looks(0);
+diff --git a/source/src/salon.inc b/source/src/salon.inc
+index c931ea5..4730e6e 100644
+--- a/source/src/salon.inc
++++ b/source/src/salon.inc
+@@ -265,8 +265,21 @@ void salon_keep()
+     // Only an already matched purchase may wait for a busy look or F5.
+     // No retry of a rejected callback and no second native dress.
+     if (!salon_ready(who)) return;
+-    const SalonChange c = std::move(s.bought);
++    SalonChange c = std::move(s.bought);
+     s.bought = {};
++    for (auto it = c.kinds.begin(); it != c.kinds.end();) {
++        wd_resolve_live_slots(it->second.fresh);
++        if (it->first == story_style::makeup) {
++            std::erase_if(it->second.fresh, [](const Item& i) { return gt_preview_piece(i); });
++            std::erase_if(it->second.now, [](const Item& i) { return gt_preview_piece(i); });
++            if (it->second.fresh.empty() && it->second.gone.empty()) {
++                it = c.kinds.erase(it);
++                continue;
++            }
++        }
++        ++it;
++    }
++    if (!c.any()) return;
+     const std::vector<Item>* own = salon_look(who);
+     const bool waiting = g_gt_pend >= 0 && !g_story_pending.wheel && g_story_pending.load == r.load &&
+                          g_story_pending.current(r.player, who, r.load, r.revision, r.event, g_load_had_screen);
+diff --git a/source/src/wear.inc b/source/src/wear.inc
+index 2a91cbc..356afc1 100644
+--- a/source/src/wear.inc
++++ b/source/src/wear.inc
+@@ -193,8 +193,31 @@ size_t g_wd_group_fail = 0, g_wd_slot_fail = 0, g_wd_initial_slots = 0;
+ // A whole look can stream its private head, hat and glasses after the
+ // initial scan. Fill the gaps in batches. Keep known slots usable throughout.
+ bool g_wd_refresh = false;
++// Script-thread-only: resolve live kit categories for pieces outside the raw COutfitManager array
++// (e.g. fitted or runtime-registered kit copies) via MISC::_GET_KIT_CATEGORY. Mutually excluded
++// from gt_hook because on_tick holds g_gt_mx exclusively while t_in_tick is true.
++void wd_resolve_live_slots(const std::vector<Item>& items)
++{
++    if (!t_in_tick || !g_host || items.empty()) return;
++    static std::unordered_map<uint32_t, double> miss_until;
++    if (miss_until.size() > 2048) miss_until.clear();
++    for (const auto& i : items) {
++        if (!i.h || g_wd_slot.count(i.h)) continue;
++        if (const auto it = miss_until.find(i.h); it != miss_until.end() && g_now < it->second) continue;
++        vise::NativeCall nc{};
++        nc.push_u32(i.h);
++        const uint32_t cat = call(0xDD880D8F2B9452E2ULL, nc) ? static_cast<uint32_t>(nc.return_u64()) : 0u;
++        if (cat) {
++            g_wd_slot[i.h] = cat;
++            miss_until.erase(i.h);
++        } else {
++            miss_until[i.h] = g_now + 5.0;
++        }
++    }
++}
+ void wd_refresh_equipped(const std::vector<Item>& worn)
+ {
++    wd_resolve_live_slots(worn);
+     if (!g_wd_slots_done || g_wd_refresh || g_wd_unavailable) return;
+     static std::unordered_set<uint32_t> checked;
+     for (const auto& i : worn)
+@@ -288,6 +311,7 @@ void wd_slots_tick(uint32_t budget, WdSlice slice = {})
+                 logf("wardrobe: no readable slots, indexing stopped");
+                 return;
+             }
++            for (const auto& [h, slot] : g_wd_slot) pending.try_emplace(h, slot);
+             g_wd_slot.swap(pending);
+             g_wd_initial_slots = g_wd_slot.size();
+         }
+@@ -465,8 +489,8 @@ int wd_kind_of(uint32_t h)
+         if (sl == 0xA228CC57u && (wd_is_torso_hair_family(h) || appear_sub(h) == 24))
+             return 43;  // Lower-torso / happy-trail body hair overlays (root 0xC4F2A5A3) share slot 0xA228CC57 with female pubic hair
+         const auto it = g_wd_slot_kind.find(sl);
+-        if (it != g_wd_slot_kind.end()) {
+-            const int k = it->second;
++        const int k = it != g_wd_slot_kind.end() ? it->second : dv2::baked_place_kind(sl);
++        if (k >= 0) {
+             if (k >= 36 && k <= 38)
+                 if (const int pk = wd_kind_by_page(h); pk >= 36 && pk <= 38 && pk != k)
+                     return pk;
