@@ -1,9 +1,9 @@
 #pragma once
 
-// BystanderPolicy.hpp — Pure C++20 lock-free state & decision policy for InnocentBystander v1.8.0.
+// BystanderPolicy.hpp — Pure C++20 lock-free state & decision policy for InnocentBystander v1.8.4.
 // Zero Windows/VISE runtime dependencies so it compiles both inside InnocentBystander.asi and in
 // standalone C++20 unit tests verifying all Good Samaritan, self-defense, pre-hit threat,
-// player-provocation, and vanilla boundaries.
+// player-provocation, disproportionate lethal bump-escalation, and vanilla boundaries.
 
 #include <array>
 #include <atomic>
@@ -160,6 +160,36 @@ struct ActiveGameplayClock {
     return (npc_peak_speed >= 4.0f) &&
            (((npc_peak_speed >= (player_peak_speed + 1.5f)) && (npc_approach_dot > 0.35f)) ||
             ((npc_approach_dot > 0.55f) && (player_approach_dot < 0.25f)));
+}
+
+// Disproportionate lethal bump/low-speed-scrape escalation guard (v1.8.4):
+// GTA VI records zero- or trivial-damage physics contacts (walking shoulder bumps, <3.5 m/s car
+// door scrapes) in DamageHistory. When an uninjured ambient NPC (health >= max_health - 5) responds
+// to such an accidental bump or low-speed car scrape by drawing/firing a lethal firearm at a
+// non-combatant player, treat the NPC as an unprovoked lethal aggressor rather than tainting the
+// player with 45s hard_offense. Preserves 100% vanilla blame for punches/shots/aim provocation,
+// actual injuries (>5 HP lost), vehicle hits on on-foot pedestrians, >=3.5 m/s crashes, and
+// unarmed fist-fights.
+[[nodiscard]] inline constexpr bool is_disproportionate_lethal_bump_escalation(
+    bool    npc_is_alive,
+    bool    npc_armed_lethal_or_shooting,
+    bool    player_recent_combat_action,
+    bool    player_in_veh,
+    float   player_veh_speed_mps,
+    int32_t npc_health,
+    int32_t npc_max_health,
+    bool    npc_damaged_by_pveh,
+    bool    npc_in_other_veh = false) noexcept
+{
+    if (!npc_is_alive || !npc_armed_lethal_or_shooting || player_recent_combat_action)
+        return false;
+    if (npc_max_health <= 0 || npc_health < (npc_max_health - 5))
+        return false;
+    if (!player_in_veh)
+        return !npc_damaged_by_pveh;
+    if (!(player_veh_speed_mps >= 0.0f && player_veh_speed_mps < 3.5f))
+        return false;
+    return npc_in_other_veh || !npc_damaged_by_pveh;
 }
 
 struct EntityTimeSlot {

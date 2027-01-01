@@ -55,12 +55,13 @@ using innocent_bystander::should_taint_ped_vehicle_vandalism;
 using innocent_bystander::is_onfoot_reciprocal_vehicle_collision;
 using innocent_bystander::compute_vehicle_damage_window_ms;
 using innocent_bystander::is_npc_at_fault_in_vehicle_collision;
+using innocent_bystander::is_disproportionate_lethal_bump_escalation;
 using innocent_bystander::kAttackerRingSize;
 using innocent_bystander::kThreatRingSize;
 using innocent_bystander::kProvokedRingSize;
 
 constexpr const char* kPluginName    = "InnocentBystander";
-constexpr const char* kPluginVersion = "1.8.3";
+constexpr const char* kPluginVersion = "1.8.5";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 // Verified GTA VI 1.0.2.1 (game_scarlett_master.exe) PE identity.
@@ -128,7 +129,8 @@ constexpr float    kVehVandalSpeedMinMps   = 2.0f;        // ~7 km/h: separates 
 constexpr size_t   kMaxViResidents         = 64u;         // bounded VI Interiors / Home Invasions resident ring
 constexpr uint64_t kViResidentRefreshMs    = 250u;        // ~4 Hz resident list refresh while inside an interior
 constexpr uint64_t kViResidentGraceMs      = 15000u;      // 15s grace after stepping outside (porch/yard chases)
-constexpr uint64_t kViApiResolveRetryMs    = 2000u;       // lazy GetModuleHandleW retry cadence if addon-packs.asi absent
+constexpr uint64_t kViApiResolveRetryMs    = 2000u;       // bounded one-time GetModuleHandleExW retry cadence if addon-packs.asi absent
+constexpr uint32_t kViApiMaxResolveAttempts = 5u;         // stop probing after 5 attempts (VISE loads all ASIs at startup)
 
 // Exact prologue bytes verified against 1.0.2.1 game_scarlett_master.exe.
 constexpr std::array<uint8_t, 16> kSigSubmitCrime = {
@@ -167,6 +169,7 @@ constexpr uint64_t kNatIsEntityAPed             = 0xD225B15A307E896Eull; // ENTI
 constexpr uint64_t kNatIsEntityAVehicle         = 0xA03313B33C26950Bull; // ENTITY::IS_ENTITY_A_VEHICLE (h)->b
 constexpr uint64_t kNatIsEntityAMissionEntity   = 0xB24B442EEC7E6F09ull; // ENTITY::IS_ENTITY_A_MISSION_ENTITY (h)->b
 constexpr uint64_t kNatGetEntityHealth          = 0x158C3F087DC97878ull; // ENTITY::GET_ENTITY_HEALTH (h)->i32
+constexpr uint64_t kNatGetEntityMaxHealth       = 0x92E8F3C3EA28A89Full; // ENTITY::GET_ENTITY_MAX_HEALTH (h)->i32
 constexpr uint64_t kNatGetEntityCoords          = 0x6C660BB25792A0F9ull; // ENTITY::GET_ENTITY_COORDS (h,b)->v3
 constexpr uint64_t kNatGetEntityVelocity        = 0x27306B56B7FA2D4Eull; // ENTITY::GET_ENTITY_VELOCITY (h,i32)->v3 (-1=whole entity)
 constexpr uint64_t kNatGetEntityForwardVector   = 0xA44F6468DBED263Full; // ENTITY::GET_ENTITY_FORWARD_VECTOR (h)->v3
@@ -357,11 +360,14 @@ uint32_t                                         g_provoked_next_slot   = 0u;
 AtomicEntityWindow<kAttackerRingSize>            g_parked_crash_exempt{};
 
 // VI Interiors / Home Invasions resident exclusion state (script-tick-thread-only; zero-overhead no-op when absent).
+// g_vi_mod_handle holds a pinned module reference from GetModuleHandleExW(0, ...) so hot ticks never re-acquire LdrpLoaderLock.
 HMODULE                                          g_vi_mod_handle          = nullptr;
 ViPlayerInteriorFn                               g_vi_player_interior_fn  = nullptr;
 ViInteriorPeopleFn                               g_vi_interior_people_fn  = nullptr;
 bool                                             g_vi_api_logged          = false;
 uint64_t                                         g_vi_api_next_check_ms   = 0u;
+uint32_t                                         g_vi_api_probe_attempts  = 0u;
+bool                                             g_vi_api_probe_exhausted = false;
 bool                                             g_in_vi_interior         = false;
 uint64_t                                         g_vi_next_refresh_ms     = 0u;
 std::array<ViResidentSlot, kMaxViResidents>      g_vi_residents{};
@@ -1532,48 +1538,41 @@ void refresh_vi_interior_residents(uint64_t now_ms,
                                    ResolveEntityHandleFn resolve_entity)
 {
     if (g_vi_mod_handle == nullptr) {
+        if (g_vi_api_probe_exhausted)
+            return;
         if (g_vi_api_next_check_ms != 0u && wall_ms < g_vi_api_next_check_ms)
             return;
         g_vi_api_next_check_ms = wall_ms + kViApiResolveRetryMs;
-        HMODULE mod = GetModuleHandleW(L"addon-packs.asi");
-        if (!mod) {
+        ++g_vi_api_probe_attempts;
+        // Pin addon-packs.asi with a real module reference once so active ticks never call
+        // GetModuleHandleW (which contends on Windows LdrpLoaderLock during DLL loads/explosions).
+        HMODULE pinned_mod = nullptr;
+        if (!GetModuleHandleExW(0u, L"addon-packs.asi", &pinned_mod) || !pinned_mod) {
             g_in_vi_interior = false;
+            if (g_vi_api_probe_attempts >= kViApiMaxResolveAttempts) {
+                g_vi_api_probe_exhausted = true;
+            }
             return;
         }
-        auto fn_player = reinterpret_cast<ViPlayerInteriorFn>(GetProcAddress(mod, "ViPlayerInterior"));
-        auto fn_people = reinterpret_cast<ViInteriorPeopleFn>(GetProcAddress(mod, "ViInteriorPeople"));
+        auto fn_player = reinterpret_cast<ViPlayerInteriorFn>(GetProcAddress(pinned_mod, "ViPlayerInterior"));
+        auto fn_people = reinterpret_cast<ViInteriorPeopleFn>(GetProcAddress(pinned_mod, "ViInteriorPeople"));
         if (!fn_player || !fn_people) {
-            g_in_vi_interior = false;
+            FreeLibrary(pinned_mod);
+            g_in_vi_interior         = false;
+            g_vi_api_probe_exhausted = true;
             return;
         }
-        g_vi_mod_handle         = mod;
+        g_vi_mod_handle         = pinned_mod;
         g_vi_player_interior_fn = fn_player;
         g_vi_interior_people_fn = fn_people;
         if (!g_vi_api_logged) {
             g_vi_api_logged = true;
             log_line(VISE_LOG_INFO, true,
-                     "resolved VI Interiors resident API (addon-packs.asi) — burglary homeowners excluded from self-defense/Good Samaritan");
+                     "pinned VI Interiors resident API (addon-packs.asi) — burglary homeowners excluded from self-defense/Good Samaritan");
         }
     } else {
         if (g_vi_next_refresh_ms != 0u && wall_ms < g_vi_next_refresh_ms)
             return;
-        HMODULE cur_mod = GetModuleHandleW(L"addon-packs.asi");
-        if (cur_mod != g_vi_mod_handle) {
-            g_vi_mod_handle         = nullptr;
-            g_vi_player_interior_fn = nullptr;
-            g_vi_interior_people_fn = nullptr;
-            g_in_vi_interior        = false;
-            g_vi_api_next_check_ms  = 0u;
-            if (!cur_mod)
-                return;
-            auto fn_player = reinterpret_cast<ViPlayerInteriorFn>(GetProcAddress(cur_mod, "ViPlayerInterior"));
-            auto fn_people = reinterpret_cast<ViInteriorPeopleFn>(GetProcAddress(cur_mod, "ViInteriorPeople"));
-            if (!fn_player || !fn_people)
-                return;
-            g_vi_mod_handle         = cur_mod;
-            g_vi_player_interior_fn = fn_player;
-            g_vi_interior_people_fn = fn_people;
-        }
     }
 
     g_vi_next_refresh_ms = wall_ms + kViResidentRefreshMs;
@@ -2342,19 +2341,51 @@ void observe_entity_damager(vise::NativeHandle target_ent,
                         }
                     }
                     if (!npc_fault_veh_crash) {
-                        const bool should_taint =
-                            hit_by_ped || hit_by_pveh ||
-                            (player_is_driver && std::isfinite(player_veh_speed) &&
-                             player_veh_speed >= kVehVandalSpeedMinMps &&
-                             (nv_hit_by_pveh || nv_hit_by_ped));
-                        if (should_taint) {
-                            record_hard_offense_logged(
-                                now_ms,
-                                (hit_by_pveh || nv_hit_by_pveh) ? "damager_hit_by_pveh" : "damager_hit_by_ped");
-                            g_PlayerState.player_provoked.record(npc_key, now_ms);
-                            record_handle_slot(g_provoked_handles, g_provoked_next_slot, npc_h, npc_key, now_ms, false);
+                        bool disprop_lethal = false;
+                        if (is_ped_alive(npc_h) &&
+                            !g_PlayerState.is_player_provoked(pol_cfg, npc_key, now_ms) &&
+                            !g_PlayerState.has_recent_innocent_aim(pol_cfg, now_ms)) {
+                            const bool combat_recent = is_player_weapon_offense_recent(player_ped, now_ms);
+                            if (!combat_recent) {
+                                bool armed_lethal = false;
+                                bool lethal_threat = npc_armed_shooting;
+                                if (!lethal_threat) {
+                                    bool shooting = false;
+                                    call_native_bool_h(kNatIsPedShooting, npc_h, shooting);
+                                    if (shooting) {
+                                        lethal_threat = true;
+                                    } else if (is_ped_actively_threatening_player(npc_h, player_ped, armed_lethal) &&
+                                               armed_lethal) {
+                                        lethal_threat = true;
+                                    }
+                                }
+                                if (lethal_threat) {
+                                    int32_t npc_hp = 0;
+                                    int32_t npc_max_hp = 0;
+                                    if (call_native_i32_h(kNatGetEntityHealth, npc_h, npc_hp) &&
+                                        call_native_i32_h(kNatGetEntityMaxHealth, npc_h, npc_max_hp)) {
+                                        disprop_lethal = is_disproportionate_lethal_bump_escalation(
+                                            true, true, false, veh_valid, player_veh_speed,
+                                            npc_hp, npc_max_hp, hit_by_pveh, npc_in_other_veh);
+                                    }
+                                }
+                            }
                         }
-                        return false;
+                        if (!disprop_lethal) {
+                            const bool should_taint =
+                                hit_by_ped || hit_by_pveh ||
+                                (player_is_driver && std::isfinite(player_veh_speed) &&
+                                 player_veh_speed >= kVehVandalSpeedMinMps &&
+                                 (nv_hit_by_pveh || nv_hit_by_ped));
+                            if (should_taint) {
+                                record_hard_offense_logged(
+                                    now_ms,
+                                    (hit_by_pveh || nv_hit_by_pveh) ? "damager_hit_by_pveh" : "damager_hit_by_ped");
+                                g_PlayerState.player_provoked.record(npc_key, now_ms);
+                                record_handle_slot(g_provoked_handles, g_provoked_next_slot, npc_h, npc_key, now_ms, false);
+                            }
+                            return false;
+                        }
                     }
                 }
             }
@@ -2828,7 +2859,8 @@ bool scan_active_threats(vise::NativeHandle player_ped,
 
                     bool npc_fault_veh_crash = false;
                     vise::NativeHandle npc_veh{};
-                    if (get_ped_other_vehicle(sp.handle, player_veh, veh_valid, npc_veh)) {
+                    const bool sp_in_other_veh = get_ped_other_vehicle(sp.handle, player_veh, veh_valid, npc_veh);
+                    if (sp_in_other_veh) {
                         void* nv_ptr = resolve_entity(&npc_veh);
                         const uint64_t nv_key = reinterpret_cast<uint64_t>(nv_ptr);
                         vise::NativeHandle actual_drv{};
@@ -2875,6 +2907,34 @@ bool scan_active_threats(vise::NativeHandle player_ped,
                         }
                     }
                     if (!npc_fault_veh_crash) {
+                        bool disprop_lethal = false;
+                        if (sp.is_alive && !sp.is_cop && !player_recent_weapon_offense &&
+                            !is_vi_interior_resident(sp.handle, sp.key, now_ms) &&
+                            !g_PlayerState.is_player_provoked(pol_cfg, sp.key, now_ms) &&
+                            !g_PlayerState.has_recent_innocent_aim(pol_cfg, now_ms)) {
+                            bool armed_lethal = false;
+                            const bool lethal_threat =
+                                sp.is_shooter ||
+                                (is_ped_actively_threatening_player(sp.handle, player_ped, armed_lethal) && armed_lethal);
+                            if (lethal_threat) {
+                                int32_t npc_hp = 0;
+                                int32_t npc_max_hp = 0;
+                                if (call_native_i32_h(kNatGetEntityHealth, sp.handle, npc_hp) &&
+                                    call_native_i32_h(kNatGetEntityMaxHealth, sp.handle, npc_max_hp)) {
+                                    disprop_lethal = is_disproportionate_lethal_bump_escalation(
+                                        true, true, false, veh_valid, player_veh_speed,
+                                        npc_hp, npc_max_hp, hit_by_pveh, sp_in_other_veh);
+                                }
+                            }
+                        }
+                        if (disprop_lethal) {
+                            if (g_PlayerState.can_record_pre_hit_aggressor(pol_cfg, sp.key, now_ms)) {
+                                g_PlayerState.attackers.record(sp.key, now_ms);
+                                record_handle_slot(g_unprovoked_aggressors, g_unprovoked_next_slot,
+                                                   sp.handle, sp.key, now_ms, true);
+                            }
+                            continue;
+                        }
                         record_hard_offense_logged(now_ms, hit_by_pveh ? "pass1_civ_dmg_pveh" : "pass1_civ_dmg_ped");
                         g_PlayerState.player_provoked.record(sp.key, now_ms);
                         record_handle_slot(g_provoked_handles, g_provoked_next_slot, sp.handle, sp.key, now_ms, false);
@@ -3972,6 +4032,16 @@ bool rollback_registrations()
         g_nat_vise_is_mission_active.store(0u, std::memory_order_release);
         // Never invoke game natives during shutdown (off script-tick thread).
         reset_player_state(false);
+        if (g_vi_mod_handle != nullptr) {
+            FreeLibrary(g_vi_mod_handle);
+            g_vi_mod_handle = nullptr;
+        }
+        g_vi_player_interior_fn   = nullptr;
+        g_vi_interior_people_fn   = nullptr;
+        g_vi_api_next_check_ms    = 0u;
+        g_vi_api_probe_attempts   = 0u;
+        g_vi_api_probe_exhausted  = false;
+        g_in_vi_interior          = false;
         g_last_tick_poll_ms       = 0u;
         g_was_loading             = false;
         g_loading_reset_done      = false;

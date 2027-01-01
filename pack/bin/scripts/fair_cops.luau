@@ -2820,7 +2820,7 @@ end
 
 log_info(
 	string.format(
-		"loaded v1.4.1 (equal policing Tier 0-3 active; scan=%.2fs, radius=%.0fm, caps=%d/%d/%d, max_incidents=%d, timeout=%.0fs)",
+		"loaded v1.4.2 (equal policing Tier 0-3 active; scan=%.2fs, radius=%.0fm, caps=%d/%d/%d, max_incidents=%d, timeout=%.0fs)",
 		SCAN_INTERVAL_SEC,
 		SCAN_RADIUS_M,
 		MAX_COPS_PER_SCAN,
@@ -2834,6 +2834,14 @@ log_info(
 if vise and vise.events and vise.events.on then
 	pcall(vise.events.on, "innocent_bystander:state", function(payload: any)
 		if type(payload) ~= "table" then
+			return
+		end
+		if payload.enabled == false then
+			ib_clean_victim = false
+			ib_hard_offense = false
+			ib_aggressors = {}
+			ib_provoked = {}
+			ib_updated_sec = -1.0
 			return
 		end
 		ib_clean_victim = payload.clean_victim == true
