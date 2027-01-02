@@ -1,16 +1,19 @@
 // InnocentBystander.cpp — First-party VISE ABI 1.6+ plugin for GTA VI 1.0.2.1
 //
-// Prevents ambient/witness police blame and crime-scene suspect investigation against
-// the player when the player did not start the incident, allows self-defense against
-// attackers who struck the player/player's vehicle first, and (v1.4.0) adds Good
+// Prevents ambient/witness police blame, crime-scene suspect investigation, and 0-star
+// ambient cop loitering / personal-space agitation ("move it or I'll bring you in")
+// against a clean player when the player did not start the incident, allows self-defense
+// against attackers who struck the player/player's vehicle first, and (v1.4.0) adds Good
 // Samaritan active-shooter defense so helping cops or innocent civilians against a
 // confirmed active shooter/attacker does not trigger police aggro while keeping cop
-// or civilian hits, aiming at cops, and unrelated crimes 100% vanilla.
+// or civilian hits, aiming at cops, trespassing, and unrelated crimes 100% vanilla.
 //
 // Hooks (all fail-closed on PE + prologue byte verification):
-//   1. CLawManager::SubmitCrime (RVA 0x01DD72B0)
-//   2. BlamePed_0301E610        (RVA 0x0301E610)
-//   3. InvCheck_02F48E70        (RVA 0x02F48E70)
+//   1. CLawManager::SubmitCrime   (RVA 0x01DD72B0)
+//   2. BlamePed_0301E610          (RVA 0x0301E610)
+//   3. InvCheck_02F48E70          (RVA 0x02F48E70)
+//   4. CanTrackLoitering_009AFDB0 (RVA 0x009AFDB0)
+//   5. AgitFilter_01F9A8E0        (RVA 0x01F9A8E0)
 //
 // Zero DX12 swapchain hooks, zero overlay UI, 100% runtime-only (zero save writes),
 // strict non-player & mission/scripted-crime pass-through, atomic quiesced unload.
@@ -61,7 +64,7 @@ using innocent_bystander::kThreatRingSize;
 using innocent_bystander::kProvokedRingSize;
 
 constexpr const char* kPluginName    = "InnocentBystander";
-constexpr const char* kPluginVersion = "1.8.5";
+constexpr const char* kPluginVersion = "1.9.0";
 constexpr const char* kPluginAuthor  = "gta6-mods";
 
 // Verified GTA VI 1.0.2.1 (game_scarlett_master.exe) PE identity.
@@ -73,8 +76,13 @@ constexpr uint64_t kMaxExpectedImageSize  = kExpectedImageSize + (16ull << 20); 
 constexpr uint64_t kRvaSubmitCrime         = 0x01DD72B0ull; // CLawManager::SubmitCrime
 constexpr uint64_t kRvaBlamePed            = 0x0301E610ull; // BlamePed_0301E610
 constexpr uint64_t kRvaInvCheck            = 0x02F48E70ull; // InvCheck_02F48E70
+constexpr uint64_t kRvaCanTrackLoitering   = 0x009AFDB0ull; // CanTrackLoitering_009AFDB0 (CLoiteringTracker::Update gate)
+constexpr uint64_t kRvaAgitFilter          = 0x01F9A8E0ull; // CEventAgitation::CanReactToEvent (vtable 0x062750C0)
 constexpr uint64_t kRvaFindPlayerPed       = 0x0520D610ull; // CPed* FindPlayerPed()
 constexpr uint64_t kRvaResolveEntityHandle = 0x004372D0ull; // CEntity* ResolveEntityHandle(const NativeHandle*)
+constexpr uint64_t kRvaGetEventSourcePed   = 0x008866D0ull; // CPed* GetEventSourcePed(CEvent*)
+constexpr uint64_t kRvaIsPedLawEnforcement = 0x04EF6160ull; // uint8_t IsPedLawEnforcement(CPed*)
+constexpr uint32_t kAgitRejectIgnore       = 0x154u;        // Engine ms_bDisableAgitation rejection code in 0x01F9A8E0
 
 // Verified global data RVAs (1.0.2.1).
 constexpr uint64_t kRvaPedPoolPtr          = 0x0ABB6918ull; // g_PedPool*
@@ -152,6 +160,22 @@ constexpr std::array<uint8_t, 16> kSigResolveEntityHandle = {
     0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57,
     0x53, 0x48, 0x83, 0xEC, 0x38, 0x48, 0x83, 0x39
 };
+constexpr std::array<uint8_t, 16> kSigCanTrackLoitering = {
+    0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48,
+    0x89, 0xCE, 0x8B, 0x89, 0x9C, 0x00, 0x00, 0x00
+};
+constexpr std::array<uint8_t, 16> kSigAgitFilter = {
+    0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x80, 0x3D,
+    0x1D, 0xCB, 0x32, 0x07, 0x00, 0x75, 0x43, 0x48
+};
+constexpr std::array<uint8_t, 16> kSigGetEventSourcePed = {
+    0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x01, 0xFF,
+    0x90, 0xE8, 0x01, 0x00, 0x00, 0x48, 0x85, 0xC0
+};
+constexpr std::array<uint8_t, 16> kSigIsPedLawEnforcement = {
+    0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B,
+    0xB1, 0x9C, 0x00, 0x00, 0x00, 0x48, 0x89, 0xCF
+};
 
 // Verified 1.0.2.1 native hashes (profiles/natives.1.0.2.1.json).
 constexpr uint64_t kNatIsLoadingScreenActive    = 0x6F9A64F38E2B40A7ull; // DLC::GET_IS_LOADING_SCREEN_ACTIVE ()->b
@@ -218,8 +242,12 @@ constexpr uint64_t kNatGetPauseStateFlags       = 0x720E1FEEB8C2F549ull; // MISC
 using SubmitCrimeFn         = void(__fastcall*)(void* report, void* extra);
 using BlamePedFn            = void(__fastcall*)(void* crime_event, void* target_ped);
 using InvCheckFn            = uint8_t(__fastcall*)(void* target_ped);
+using CanTrackLoiteringFn   = uint8_t(__fastcall*)(void* target_ped);
+using AgitFilterFn          = uint32_t(__fastcall*)(void* event, void* target_ped);
 using FindPlayerPedFn       = void*(__fastcall*)();
 using ResolveEntityHandleFn = void*(__fastcall*)(const vise::NativeHandle* handle);
+using GetEventSourcePedFn   = void*(__fastcall*)(void* event);
+using IsPedLawEnforcementFn = uint8_t(__fastcall*)(void* ped);
 using ViPlayerInteriorFn    = int32_t(__stdcall*)();
 using ViInteriorPeopleFn    = int32_t(__stdcall*)(int32_t index, uint64_t (*out)[2], int32_t most);
 
@@ -227,17 +255,25 @@ vise::Host    g_host{};
 vise_handle_t g_hook_submit{};
 vise_handle_t g_hook_blame{};
 vise_handle_t g_hook_inv{};
+vise_handle_t g_hook_loiter{};
+vise_handle_t g_hook_agit_filter{};
 vise_handle_t g_tick_handle{};
 
-SubmitCrimeFn g_orig_submit_crime_raw = nullptr;
-BlamePedFn    g_orig_blame_ped_raw    = nullptr;
-InvCheckFn    g_orig_inv_check_raw    = nullptr;
+SubmitCrimeFn       g_orig_submit_crime_raw = nullptr;
+BlamePedFn          g_orig_blame_ped_raw    = nullptr;
+InvCheckFn          g_orig_inv_check_raw    = nullptr;
+CanTrackLoiteringFn g_orig_loiter_raw       = nullptr;
+AgitFilterFn        g_orig_agit_filter_raw  = nullptr;
 
 std::atomic<SubmitCrimeFn>         g_orig_submit_crime{nullptr};
 std::atomic<BlamePedFn>            g_orig_blame_ped{nullptr};
 std::atomic<InvCheckFn>            g_orig_inv_check{nullptr};
+std::atomic<CanTrackLoiteringFn>   g_orig_loiter{nullptr};
+std::atomic<AgitFilterFn>          g_orig_agit_filter{nullptr};
 std::atomic<FindPlayerPedFn>       g_find_player_ped{nullptr};
 std::atomic<ResolveEntityHandleFn> g_resolve_entity_ptr{nullptr};
+std::atomic<GetEventSourcePedFn>   g_get_event_source_ped{nullptr};
+std::atomic<IsPedLawEnforcementFn> g_is_ped_law{nullptr};
 
 std::atomic<uint64_t> g_image_base{0u};
 std::atomic<uint64_t> g_image_size{0u};
@@ -275,6 +311,7 @@ struct Config {
     std::atomic<bool>     allow_good_samaritan{true};
     std::atomic<uint64_t> good_samaritan_window_ms{12000u};
     std::atomic<float>    good_samaritan_radius_m{65.0f};
+    std::atomic<bool>     suppress_ambient_cop_loiter{true};
 };
 
 Config              g_cfg{};
@@ -284,16 +321,17 @@ ActiveGameplayClock g_PlayClock{};
 PolicyConfigSnapshot snapshot_policy_config() noexcept
 {
     PolicyConfigSnapshot snap{};
-    snap.enabled                    = g_cfg.enabled.load(std::memory_order_relaxed);
-    snap.protect_only_when_clean    = g_cfg.protect_only_when_clean.load(std::memory_order_relaxed);
-    snap.disable_in_missions        = g_cfg.disable_in_missions.load(std::memory_order_relaxed);
-    snap.offense_grace_ms           = g_cfg.offense_grace_ms.load(std::memory_order_relaxed);
-    snap.hard_offense_grace_ms      = g_cfg.hard_offense_grace_ms.load(std::memory_order_relaxed);
-    snap.allow_self_defense         = g_cfg.allow_self_defense.load(std::memory_order_relaxed);
-    snap.allow_pre_hit_self_defense = g_cfg.allow_pre_hit_self_defense.load(std::memory_order_relaxed);
-    snap.self_defense_window_ms     = g_cfg.self_defense_window_ms.load(std::memory_order_relaxed);
-    snap.allow_good_samaritan       = g_cfg.allow_good_samaritan.load(std::memory_order_relaxed);
-    snap.good_samaritan_window_ms   = g_cfg.good_samaritan_window_ms.load(std::memory_order_relaxed);
+    snap.enabled                     = g_cfg.enabled.load(std::memory_order_relaxed);
+    snap.protect_only_when_clean     = g_cfg.protect_only_when_clean.load(std::memory_order_relaxed);
+    snap.disable_in_missions         = g_cfg.disable_in_missions.load(std::memory_order_relaxed);
+    snap.offense_grace_ms            = g_cfg.offense_grace_ms.load(std::memory_order_relaxed);
+    snap.hard_offense_grace_ms       = g_cfg.hard_offense_grace_ms.load(std::memory_order_relaxed);
+    snap.allow_self_defense          = g_cfg.allow_self_defense.load(std::memory_order_relaxed);
+    snap.allow_pre_hit_self_defense  = g_cfg.allow_pre_hit_self_defense.load(std::memory_order_relaxed);
+    snap.self_defense_window_ms      = g_cfg.self_defense_window_ms.load(std::memory_order_relaxed);
+    snap.allow_good_samaritan        = g_cfg.allow_good_samaritan.load(std::memory_order_relaxed);
+    snap.good_samaritan_window_ms    = g_cfg.good_samaritan_window_ms.load(std::memory_order_relaxed);
+    snap.suppress_ambient_cop_loiter = g_cfg.suppress_ambient_cop_loiter.load(std::memory_order_relaxed);
     return snap;
 }
 
@@ -408,6 +446,8 @@ std::atomic<bool>     g_toggle_was_down{false};
 std::atomic<uint64_t> g_suppressed_submit{0u};
 std::atomic<uint64_t> g_suppressed_blame{0u};
 std::atomic<uint64_t> g_suppressed_inv{0u};
+std::atomic<uint64_t> g_suppressed_loiter{0u};
+std::atomic<uint64_t> g_suppressed_cop_agit{0u};
 std::atomic<uint64_t> g_self_defense_hits{0u};
 std::atomic<uint64_t> g_good_samaritan_hits{0u};
 
@@ -567,6 +607,7 @@ void load_config(const std::wstring& ini_path)
     const bool  good_sam       = GetPrivateProfileIntW(L"General", L"AllowGoodSamaritan", 1, ini_path.c_str()) != 0;
     const float good_sam_sec   = read_ini_float(ini_path, L"General", L"GoodSamaritanWindowSec", 12.0f, 1.0f, 60.0f);
     const float good_sam_rad   = read_ini_float(ini_path, L"General", L"GoodSamaritanRadiusM", 65.0f, 10.0f, 120.0f);
+    const bool  cop_loiter     = GetPrivateProfileIntW(L"General", L"SuppressAmbientCopLoiter", 1, ini_path.c_str()) != 0;
 
     wchar_t key_w[64] = {};
     GetPrivateProfileStringW(L"General", L"ToggleKey", L"NONE", key_w, static_cast<DWORD>(std::size(key_w)), ini_path.c_str());
@@ -591,16 +632,17 @@ void load_config(const std::wstring& ini_path)
     g_cfg.allow_good_samaritan.store(good_sam, std::memory_order_relaxed);
     g_cfg.good_samaritan_window_ms.store(static_cast<uint64_t>(good_sam_sec * 1000.0f), std::memory_order_relaxed);
     g_cfg.good_samaritan_radius_m.store(good_sam_rad, std::memory_order_relaxed);
+    g_cfg.suppress_ambient_cop_loiter.store(cop_loiter, std::memory_order_relaxed);
 
     log_line(VISE_LOG_INFO, true,
-             "config: Enabled=%d ToggleKey=%s(0x%02X) Grace=%.1fs HardGrace=%.1fs CleanOnly=%d NoMissions=%d AimOff=%d CollSpeed=%.1f SelfDef=%d(PreHit=%d,%.1fs) GoodSam=%d(%.1fs,%.0fm) Debug=%d",
+             "config: Enabled=%d ToggleKey=%s(0x%02X) Grace=%.1fs HardGrace=%.1fs CleanOnly=%d NoMissions=%d AimOff=%d CollSpeed=%.1f SelfDef=%d(PreHit=%d,%.1fs) GoodSam=%d(%.1fs,%.0fm) CopLoiter=%d Debug=%d",
              enabled ? 1 : 0, key_label.c_str(), vk,
              static_cast<double>(grace_sec), static_cast<double>(hard_grace_sec),
              only_clean ? 1 : 0, no_missions ? 1 : 0,
              aim_offense ? 1 : 0, static_cast<double>(coll_speed),
              self_def ? 1 : 0, pre_hit_sd ? 1 : 0, static_cast<double>(self_def_sec),
              good_sam ? 1 : 0, static_cast<double>(good_sam_sec), static_cast<double>(good_sam_rad),
-             debug_log ? 1 : 0);
+             cop_loiter ? 1 : 0, debug_log ? 1 : 0);
 }
 
 // ---- Memory & signature verification ----------------------------------------------------------
@@ -3716,16 +3758,20 @@ void VISE_CALL on_script_tick(void* /*user*/, double /*dt_seconds*/)
         const uint64_t sub = g_suppressed_submit.load(std::memory_order_relaxed);
         const uint64_t blm = g_suppressed_blame.load(std::memory_order_relaxed);
         const uint64_t inv = g_suppressed_inv.load(std::memory_order_relaxed);
+        const uint64_t loi = g_suppressed_loiter.load(std::memory_order_relaxed);
+        const uint64_t agt = g_suppressed_cop_agit.load(std::memory_order_relaxed);
         const uint64_t sd  = g_self_defense_hits.load(std::memory_order_relaxed);
         const uint64_t gs  = g_good_samaritan_hits.load(std::memory_order_relaxed);
-        const uint64_t tot = sub + blm + inv + sd + gs;
+        const uint64_t tot = sub + blm + inv + loi + agt + sd + gs;
         if (tot != s_last_sum_total) {
             s_last_sum_total = tot;
             log_line(VISE_LOG_INFO, false,
-                     "periodic summary: submit=%llu blame=%llu inv=%llu self_defense=%llu good_samaritan=%llu",
+                     "periodic summary: submit=%llu blame=%llu inv=%llu loiter=%llu cop_agit=%llu self_defense=%llu good_samaritan=%llu",
                      static_cast<unsigned long long>(sub),
                      static_cast<unsigned long long>(blm),
                      static_cast<unsigned long long>(inv),
+                     static_cast<unsigned long long>(loi),
+                     static_cast<unsigned long long>(agt),
                      static_cast<unsigned long long>(sd),
                      static_cast<unsigned long long>(gs));
         }
@@ -3969,6 +4015,107 @@ uint8_t __fastcall detour_inv_check(void* target_ped)
     return orig(target_ped);
 }
 
+uint8_t __fastcall detour_can_track_loitering(void* target_ped)
+{
+    ActiveHookScope hook_scope{};
+    CanTrackLoiteringFn orig = g_orig_loiter.load(std::memory_order_acquire);
+    if (!orig) {
+        orig = std::atomic_ref<CanTrackLoiteringFn>(g_orig_loiter_raw).load(std::memory_order_acquire);
+    }
+    if (!orig)
+        return 0u;
+
+    if (g_shutting_down.load(std::memory_order_acquire)) {
+        return orig(target_ped);
+    }
+
+    const FindPlayerPedFn find_player = g_find_player_ped.load(std::memory_order_acquire);
+    const PolicyConfigSnapshot pol_cfg = snapshot_policy_config();
+    if (!target_ped || !find_player) {
+        return orig(target_ped);
+    }
+
+    const uint64_t now_ms = g_PlayClock.now_ms();
+    if (!innocent_bystander::evaluate_ambient_cop_loiter(g_PlayerState, pol_cfg, now_ms)) {
+        return orig(target_ped);
+    }
+
+    void* player_ped = find_player();
+    if (!player_ped || target_ped != player_ped) {
+        return orig(target_ped);
+    }
+
+    const uint64_t n = g_suppressed_loiter.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    if (n == 1u || (g_cfg.debug_log.load(std::memory_order_relaxed) && (n % 300u) == 0u)) {
+        log_line(VISE_LOG_INFO, false,
+                 "CanTrackLoitering_009AFDB0 suppressed (ambient cop loiter #%llu)",
+                 static_cast<unsigned long long>(n));
+    }
+    return 0u;
+}
+
+uint32_t __fastcall detour_agit_filter(void* event, void* target_ped)
+{
+    ActiveHookScope hook_scope{};
+    AgitFilterFn orig = g_orig_agit_filter.load(std::memory_order_acquire);
+    if (!orig) {
+        orig = std::atomic_ref<AgitFilterFn>(g_orig_agit_filter_raw).load(std::memory_order_acquire);
+    }
+    if (!orig)
+        return kAgitRejectIgnore;
+
+    if (g_shutting_down.load(std::memory_order_acquire)) {
+        return orig(event, target_ped);
+    }
+
+    if (!event || !target_ped) {
+        return orig(event, target_ped);
+    }
+
+    const PolicyConfigSnapshot pol_cfg = snapshot_policy_config();
+    const uint64_t now_ms = g_PlayClock.now_ms();
+    if (!innocent_bystander::evaluate_ambient_cop_loiter(g_PlayerState, pol_cfg, now_ms)) {
+        return orig(event, target_ped);
+    }
+
+    const FindPlayerPedFn       find_player = g_find_player_ped.load(std::memory_order_acquire);
+    const GetEventSourcePedFn   get_source  = g_get_event_source_ped.load(std::memory_order_acquire);
+    const IsPedLawEnforcementFn is_law      = g_is_ped_law.load(std::memory_order_acquire);
+    if (!find_player || !get_source || !is_law) {
+        return orig(event, target_ped);
+    }
+
+    void* player_ped = find_player();
+    if (!player_ped || target_ped == player_ped) {
+        return orig(event, target_ped);
+    }
+
+    // Keep all NPC-on-NPC agitation 100% vanilla: only suppress agitation sourced from the clean player.
+    void* source_ped = get_source(event);
+    if (!source_ped || source_ped != player_ped) {
+        return orig(event, target_ped);
+    }
+
+    // Keep all non-cop civilian personal-space/banter agitation 100% vanilla: only suppress law enforcement.
+    if (is_law(target_ped) == 0u) {
+        return orig(event, target_ped);
+    }
+
+    const uint64_t n = g_suppressed_cop_agit.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    static std::atomic<uint64_t> s_last_agit_log_ms{0u};
+    uint64_t prev_ms = s_last_agit_log_ms.load(std::memory_order_relaxed);
+    if (g_cfg.debug_log.load(std::memory_order_relaxed) ||
+        (n == 1u) ||
+        ((now_ms - prev_ms) >= 15000u &&
+         s_last_agit_log_ms.compare_exchange_strong(prev_ms, now_ms, std::memory_order_relaxed))) {
+        if (n == 1u) s_last_agit_log_ms.store(now_ms, std::memory_order_relaxed);
+        log_line(VISE_LOG_INFO, false,
+                 "AgitFilter_01F9A8E0 suppressed (ambient cop agitation #%llu)",
+                 static_cast<unsigned long long>(n));
+    }
+    return kAgitRejectIgnore;
+}
+
 bool unregister_hook_with_retry(const char* label, vise_handle_t& handle)
 {
     if (!vise_handle_valid(handle)) {
@@ -4008,6 +4155,8 @@ bool rollback_registrations()
                      g_tick_handle.id, vise_status_name(st));
         }
     }
+    all_unregistered &= unregister_hook_with_retry("AgitFilter",  g_hook_agit_filter);
+    all_unregistered &= unregister_hook_with_retry("Loiter",      g_hook_loiter);
     all_unregistered &= unregister_hook_with_retry("InvCheck",    g_hook_inv);
     all_unregistered &= unregister_hook_with_retry("BlamePed",    g_hook_blame);
     all_unregistered &= unregister_hook_with_retry("SubmitCrime", g_hook_submit);
@@ -4048,6 +4197,8 @@ bool rollback_registrations()
         g_loading_settle_until_ms = 0u;
         g_find_player_ped.store(nullptr, std::memory_order_release);
         g_resolve_entity_ptr.store(nullptr, std::memory_order_release);
+        g_get_event_source_ped.store(nullptr, std::memory_order_release);
+        g_is_ped_law.store(nullptr, std::memory_order_release);
         g_image_base.store(0u, std::memory_order_release);
         g_image_size.store(0u, std::memory_order_release);
     } else if (!all_unregistered) {
@@ -4115,8 +4266,12 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         verify_signature("CLawManager::SubmitCrime", kRvaSubmitCrime, kSigSubmitCrime) &&
         verify_signature("BlamePed_0301E610", kRvaBlamePed, kSigBlamePed) &&
         verify_signature("InvCheck_02F48E70", kRvaInvCheck, kSigInvCheck) &&
+        verify_signature("CanTrackLoitering_009AFDB0", kRvaCanTrackLoitering, kSigCanTrackLoitering) &&
+        verify_signature("AgitFilter_01F9A8E0", kRvaAgitFilter, kSigAgitFilter) &&
         verify_signature("FindPlayerPed", kRvaFindPlayerPed, kSigFindPlayerPed) &&
-        verify_signature("ResolveEntityHandle", kRvaResolveEntityHandle, kSigResolveEntityHandle);
+        verify_signature("ResolveEntityHandle", kRvaResolveEntityHandle, kSigResolveEntityHandle) &&
+        verify_signature("GetEventSourcePed", kRvaGetEventSourcePed, kSigGetEventSourcePed) &&
+        verify_signature("IsPedLawEnforcement", kRvaIsPedLawEnforcement, kSigIsPedLawEnforcement);
     if (!sigs_ok) {
         rollback_registrations();
         return VISE_OK;
@@ -4142,6 +4297,10 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
                             std::memory_order_release);
     g_resolve_entity_ptr.store(reinterpret_cast<ResolveEntityHandleFn>(img.base_address + kRvaResolveEntityHandle),
                                std::memory_order_release);
+    g_get_event_source_ped.store(reinterpret_cast<GetEventSourcePedFn>(img.base_address + kRvaGetEventSourcePed),
+                                 std::memory_order_release);
+    g_is_ped_law.store(reinterpret_cast<IsPedLawEnforcementFn>(img.base_address + kRvaIsPedLawEnforcement),
+                       std::memory_order_release);
 
     auto st = api.register_hook<void(__fastcall)(void*, void*)>(
         kRvaSubmitCrime, &detour_submit_crime, &g_orig_submit_crime_raw, &g_hook_submit,
@@ -4176,6 +4335,28 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     }
     g_orig_inv_check.store(g_orig_inv_check_raw, std::memory_order_release);
 
+    st = api.register_hook<uint8_t(__fastcall)(void*)>(
+        kRvaCanTrackLoitering, &detour_can_track_loitering, &g_orig_loiter_raw, &g_hook_loiter,
+        std::span<const uint8_t>(kSigCanTrackLoitering));
+    if (st != VISE_OK) {
+        log_line(VISE_LOG_WARN, true, "register_hook(Loiter 0x%llX) failed (%s) — rolling back",
+                 kRvaCanTrackLoitering, vise_status_name(st));
+        rollback_registrations();
+        return VISE_OK;
+    }
+    g_orig_loiter.store(g_orig_loiter_raw, std::memory_order_release);
+
+    st = api.register_hook<uint32_t(__fastcall)(void*, void*)>(
+        kRvaAgitFilter, &detour_agit_filter, &g_orig_agit_filter_raw, &g_hook_agit_filter,
+        std::span<const uint8_t>(kSigAgitFilter));
+    if (st != VISE_OK) {
+        log_line(VISE_LOG_WARN, true, "register_hook(AgitFilter 0x%llX) failed (%s) — rolling back",
+                 kRvaAgitFilter, vise_status_name(st));
+        rollback_registrations();
+        return VISE_OK;
+    }
+    g_orig_agit_filter.store(g_orig_agit_filter_raw, std::memory_order_release);
+
     st = api.register_tick(&on_script_tick, nullptr, &g_tick_handle);
     if (st != VISE_OK) {
         log_line(VISE_LOG_WARN, true, "register_tick failed (%s) — rolling back", vise_status_name(st));
@@ -4184,13 +4365,16 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     }
 
     log_line(VISE_LOG_INFO, true,
-             "hooked 3/3 law gates (SubmitCrime=0x%08llX #%u, BlamePed=0x%08llX #%u, InvCheck=0x%08llX #%u, tick=#%u, story_mission=%s, good_samaritan=%s, events=%s, zero DX12 hooks)",
+             "hooked 5/5 law gates (SubmitCrime=0x%08llX #%u, BlamePed=0x%08llX #%u, InvCheck=0x%08llX #%u, Loiter=0x%08llX #%u, AgitFilter=0x%08llX #%u, tick=#%u, story_mission=%s, good_samaritan=%s, cop_loiter=%s, events=%s, zero DX12 hooks)",
              kRvaSubmitCrime, g_hook_submit.id,
              kRvaBlamePed, g_hook_blame.id,
              kRvaInvCheck, g_hook_inv.id,
+             kRvaCanTrackLoitering, g_hook_loiter.id,
+             kRvaAgitFilter, g_hook_agit_filter.id,
              g_tick_handle.id,
              g_nat_vise_is_mission_active.load(std::memory_order_acquire) != 0u ? "VISE::_IS_MISSION_ACTIVE+inv" : "inv_only",
              g_cfg.allow_good_samaritan.load(std::memory_order_relaxed) ? "on" : "off",
+             g_cfg.suppress_ambient_cop_loiter.load(std::memory_order_relaxed) ? "on" : "off",
              g_has_events.load(std::memory_order_relaxed) ? "on" : "off");
     return VISE_OK;
 }
@@ -4201,14 +4385,17 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
         return;
 
     const bool had_hooks = vise_handle_valid(g_hook_submit) || vise_handle_valid(g_hook_blame) ||
-                           vise_handle_valid(g_hook_inv) || vise_handle_valid(g_tick_handle);
+                           vise_handle_valid(g_hook_inv) || vise_handle_valid(g_hook_loiter) ||
+                           vise_handle_valid(g_hook_agit_filter) || vise_handle_valid(g_tick_handle);
 
     if (had_hooks) {
         log_line(VISE_LOG_INFO, true,
-                 "shutdown: unregistering all hooks & tick (suppressed: submit=%llu blame=%llu inv=%llu self_defense=%llu good_samaritan=%llu)",
+                 "shutdown: unregistering all hooks & tick (suppressed: submit=%llu blame=%llu inv=%llu loiter=%llu cop_agit=%llu self_defense=%llu good_samaritan=%llu)",
                  static_cast<unsigned long long>(g_suppressed_submit.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_suppressed_blame.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_suppressed_inv.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_suppressed_loiter.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_suppressed_cop_agit.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_self_defense_hits.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_good_samaritan_hits.load(std::memory_order_relaxed)));
     } else {

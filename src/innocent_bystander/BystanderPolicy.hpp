@@ -1,9 +1,10 @@
 #pragma once
 
-// BystanderPolicy.hpp — Pure C++20 lock-free state & decision policy for InnocentBystander v1.8.4.
+// BystanderPolicy.hpp — Pure C++20 lock-free state & decision policy for InnocentBystander v1.9.0.
 // Zero Windows/VISE runtime dependencies so it compiles both inside InnocentBystander.asi and in
 // standalone C++20 unit tests verifying all Good Samaritan, self-defense, pre-hit threat,
-// player-provocation, disproportionate lethal bump-escalation, and vanilla boundaries.
+// player-provocation, disproportionate lethal bump-escalation, 0-star ambient cop loitering /
+// personal-space confrontation suppression, and vanilla boundaries.
 
 #include <array>
 #include <atomic>
@@ -322,8 +323,9 @@ struct PolicyConfigSnapshot {
     uint64_t self_defense_window_ms     = 15000u;
     uint64_t provoked_window_ms         = 30000u;
     uint64_t innocent_aim_guard_ms      = 10000u;
-    bool     allow_good_samaritan       = true;
-    uint64_t good_samaritan_window_ms   = 12000u;
+    bool     allow_good_samaritan         = true;
+    uint64_t good_samaritan_window_ms     = 12000u;
+    bool     suppress_ambient_cop_loiter  = true;
 };
 
 struct PolicyState {
@@ -613,6 +615,35 @@ inline CrimeDecision evaluate_blame_or_inv(const PolicyState& state,
         return CrimeDecision::SuppressGoodSamaritanVictimless;
 
     return CrimeDecision::PassVanilla;
+}
+
+// Evaluates whether 0-star ambient cop loitering (CLoiteringTracker / CRIME_LOITERING 0x6629D2F4)
+// and cop-on-player personal-space/move-along agitation (AgitFilter_01F9A8E0) should be suppressed.
+// Strictly preserves 100% vanilla behavior when wanted > 0, in missions/cutscenes, aiming at a cop
+// or innocent civilian, trespassing (tick_trespass -> hard_offense; 0x009B0950 is never hooked),
+// committing any hard offense, or engaging in unprovoked combat.
+inline bool evaluate_ambient_cop_loiter(const PolicyState& state,
+                                        const PolicyConfigSnapshot& cfg,
+                                        uint64_t now_ms) noexcept
+{
+    if (!cfg.suppress_ambient_cop_loiter)
+        return false;
+    if (state.is_bypassed(cfg))
+        return false;
+    if (state.wanted_level.load(std::memory_order_relaxed) > 0)
+        return false;
+    if (state.has_recent_hard_offense(cfg, now_ms))
+        return false;
+    if (state.aiming_at_innocent.load(std::memory_order_acquire) ||
+        state.has_recent_innocent_aim(cfg, now_ms))
+        return false;
+    if (state.is_player_innocent(cfg, now_ms))
+        return true;
+    if (state.has_any_recent_attacker(cfg, now_ms))
+        return true;
+    if (state.has_any_active_threat(cfg, now_ms))
+        return true;
+    return false;
 }
 
 } // namespace innocent_bystander

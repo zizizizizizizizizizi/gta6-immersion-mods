@@ -1,6 +1,6 @@
 {
   "schema": "gta6-mod-pack.v1",
-  "pack_version": "2027.01.01-r2",
+  "pack_version": "2027.01.02-r1",
   "target_game_build": "1.0.2.1",
   "requires": {
     "runner": "recompdev/tequila (v1.0.0+, tested on v1.0.0) or skuza-oss/vodka (v0.8.0+)",
@@ -203,26 +203,26 @@
       "id": "innocent_bystander",
       "name": "Innocent Bystander Police Blame Fix",
       "type": "asi",
-      "version": "1.8.5",
+      "version": "1.9.0",
       "source": "src/innocent_bystander/InnocentBystander.cpp",
       "hotkeys": [],
       "save_safe": true,
-      "summary": "Prevents police from blaming you for nearby ambient NPC violence you did not start, tracks self-defense (including pre-hit unprovoked threats, player-provoked exclusion, ramming-vehicle handles, attacks/rams against your vehicle or on-foot ped strikes without false vandalism blame, and a disproportionate lethal bump/low-speed-scrape <3.5 m/s escalation guard so uninjured NPCs drawing/firing guns over an accidental bump become unprovoked aggressors instead of tainting hard_offense), excludes VI Interiors / Home Invasions burglary homeowners via one-time GetModuleHandleExW-pinned addon-packs.asi exports (eliminating loader-lock tick hitches, freed cleanly on shutdown), adds 6-stage micro-batched zero-hitch Good Samaritan active-shooter defense so helping cops or civilians against a confirmed active shooter does not trigger police aggro, hardens pool header/stride checks & atomic quiesced shutdown, uses verified 1.0.2.1 ambient population thresholds (<=6), and publishes an expanded deferred vise.events state bridge for good_samaritans, fair_cops, and criminal_profile_rework — while keeping hitting/aiming at cops or innocent civilians, carjacking, unrelated crimes, and missions 100% vanilla.",
+      "summary": "Prevents police from blaming you for nearby ambient NPC violence you did not start AND stops 0-star ambient cops from confronting/arresting a clean player for loitering or sitting in a parked car nearby (SuppressAmbientCopLoiter=1 via CanTrackLoitering + AgitFilter hooks while keeping non-cop agitation, trespassing, wanted > 0, genuine offenses, and missions 100% vanilla), tracks self-defense (including pre-hit unprovoked threats, player-provoked exclusion, ramming-vehicle handles, attacks/rams against your vehicle or on-foot ped strikes without false vandalism blame, and a disproportionate lethal bump/low-speed-scrape <3.5 m/s escalation guard so uninjured NPCs drawing/firing guns over an accidental bump become unprovoked aggressors instead of tainting hard_offense), excludes VI Interiors / Home Invasions burglary homeowners via one-time GetModuleHandleExW-pinned addon-packs.asi exports (eliminating loader-lock tick hitches, freed cleanly on shutdown), adds 6-stage micro-batched zero-hitch Good Samaritan active-shooter defense so helping cops or civilians against a confirmed active shooter does not trigger police aggro, hardens pool header/stride checks & atomic quiesced shutdown, uses verified 1.0.2.1 ambient population thresholds (<=6), and publishes an expanded deferred vise.events state bridge for good_samaritans, fair_cops, and criminal_profile_rework — while keeping hitting/aiming at cops or innocent civilians, carjacking, unrelated crimes, and missions 100% vanilla.",
       "files": [
         {
           "kind": "binary",
           "pack_rel": "pack/bin/plugins/InnocentBystander.asi",
           "install_rel": "bin/plugins/InnocentBystander.asi",
-          "sha256": "3153f3dbb31aba0dd60dfe956c16968238904f4238445c3756ac15337a88958c",
-          "size_bytes": 295936,
+          "sha256": "4857fe350b14d63baca068edc230fda24846040af8da6fa8135db97116cd89b2",
+          "size_bytes": 299008,
           "preserve_if_exists": false
         },
         {
           "kind": "config",
           "pack_rel": "pack/bin/plugins/InnocentBystander.ini",
           "install_rel": "bin/plugins/InnocentBystander.ini",
-          "sha256": "6deb43d7dc1890f98cf1919749f689208503b8e976f8764c0bc97ed6e11803d2",
-          "size_bytes": 977,
+          "sha256": "37de8bcc4f442579935fcee0256185d442b8f0356e32704f1939744319f30338",
+          "size_bytes": 1004,
           "preserve_if_exists": true
         }
       ],
@@ -573,21 +573,21 @@
       "category": "Police & Realism",
       "name": "Fair Cops / Equal Policing",
       "type": "luau",
-      "version": "1.4.2",
+      "version": "1.5.0",
       "hotkeys": [],
       "optional_synergies": [
         "innocent_bystander",
         "good_samaritans"
       ],
       "save_safe": true,
-      "summary": "Makes patrolling cops police everyone, not just you: equal head-tracking/scrutiny toward armed or rowdy NPCs, tightened hands-up + handcuff detention (2.0 m stop distance) for brawlers/brandishers/carjackers, active engagement against gang shooters, armed muggers, & road-ragers, and damage-independent Tier 3 siren pursuits for hit-and-runs, moving/parked player-car rams (works even when the player car takes zero body damage), and on-foot ped strikes with tightened directional fault, LOS, speed, and incapacitated checks so player-at-fault rams never falsely chase innocent NPCs. Integrated with InnocentBystander & good_samaritans via vise.events (with immediate bridge-cache reset when InnocentBystander is toggled off, cop false-aggro defusal on clean defending players, real-time incident/hostile expiry, & Pause/Photo Mode gating), hardened against dead/crashed peds & vehicles, preserves active player-pursuit tasks/sirens, strictly sight/hearing-gated, and 100% off during missions/cutscenes.",
+      "summary": "Makes patrolling cops police everyone, not just you: equal head-tracking/scrutiny toward armed or rowdy NPCs, tightened hands-up + handcuff detention (2.0 m stop distance) for brawlers/brandishers/carjackers, active engagement against gang shooters, armed muggers, & road-ragers, and damage-independent Tier 3 siren pursuits for hit-and-runs, moving/parked player-car rams (works even when the player car takes zero body damage), and on-foot ped strikes — now with supplemental seated-cruiser & foot-cop discovery, crowded-street victim & ragdoll overflow scans, NPC-on-NPC pavement/ragdoll damager-overwrite fallback + live-verified 1.0.2.1 swept-path ragdoll hit-and-run detection, close-range <=25 m non-cone wall-occluded awareness for 90-deg parked cruisers, foot-cop reaction to fleeing ped_strike vehicles (cruiser priority preserved), and tightened directional fault, LOS, speed, and incapacitated checks so player-at-fault rams never falsely chase innocent NPCs. Integrated with InnocentBystander & good_samaritans via vise.events (with immediate bridge-cache reset when InnocentBystander is toggled off, cop false-aggro defusal on clean defending players, real-time incident/hostile expiry, & Pause/Photo Mode gating), hardened against dead/crashed peds & vehicles, preserves active player-pursuit tasks/sirens, strictly sight/hearing-gated, and 100% off during missions/cutscenes.",
       "files": [
         {
           "kind": "script",
           "pack_rel": "pack/bin/scripts/fair_cops.luau",
           "install_rel": "bin/scripts/fair_cops.luau",
-          "sha256": "69a75fd0aa9b199b588c4c39815130824bf7d711cdcc42b60d3b64acf8a8c449",
-          "size_bytes": 109263,
+          "sha256": "e4bcdf5f4a7db73402de68e0be99e867905dcf4d7df5998663bdc20497b3b0f2",
+          "size_bytes": 127003,
           "preserve_if_exists": false
         }
       ]

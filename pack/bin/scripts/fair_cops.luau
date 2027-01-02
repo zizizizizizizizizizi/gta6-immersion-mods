@@ -114,6 +114,7 @@ local SCAN_RADIUS_M = 65.0                 -- Sphere radius around player
 local MAX_COPS_PER_SCAN = 8                -- Cap law peds evaluated per scan
 local MAX_NPCS_PER_SCAN = 24               -- Cap ambient NPCs evaluated per scan
 local MAX_NPC_ITEMS_PER_SCAN = 64          -- Bound raw ped itemset scan so skipped peds don't starve active NPCs
+local MAX_EXTRA_VEH_VICTIMS = 8            -- Reserved victim slots past MAX_NPCS_PER_SCAN so crowded sidewalks never starve hit-and-run victims
 local MAX_VEHS_PER_SCAN = 32               -- Cap occupied/relevant vehicles evaluated per scan
 local MAX_VEH_ITEMS_PER_SCAN = 160         -- Scan past empty parked cars (spatial query returns parked cars first)
 local MAX_LOS_CHECKS_PER_SCAN = 24         -- Hard budget on cop sight/hearing sense checks per scan tick
@@ -151,8 +152,17 @@ local TIER2_DISMOUNT_DIST_M = 35.0
 
 -- Tier 3: Hard Hit-and-Run / Vehicular Assault
 local TIER3_MAX_DIST_M = 45.0
+local TIER3_CLOSE_AWARENESS_DIST_M = 25.0  -- Close-range crash/scream unobstructed raycast awareness (still wall-occluded, never x-ray)
 local TIER3_PED_STRIKE_MIN_SPEED_MPS = 3.5 -- Moving vehicle striking a non-mission ped or player
-local TIER3_FOOT_COP_MAX_SUSPECT_SPEED_MPS = 7.0 -- Above this speed, require cruiser driver for pursuit
+local TIER3_NPC_PED_STRIKE_LOW_SPEED_MPS = 1.5 -- Confirmed vehicle-damaged/ragdolled NPC victim threshold (catches low-speed turns/run-overs)
+local TIER3_PED_STRIKE_FALLBACK_RADIUS_M = 28.0 -- Fleeing hit-and-run search radius when pavement overwrites GET_LAST_ENTITY_TO_DAMAGE_ENTITY
+local TIER3_RAGDOLL_STRIKE_MIN_SPEED_MPS = 4.5 -- Min speed for live-verified ragdoll swept-path hit-and-run detection (GTA VI 1.0.2.1 leaves HAS_ENTITY_BEEN_DAMAGED_BY_ANY_VEHICLE=false on ragdoll bumper impacts)
+local TIER3_RAGDOLL_SWEPT_DIST_M = 3.0     -- Max 2D distance from freshly ragdolled ped to vehicle's swept path [prev -> cur]
+local TIER3_RAGDOLL_MAX_DZ_M = 2.0         -- Max vertical separation (excludes overpasses/elevated walkways)
+local TIER3_RAGDOLL_FRESH_WINDOW_SEC = 1.25 -- Only match within 1.25s of first entering ragdoll (never blames later innocent cars)
+local RAGDOLL_SEEN_TTL_SEC = 8.0
+local TIER3_FOOT_COP_MAX_SUSPECT_SPEED_MPS = 7.0 -- Above this speed, prefer cruiser drivers (foot cops still react to close ped_strike)
+local TIER3_FOOT_COP_REACT_DIST_M = 28.0   -- Max range for on-foot cop to react/pursue a fleeing ped-strike vehicle when no cruiser is available
 local TIER3_RAM_PREV_SPEED_MPS = 10.0      -- Min pre-impact speed for ambient NPC-vs-NPC hard ram
 local TIER3_RAM_SPEED_DROP_MPS = 4.0       -- Min sudden speed drop on ambient NPC-vs-NPC impact
 local TIER3_RAM_BODY_DMG_DELTA = 0.02      -- Min body health/damage delta on ambient NPC-vs-NPC impact
@@ -239,6 +249,7 @@ type VehInfo = {
 	body_dmg: number,
 	collided: boolean,
 	driver: string?,
+	is_law_veh: boolean,
 	is_law_or_emergency: boolean,
 	is_player_car: boolean,
 	is_ambient: boolean,
@@ -322,14 +333,32 @@ type Candidate = {
 	crash_victim: string?,
 }
 
+type RagdollSeenEntry = {
+	first_sec: number,
+	last_sec: number,
+	matched: boolean,
+}
+
 type SenseBudget = {
 	remaining: number,
 }
 
 local elapsed_sec = 0.0
 local next_scan_sec = 0.0
+local next_supp_cop_scan_sec = 0.0
+local last_scan_had_supp_cop = false
+local SUPP_COP_IDLE_SCAN_INTERVAL_SEC = 1.0
 local next_warn_sec = 0.0
 local tier0_cop_cursor = 1
+
+-- Lightweight session diagnostics (logged only on 300s changed summary or unload; zero extra natives)
+local diag_scans_with_cops = 0
+local diag_supplemental_cops = 0
+local diag_candidates_seen = 0
+local diag_candidates_no_cop = 0
+local diag_incidents_started = 0
+local diag_last_summary_sec = 0.0
+local diag_last_summary_total = 0
 
 local tracked_player_ped: string? = nil
 local last_player_veh: string? = nil
@@ -344,6 +373,7 @@ local cop_to_suspect: { [string]: string } = {}
 local gaze_cooldowns: { [string]: number } = {}
 local suspect_cooldowns: { [string]: number } = {}
 local vehicle_samples: { [string]: VehicleSample } = {}
+local ped_ragdoll_seen: { [string]: RagdollSeenEntry } = {}
 
 -- Shared cross-mod state (received via vise.events; automatically expires if publisher absent)
 local IB_STATE_TTL_SEC = 3.5
@@ -582,14 +612,35 @@ end
 -- ============================================================================
 -- Reusable Volume + 2 ItemSet Lifecycle Management
 -- ============================================================================
-local function destroy_scan_resources()
+local function destroy_world_scan_resources(unconditional: boolean?)
 	if scan_volume ~= -1 and scan_volume ~= 0 then
-		local ok_v, exists = safe_call("VOLUME::DOES_VOLUME_EXIST", "i32->b", scan_volume)
-		if ok_v and exists == true then
+		if unconditional == true then
 			safe_call("VOLUME::DELETE_VOLUME", "i32->", scan_volume)
+		else
+			local ok_v, exists = safe_call("VOLUME::DOES_VOLUME_EXIST", "i32->b", scan_volume)
+			if ok_v and exists == true then
+				safe_call("VOLUME::DELETE_VOLUME", "i32->", scan_volume)
+			end
 		end
 	end
 	scan_volume = -1
+
+	if world_itemset ~= 0 and world_itemset ~= -1 then
+		if unconditional == true then
+			safe_call("ITEMSETS::_CLEAR_ITEMSET", "i32->", world_itemset)
+			safe_call("ITEMSETS::DESTROY_ITEMSET", "i32->", world_itemset)
+		else
+			local ok_w, valid_w = safe_call("ITEMSETS::IS_ITEMSET_VALID", "i32->b", world_itemset)
+			if ok_w and valid_w == true then
+				safe_call("ITEMSETS::DESTROY_ITEMSET", "i32->", world_itemset)
+			end
+		end
+	end
+	world_itemset = 0
+end
+
+local function destroy_scan_resources()
+	destroy_world_scan_resources()
 
 	if law_itemset ~= 0 and law_itemset ~= -1 then
 		local ok_l, valid_l = safe_call("ITEMSETS::IS_ITEMSET_VALID", "i32->b", law_itemset)
@@ -598,14 +649,6 @@ local function destroy_scan_resources()
 		end
 	end
 	law_itemset = 0
-
-	if world_itemset ~= 0 and world_itemset ~= -1 then
-		local ok_w, valid_w = safe_call("ITEMSETS::IS_ITEMSET_VALID", "i32->b", world_itemset)
-		if ok_w and valid_w == true then
-			safe_call("ITEMSETS::DESTROY_ITEMSET", "i32->", world_itemset)
-		end
-	end
-	world_itemset = 0
 end
 
 local function ensure_scan_volume(px: number, py: number, pz: number): number
@@ -708,6 +751,7 @@ local function teardown_all(reason: string, allow_natives: boolean, destroy_pool
 	gaze_cooldowns = {}
 	suspect_cooldowns = {}
 	vehicle_samples = {}
+	ped_ragdoll_seen = {}
 	last_player_veh = nil
 	last_player_veh_sec = -999.0
 	ib_clean_victim = false
@@ -718,6 +762,8 @@ local function teardown_all(reason: string, allow_natives: boolean, destroy_pool
 	gs_defenders = {}
 	gs_defenders_updated_sec = -999.0
 	tier0_cop_cursor = 1
+	next_supp_cop_scan_sec = 0.0
+	last_scan_had_supp_cop = false
 	if allow_natives and destroy_pools then
 		destroy_scan_resources()
 	else
@@ -800,6 +846,46 @@ local function can_cop_see(
 			sense_budget.remaining -= 1
 			local ok_cpc, can_see_cpc = safe_call("ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY", "h,h,b,b->b", cop.ped, crash_victim, false, false)
 			if ok_cpc and can_see_cpc == true then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function can_cop_detect_tier3(
+	cop: CopInfo,
+	npc: NpcInfo,
+	dist: number,
+	sense_budget: SenseBudget,
+	crash_victim: string?
+): boolean
+	if can_cop_see(cop, npc, dist, TIER3_MAX_DIST_M, sense_budget, crash_victim) then
+		return true
+	end
+	-- Close-range crash/scream awareness (<= 25m): a cop parked sideways or facing away right next
+	-- to a pedestrian run-over hears the impact/screams and turns to look. arg3=true relaxes only
+	-- the forward vision cone while STILL executing the full 3D world-geometry raycast (arg4=false),
+	-- so walls/buildings remain strictly opaque (ZERO through-wall x-ray).
+	if dist <= TIER3_CLOSE_AWARENESS_DIST_M and sense_budget.remaining > 0 then
+		local cop_eye = if cop.in_veh and cop.veh ~= nil then cop.veh else cop.ped
+		local target_ent = if npc.in_veh and npc.veh ~= nil then npc.veh else npc.ped
+		sense_budget.remaining -= 1
+		local ok_c1, clear1 = safe_call("ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY", "h,h,b,b->b", cop_eye, target_ent, true, false)
+		if ok_c1 and clear1 == true then
+			return true
+		end
+		if
+			crash_victim ~= nil
+			and is_valid_handle(crash_victim)
+			and crash_victim ~= cop.ped
+			and crash_victim ~= cop.veh
+			and crash_victim ~= target_ent
+			and sense_budget.remaining > 0
+		then
+			sense_budget.remaining -= 1
+			local ok_c2, clear2 = safe_call("ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY", "h,h,b,b->b", cop_eye, crash_victim, true, false)
+			if ok_c2 and clear2 == true then
 				return true
 			end
 		end
@@ -1007,6 +1093,19 @@ local function build_veh_info(vh: string, is_player_car: boolean, prefetched_dri
 	local level_dmg = if ok_dmg and is_finite_number(bdmg) then math.max(0.0, bdmg :: number) else 0.0
 	local body_dmg = math.max(health_dmg, level_dmg)
 
+	local is_law_veh = false
+	local is_law_or_emerg = false
+	if not is_player_car then
+		local ok_lv, lv = safe_call("VEHICLE::_IS_LAW_ENFORCEMENT_VEHICLE", "h->b", vh)
+		is_law_veh = ok_lv and lv == true
+		if is_law_veh then
+			is_law_or_emerg = true
+		else
+			local ok_cls, vclass = safe_call("VEHICLE::GET_VEHICLE_CLASS", "h->i32", vh)
+			is_law_or_emerg = ok_cls and is_finite_number(vclass) and math.floor(vclass :: number) == VEH_CLASS_EMERGENCY
+		end
+	end
+
 	return {
 		veh = vh,
 		x = vx :: number,
@@ -1018,7 +1117,8 @@ local function build_veh_info(vh: string, is_player_car: boolean, prefetched_dri
 		body_dmg = body_dmg,
 		collided = ok_col and col == true,
 		driver = driver,
-		is_law_or_emergency = if is_player_car then false else is_law_or_emergency_vehicle(vh),
+		is_law_veh = is_law_veh,
+		is_law_or_emergency = is_law_or_emerg,
 		is_player_car = is_player_car,
 		is_ambient = (not is_player_car) and is_ambient_entity(vh),
 	}
@@ -1114,7 +1214,7 @@ local function is_eligible_suspect_ped(
 	cops_by_ped: { [string]: CopInfo },
 	vehs_by_id: { [string]: VehInfo },
 	allow_confirmed_world_event: boolean?
-): (boolean, boolean, string?, number)
+): (boolean, boolean, string?, number, boolean)
 	if
 		not is_valid_handle(ped)
 		or ped == player_ped
@@ -1123,37 +1223,37 @@ local function is_eligible_suspect_ped(
 		or is_gs_defender(ped)
 		or is_contractor_entity(ped)
 	then
-		return false, false, nil, 0.0
+		return false, false, nil, 0.0, false
 	end
 	if not is_ped_alive(ped) or is_ped_incapacitated_or_ko(ped) then
-		return false, false, nil, 0.0
+		return false, false, nil, 0.0, false
 	end
 	local ok_ip, is_ped = safe_call("ENTITY::IS_ENTITY_A_PED", "h->b", ped)
 	if not ok_ip or is_ped ~= true then
-		return false, false, nil, 0.0
+		return false, false, nil, 0.0, false
 	end
 	local ok_pl, is_player = safe_call("PED::IS_PED_A_PLAYER", "h->b", ped)
 	if ok_pl and is_player == true then
-		return false, false, nil, 0.0
+		return false, false, nil, 0.0, false
 	end
 	local ok_an, is_animal = safe_call("ENTITY::GET_IS_ANIMAL", "h->b", ped)
 	if ok_an and is_animal == true then
-		return false, false, nil, 0.0
+		return false, false, nil, 0.0, false
 	end
 	local ok_hu, is_human = safe_call("PED::IS_PED_HUMAN", "h->b", ped)
 	if ok_hu and is_human ~= true then
-		return false, false, nil, 0.0
+		return false, false, nil, 0.0, false
 	end
 	if allow_confirmed_world_event ~= true and not is_ambient_entity(ped) then
-		return false, false, nil, 0.0
+		return false, false, nil, 0.0, false
 	end
 	local ok_cop, is_cop = safe_call("PED::_IS_PED_A_COP", "h->b", ped)
 	if ok_cop and is_cop == true then
-		return false, false, nil, 0.0
+		return false, false, nil, 0.0, true
 	end
 	local ok_fac, faction = safe_call("LAW::_GET_LAW_FACTION_OF_PED", "h->i32", ped)
 	if ok_fac and is_finite_number(faction) and math.floor(faction :: number) ~= 0 then
-		return false, false, nil, 0.0
+		return false, false, nil, 0.0, true
 	end
 
 	local ok_iv, in_veh = safe_call("PED::IS_PED_IN_ANY_VEHICLE", "h,b,b,b->b", ped, false, false, false)
@@ -1166,12 +1266,12 @@ local function is_eligible_suspect_ped(
 			local vinfo = vehs_by_id[vh]
 			if vinfo ~= nil then
 				if vinfo.is_law_or_emergency then
-					return false, false, nil, 0.0
+					return false, false, nil, 0.0, false
 				end
 				veh_speed = vinfo.speed
 			else
 				if is_law_or_emergency_vehicle(vh) then
-					return false, false, nil, 0.0
+					return false, false, nil, 0.0, false
 				end
 				local ok_spd, spd = safe_call("ENTITY::GET_ENTITY_SPEED", "h->f32", vh)
 				if ok_spd and is_finite_number(spd) then
@@ -1182,7 +1282,7 @@ local function is_eligible_suspect_ped(
 		end
 	end
 
-	return true, ok_iv and in_veh == true, veh, veh_speed
+	return true, ok_iv and in_veh == true, veh, veh_speed, false
 end
 
 local function inspect_npc(ped: string, in_veh: boolean, veh: string?, veh_speed: number, player_ped: string): NpcInfo?
@@ -1310,12 +1410,15 @@ local function collect_npcs(
 	vol: number,
 	player_ped: string,
 	partner_ped: string?,
+	player_wanted: number,
+	cops: { CopInfo },
 	cops_by_ped: { [string]: CopInfo },
 	vehs_by_id: { [string]: VehInfo }
 ): ({ NpcInfo }, { [string]: NpcInfo }, { string })
 	local list: { NpcInfo } = {}
 	local by_ped: { [string]: NpcInfo } = {}
 	local recent_dead_peds: { string } = {}
+	local extra_veh_victims = 0
 
 	world_itemset = ensure_itemset(world_itemset)
 	if world_itemset == 0 or vol == -1 then
@@ -1330,7 +1433,8 @@ local function collect_npcs(
 		local raw_limit = math.min(total, MAX_NPC_ITEMS_PER_SCAN)
 
 		for i = 0, raw_limit - 1 do
-			if #list >= MAX_NPCS_PER_SCAN then
+			local cap_reached = #list >= MAX_NPCS_PER_SCAN
+			if cap_reached and extra_veh_victims >= MAX_EXTRA_VEH_VICTIMS then
 				break
 			end
 			local ok_it, item = safe_call("ITEMSETS::GET_INDEXED_ITEM_IN_ITEMSET", "i32,i32->i32", i, world_itemset)
@@ -1339,28 +1443,66 @@ local function collect_npcs(
 				if ok_e and is_valid_handle(ped) then
 					local ph = ped :: string
 					if by_ped[ph] == nil then
-						local allow_we = is_ib_unprovoked_aggressor(ph)
-						local elig, in_veh, veh, veh_speed = is_eligible_suspect_ped(ph, player_ped, partner_ped, cops_by_ped, vehs_by_id, allow_we)
-						if elig then
-							local info = inspect_npc(ph, in_veh, veh, veh_speed, player_ped)
-							if info ~= nil then
-								by_ped[ph] = info
-								table.insert(list, info)
+						if cap_reached then
+							-- Past MAX_NPCS_PER_SCAN on crowded streets, keep vehicle-damaged OR
+							-- ragdolled pedestrians (live 1.0.2.1 leaves HAS_ENTITY_BEEN_DAMAGED_BY_ANY_VEHICLE=false
+							-- on bumper-to-ragdoll knockdowns) so hit-and-run victims are never starved out.
+							if ph ~= player_ped and ph ~= partner_ped and cops_by_ped[ph] == nil then
+								local ok_dv, dmg_v = safe_call("ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ANY_VEHICLE", "h->b", ph)
+								local is_veh_or_rag = ok_dv and dmg_v == true
+								if not is_veh_or_rag then
+									local ok_rg, is_rg = safe_call("PED::IS_PED_RAGDOLL", "h->b", ph)
+									is_veh_or_rag = ok_rg and is_rg == true
+								end
+								if is_veh_or_rag then
+									local ok_ex, ex = safe_call("ENTITY::DOES_ENTITY_EXIST", "h->b", ph)
+									local ok_ip, ip = safe_call("ENTITY::IS_ENTITY_A_PED", "h->b", ph)
+									local ok_an, is_animal = safe_call("ENTITY::GET_IS_ANIMAL", "h->b", ph)
+									local ok_hu, is_human = safe_call("PED::IS_PED_HUMAN", "h->b", ph)
+									if
+										ok_ex and ex == true
+										and ok_ip and ip == true
+										and not (ok_an and is_animal == true)
+										and (not ok_hu or is_human == true)
+										and is_ambient_entity(ph)
+									then
+										table.insert(recent_dead_peds, ph)
+										extra_veh_victims += 1
+									end
+								end
 							end
-						elseif ph ~= player_ped and ph ~= partner_ped and cops_by_ped[ph] == nil then
-							-- Track recently struck non-mission dead human peds strictly as Tier 3 ped-strike victims (never suspects)
-							local ok_ex, ex = safe_call("ENTITY::DOES_ENTITY_EXIST", "h->b", ph)
-							local ok_ip, ip = safe_call("ENTITY::IS_ENTITY_A_PED", "h->b", ph)
-							local ok_an, is_animal = safe_call("ENTITY::GET_IS_ANIMAL", "h->b", ph)
-							local ok_hu, is_human = safe_call("PED::IS_PED_HUMAN", "h->b", ph)
-							if
-								ok_ex and ex == true
-								and ok_ip and ip == true
-								and not (ok_an and is_animal == true)
-								and (not ok_hu or is_human == true)
-								and is_ambient_entity(ph)
-							then
-								table.insert(recent_dead_peds, ph)
+						else
+							local allow_we = is_ib_unprovoked_aggressor(ph)
+							local elig, in_veh, veh, veh_speed, is_law_ped = is_eligible_suspect_ped(ph, player_ped, partner_ped, cops_by_ped, vehs_by_id, allow_we)
+							if elig then
+								local info = inspect_npc(ph, in_veh, veh, veh_speed, player_ped)
+								if info ~= nil then
+									by_ped[ph] = info
+									table.insert(list, info)
+								end
+							elseif is_law_ped and #cops < MAX_COPS_PER_SCAN and cops_by_ped[ph] == nil then
+								-- Supplemental cop discovery from already-fetched ped itemset (catches ambient
+								-- cops missed by LAW::_GET_LAW_PEDS_IN_SPHERE with zero extra volume scans).
+								local before_n = #cops
+								inspect_cop_ped(ph, player_ped, partner_ped, player_wanted, cops_by_ped, cops)
+								if #cops > before_n then
+									diag_supplemental_cops += 1
+								end
+							elseif ph ~= player_ped and ph ~= partner_ped and cops_by_ped[ph] == nil then
+								-- Track recently struck non-mission dead/KO human peds strictly as Tier 3 ped-strike victims (never suspects)
+								local ok_ex, ex = safe_call("ENTITY::DOES_ENTITY_EXIST", "h->b", ph)
+								local ok_ip, ip = safe_call("ENTITY::IS_ENTITY_A_PED", "h->b", ph)
+								local ok_an, is_animal = safe_call("ENTITY::GET_IS_ANIMAL", "h->b", ph)
+								local ok_hu, is_human = safe_call("PED::IS_PED_HUMAN", "h->b", ph)
+								if
+									ok_ex and ex == true
+									and ok_ip and ip == true
+									and not (ok_an and is_animal == true)
+									and (not ok_hu or is_human == true)
+									and is_ambient_entity(ph)
+								then
+									table.insert(recent_dead_peds, ph)
+								end
 							end
 						end
 					end
@@ -1520,6 +1662,33 @@ local function get_veh_approach_dot(vinfo: VehInfo, samp: VehicleSample?, tx: nu
 	return best
 end
 
+local function point_to_segment_dist_2d(px: number, py: number, ax: number, ay: number, bx: number, by: number): number
+	local abx = bx - ax
+	local aby = by - ay
+	local ab_len_sq = abx * abx + aby * aby
+	local t = 0.0
+	if ab_len_sq > 1e-6 then
+		t = math.clamp(((px - ax) * abx + (py - ay) * aby) / ab_len_sq, 0.0, 1.0)
+	end
+	local cx = ax + abx * t
+	local cy = ay + aby * t
+	local dx = px - cx
+	local dy = py - cy
+	return math.sqrt(dx * dx + dy * dy)
+end
+
+local function is_non_vehicle_ped_damager(dmg: any, victim: string): boolean
+	if not is_valid_handle(dmg) then
+		return false
+	end
+	local dh = dmg :: string
+	if dh == victim then
+		return false
+	end
+	local ok_ip, is_ped = safe_call("ENTITY::IS_ENTITY_A_PED", "h->b", dh)
+	return ok_ip and is_ped == true
+end
+
 local function detect_tier3_drivers(
 	vehs: { VehInfo },
 	vehs_by_id: { [string]: VehInfo },
@@ -1535,33 +1704,53 @@ local function detect_tier3_drivers(
 	local offenders: { [string]: string } = {}
 	local victim_by_offender: { [string]: string } = {}
 
-	-- 1. Ped strike check: non-mission ped (alive or just killed, or on-foot player) recently damaged by a moving ambient vehicle (>= 3.5 m/s)
-	--    Only treat player_ped as a ped-strike victim while on foot (player_veh == nil); while driving,
-	--    step 2a (ram_player_veh) handles car collisions with directional fault filtering so player-at-fault
-	--    crashes causing cabin whiplash never bypass fault checks.
+	-- 1. Ped strike check: non-mission ped (alive, ragdolled, KO'd, or just killed, or on-foot player)
+	--    recently damaged by a moving ambient vehicle (>= 3.5 m/s, or >= 1.5 m/s / collided when confirmed
+	--    vehicle-damaged). Includes a nearby-vehicle recent-damage fallback for NPC victims as well as the
+	--    on-foot player so post-impact pavement/ragdoll overwrites of GET_LAST_ENTITY_TO_DAMAGE_ENTITY never
+	--    hide real hit-and-runs.
 	local has_fast_ambient_veh = false
+	local has_moving_ambient_veh = false
 	for _, vinfo in vehs do
 		local v_drv = get_veh_recent_driver(vinfo, vehicle_samples[vinfo.veh])
 		if vinfo.is_ambient and not vinfo.is_law_or_emergency and v_drv ~= nil and npcs_by_ped[v_drv] ~= nil then
 			local peak_speed = get_veh_peak_speed(vinfo, vehicle_samples[vinfo.veh])
 			if peak_speed >= TIER3_PED_STRIKE_MIN_SPEED_MPS then
 				has_fast_ambient_veh = true
+				has_moving_ambient_veh = true
 				break
+			elseif peak_speed >= TIER3_NPC_PED_STRIKE_LOW_SPEED_MPS or vinfo.collided then
+				has_moving_ambient_veh = true
 			end
 		end
 	end
 
 	if #vehs > 0 then
 		local victims: { string } = {}
+		local npc_veh_damaged: { [string]: boolean } = {}
 		if player_veh == nil then
 			table.insert(victims, player_ped)
 		end
-		if has_fast_ambient_veh then
+		if has_moving_ambient_veh then
 			for _, npc in npcs do
-				table.insert(victims, npc.ped)
+				local ok_dv, dmg_v = safe_call("ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ANY_VEHICLE", "h->b", npc.ped)
+				local veh_dmg = ok_dv and dmg_v == true
+				if veh_dmg then
+					npc_veh_damaged[npc.ped] = true
+				end
+				if has_fast_ambient_veh or veh_dmg then
+					table.insert(victims, npc.ped)
+				end
 			end
 			for _, dead_ped in recent_dead_peds do
-				table.insert(victims, dead_ped)
+				local ok_dv, dmg_v = safe_call("ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ANY_VEHICLE", "h->b", dead_ped)
+				local veh_dmg = ok_dv and dmg_v == true
+				if veh_dmg then
+					npc_veh_damaged[dead_ped] = true
+				end
+				if has_fast_ambient_veh or veh_dmg then
+					table.insert(victims, dead_ped)
+				end
 			end
 		end
 
@@ -1572,13 +1761,15 @@ local function detect_tier3_drivers(
 			if ok_d1 then
 				vinfo, dmg_h = resolve_damager_vehicle(dmg1, vehs_by_id, npcs_by_ped)
 			end
+			local ok_d2, dmg2 = false, nil
 			if vinfo == nil then
-				local ok_d2, dmg2 = safe_call("ENTITY::_GET_ENTITY_MOST_RECENT_DAMAGER", "h->h", victim)
+				ok_d2, dmg2 = safe_call("ENTITY::_GET_ENTITY_MOST_RECENT_DAMAGER", "h->h", victim)
 				if ok_d2 then
 					vinfo, dmg_h = resolve_damager_vehicle(dmg2, vehs_by_id, npcs_by_ped)
 				end
 			end
 
+			local matched_primary = false
 			if vinfo ~= nil and dmg_h ~= nil then
 				local vi = vinfo :: VehInfo
 				local dh = dmg_h :: string
@@ -1601,12 +1792,147 @@ local function detect_tier3_drivers(
 							if (speed_ok or ib_agg or ragdoll_hit) and is_recent_damage_from(victim, dh, vi.veh) then
 								offenders[drv] = "ped_strike_player"
 								victim_by_offender[drv] = victim
+								matched_primary = true
 							end
 						end
-					elseif offenders[drv] ~= "ped_strike_player" and peak_speed >= TIER3_PED_STRIKE_MIN_SPEED_MPS then
-						if is_recent_damage_from(victim, dh, vi.veh) then
+					elseif offenders[drv] ~= "ped_strike_player" then
+						local speed_ok = peak_speed >= TIER3_PED_STRIKE_MIN_SPEED_MPS
+							or (npc_veh_damaged[victim] == true and (peak_speed >= TIER3_NPC_PED_STRIKE_LOW_SPEED_MPS or vi.collided))
+						if speed_ok and is_recent_damage_from(victim, dh, vi.veh) then
 							offenders[drv] = "ped_strike"
 							victim_by_offender[drv] = victim
+							matched_primary = true
+						end
+					end
+				end
+			end
+
+			local matched_fallback = false
+			-- Fallback for NPC-on-NPC hit-and-run when post-impact pavement/ragdoll overwrote
+			-- GET_LAST_ENTITY_TO_DAMAGE_ENTITY / _GET_ENTITY_MOST_RECENT_DAMAGER: only runs for
+			-- victims confirmed damaged by a vehicle (zero wasted natives on healthy bystanders).
+			if not matched_primary and victim ~= player_ped and npc_veh_damaged[victim] == true then
+				local vx: number?, vy: number?, vz: number? = nil, nil, nil
+				local v_npc = npcs_by_ped[victim]
+				if v_npc ~= nil then
+					vx, vy, vz = v_npc.x, v_npc.y, v_npc.z
+				else
+					local ok_vp, rx, ry, rz = safe_call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", victim, true)
+					if ok_vp and is_finite_number(rx) and is_finite_number(ry) and is_finite_number(rz) then
+						vx, vy, vz = rx :: number, ry :: number, rz :: number
+					end
+				end
+				if vx ~= nil and vy ~= nil and vz ~= nil then
+					for _, vi in vehs do
+						local vi_drv = get_veh_recent_driver(vi, vehicle_samples[vi.veh])
+						if
+							vi.is_ambient
+							and not vi.is_law_or_emergency
+							and vi_drv ~= nil
+							and victim ~= vi_drv
+							and npcs_by_ped[vi_drv] ~= nil
+							and offenders[vi_drv] == nil
+						then
+							local d_vic = dist_3d(vi.x, vi.y, vi.z, vx :: number, vy :: number, vz :: number)
+							if d_vic <= TIER3_PED_STRIKE_FALLBACK_RADIUS_M then
+								local drv = vi_drv :: string
+								local peak_speed = get_veh_peak_speed(vi, vehicle_samples[vi.veh])
+								if (peak_speed >= TIER3_NPC_PED_STRIKE_LOW_SPEED_MPS or vi.collided) and is_recent_damage_from(victim, vi.veh, drv) then
+									offenders[drv] = "ped_strike"
+									victim_by_offender[drv] = victim
+									matched_fallback = true
+									break
+								end
+							end
+						end
+					end
+				end
+			end
+
+			-- Live-verified 1.0.2.1 ragdoll swept-path fallback: when a speeding ambient car rams an
+			-- on-foot pedestrian into ragdoll, GTA VI 1.0.2.1 physics transitions the ped into ragdoll
+			-- (and applies ground-impact damage afterward) while leaving HAS_ENTITY_BEEN_DAMAGED_BY_ANY_VEHICLE=false
+			-- and GET_LAST_ENTITY_TO_DAMAGE_ENTITY non-vehicle. Correlate freshly ragdolled on-foot peds
+			-- (within 1.25s of entering ragdoll, excluding on-foot ped-on-ped assaults) against a moving
+			-- ambient vehicle (>=4.5 m/s) whose swept 2D path [prev -> cur] passed within <=3.0m & |dz|<=2.0m.
+			if not matched_primary and not matched_fallback and has_fast_ambient_veh then
+				local v_npc = npcs_by_ped[victim]
+				local victim_on_foot = (victim == player_ped and player_veh == nil) or (v_npc == nil) or (not v_npc.in_veh)
+				if victim_on_foot then
+					local ok_rag, is_rag = safe_call("PED::IS_PED_RAGDOLL", "h->b", victim)
+					if ok_rag and is_rag == true then
+						local rag_entry = ped_ragdoll_seen[victim]
+						if rag_entry == nil then
+							rag_entry = {
+								first_sec = elapsed_sec,
+								last_sec = elapsed_sec,
+								matched = false,
+							}
+							ped_ragdoll_seen[victim] = rag_entry
+						else
+							rag_entry.last_sec = elapsed_sec
+						end
+						local non_veh_assault = (ok_d1 and is_non_vehicle_ped_damager(dmg1, victim))
+							or (ok_d2 and is_non_vehicle_ped_damager(dmg2, victim))
+						if
+							not rag_entry.matched
+							and not non_veh_assault
+							and (elapsed_sec - rag_entry.first_sec) <= TIER3_RAGDOLL_FRESH_WINDOW_SEC
+						then
+							local vx: number?, vy: number?, vz: number? = nil, nil, nil
+							if victim == player_ped then
+								vx, vy, vz = px, py, pz
+							elseif v_npc ~= nil then
+								vx, vy, vz = v_npc.x, v_npc.y, v_npc.z
+							else
+								local ok_vp, rx, ry, rz = safe_call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", victim, true)
+								if ok_vp and is_finite_number(rx) and is_finite_number(ry) and is_finite_number(rz) then
+									vx, vy, vz = rx :: number, ry :: number, rz :: number
+								end
+							end
+							if vx ~= nil and vy ~= nil and vz ~= nil then
+								local best_drv: string? = nil
+								local best_d = TIER3_RAGDOLL_SWEPT_DIST_M + 0.001
+								for _, vi in vehs do
+									local samp = vehicle_samples[vi.veh]
+									local vi_drv = get_veh_recent_driver(vi, samp)
+									if
+										vi.is_ambient
+										and not vi.is_law_or_emergency
+										and vi_drv ~= nil
+										and victim ~= vi_drv
+										and npcs_by_ped[vi_drv] ~= nil
+										and (victim ~= player_ped or not is_ib_provoked_ped(vi_drv))
+									then
+										local peak_speed = get_veh_peak_speed(vi, samp)
+										if peak_speed >= TIER3_RAGDOLL_STRIKE_MIN_SPEED_MPS and math.abs(vi.z - (vz :: number)) <= TIER3_RAGDOLL_MAX_DZ_M then
+											local seg_ax, seg_ay = vi.x, vi.y
+											if samp ~= nil and (elapsed_sec - samp.seen_sec) <= 1.25 then
+												seg_ax, seg_ay = samp.x, samp.y
+											else
+												local back = math.min(math.max(vi.speed, peak_speed) * 0.35, 5.0)
+												seg_ax = vi.x - vi.fwd_x * back
+												seg_ay = vi.y - vi.fwd_y * back
+											end
+											local seg_d = point_to_segment_dist_2d(vx :: number, vy :: number, seg_ax, seg_ay, vi.x, vi.y)
+											if seg_d <= TIER3_RAGDOLL_SWEPT_DIST_M and seg_d < best_d then
+												best_d = seg_d
+												best_drv = vi_drv
+											end
+										end
+									end
+								end
+								if best_drv ~= nil then
+									rag_entry.matched = true
+									if victim == player_ped then
+										offenders[best_drv] = "ped_strike_player"
+										victim_by_offender[best_drv] = player_ped
+									elseif offenders[best_drv] ~= "ped_strike_player" then
+										offenders[best_drv] = "ped_strike"
+										victim_by_offender[best_drv] = victim
+									end
+								end
+							end
 						end
 					end
 				end
@@ -1847,6 +2173,15 @@ local function detect_tier3_drivers(
 	for _, vh in stale_vehs do
 		vehicle_samples[vh] = nil
 	end
+	local stale_rags: { string } = {}
+	for ph, entry in ped_ragdoll_seen do
+		if (elapsed_sec - entry.last_sec) > RAGDOLL_SEEN_TTL_SEC then
+			table.insert(stale_rags, ph)
+		end
+	end
+	for _, ph in stale_rags do
+		ped_ragdoll_seen[ph] = nil
+	end
 
 	return offenders, victim_by_offender
 end
@@ -2004,7 +2339,8 @@ local function find_available_cops(
 	max_needed: number,
 	prefer_cruiser: boolean,
 	sense_budget: SenseBudget,
-	crash_victim: string?
+	crash_victim: string?,
+	allow_foot_react: boolean?
 ): { { cop: CopInfo, dist: number } }
 	local scored: { { cop: CopInfo, dist: number, sort_key: number } } = {}
 	local max_range = if tier == 3 then TIER3_MAX_DIST_M elseif tier == 2 then TIER2_HEAR_DIST_M else TIER1_MAX_DIST_M
@@ -2022,15 +2358,18 @@ local function find_available_cops(
 					if cop.is_cruiser and cop.is_driver then
 						bonus = -1000.0
 					elseif npc.in_veh and npc.veh_speed >= TIER3_FOOT_COP_MAX_SUSPECT_SPEED_MPS then
-						-- For Tier 3 pursuit, only assign cruiser drivers when suspect is moving fast
-						eligible_for_tier = false
+						-- Always prefer cruiser drivers (-1000.0 sort bonus), but allow a nearby on-foot cop
+						-- (<= 28m) to react/draw/pursue on a fleeing ped-strike hit-and-run when no cruiser is available.
+						if allow_foot_react ~= true or d > TIER3_FOOT_COP_REACT_DIST_M then
+							eligible_for_tier = false
+						end
 					end
 				end
 
 				if eligible_for_tier and not is_allied_to_cop(cop.ped, npc.ped) then
 					local detected = false
 					if tier == 3 then
-						detected = can_cop_see(cop, npc, d, TIER3_MAX_DIST_M, sense_budget, crash_victim)
+						detected = can_cop_detect_tier3(cop, npc, d, sense_budget, crash_victim)
 					elseif tier == 2 then
 						detected = can_cop_detect_tier2(cop, npc, d, sense_budget)
 					else
@@ -2186,8 +2525,10 @@ local function start_incident(
 		return false
 	end
 	local max_cops = if tier == 2 then TIER2_MAX_COPS elseif tier == 3 then 1 else TIER1_MAX_COPS
-	local chosen = find_available_cops(cops, npc, tier, max_cops, tier == 3, sense_budget, crash_victim)
+	local allow_foot_react = (tier == 3) and (reason == "ped_strike" or reason == "ped_strike_player")
+	local chosen = find_available_cops(cops, npc, tier, max_cops, tier == 3, sense_budget, crash_victim, allow_foot_react)
 	if #chosen == 0 then
+		diag_candidates_no_cop += 1
 		return false
 	end
 
@@ -2238,12 +2579,16 @@ local function start_incident(
 
 	active_incidents[npc.ped] = inc
 	active_incident_count += 1
+	diag_incidents_started += 1
+	local lead_mode = if chosen[1].cop.is_cruiser and chosen[1].cop.is_driver then "cruiser" else "foot"
 	log_info(
 		string.format(
-			"started Tier %d (%s, cops=%d, compliant=%s, state=%s)",
+			"started Tier %d (%s, cops=%d[%s], dist=%.1fm, compliant=%s, state=%s)",
 			tier,
 			reason,
 			#chosen,
+			lead_mode,
+			chosen[1].dist,
 			tostring(compliant),
 			inc.state
 		)
@@ -2621,19 +2966,73 @@ local function scan_world(player_ped: string)
 	local sense_budget: SenseBudget = { remaining = MAX_LOS_CHECKS_PER_SCAN }
 
 	local cops, cops_by_ped = collect_cops(px :: number, py :: number, pz :: number, player_ped, partner_ped, player_wanted)
+	local vol = -1
+	local vehs: { VehInfo } = {}
+	local vehs_by_id: { [string]: VehInfo } = {}
+
 	if #cops == 0 then
 		if active_incident_count > 0 then
 			update_active_incidents(px :: number, py :: number, pz :: number, player_wanted, cops, cops_by_ped, {}, sense_budget)
 		end
-		return
+		if player_wanted > 0 then
+			last_scan_had_supp_cop = false
+			return
+		end
+		-- Supplemental seated cruiser-cop discovery: if LAW::_GET_LAW_PEDS_IN_SPHERE missed a cop
+		-- seated inside a nearby patrol car, probe vehicles at 1.0s when idle (0.25s once a cruiser
+		-- is tracked) and immediately release temporary volume/itemset handles when still 0 cops.
+		if not last_scan_had_supp_cop and elapsed_sec < next_supp_cop_scan_sec then
+			return
+		end
+		vol = ensure_scan_volume(px :: number, py :: number, pz :: number)
+		if vol == -1 then
+			last_scan_had_supp_cop = false
+			next_supp_cop_scan_sec = elapsed_sec + SUPP_COP_IDLE_SCAN_INTERVAL_SEC
+			return
+		end
+		vehs, vehs_by_id = collect_vehicles(vol, player_veh, parked_player_veh)
+		for _, vinfo in vehs do
+			if #cops >= MAX_COPS_PER_SCAN then
+				break
+			end
+			if vinfo.is_law_veh and vinfo.driver ~= nil and cops_by_ped[vinfo.driver] == nil then
+				local before_n = #cops
+				inspect_cop_ped(vinfo.driver, player_ped, partner_ped, player_wanted, cops_by_ped, cops)
+				if #cops > before_n then
+					diag_supplemental_cops += 1
+				end
+			end
+		end
+		if #cops == 0 then
+			last_scan_had_supp_cop = false
+			next_supp_cop_scan_sec = elapsed_sec + SUPP_COP_IDLE_SCAN_INTERVAL_SEC
+			destroy_world_scan_resources(true)
+			return
+		end
+		last_scan_had_supp_cop = true
+	else
+		last_scan_had_supp_cop = false
+		vol = ensure_scan_volume(px :: number, py :: number, pz :: number)
+		if vol == -1 then
+			return
+		end
+		vehs, vehs_by_id = collect_vehicles(vol, player_veh, parked_player_veh)
+		for _, vinfo in vehs do
+			if #cops >= MAX_COPS_PER_SCAN then
+				break
+			end
+			if vinfo.is_law_veh and vinfo.driver ~= nil and cops_by_ped[vinfo.driver] == nil then
+				local before_n = #cops
+				inspect_cop_ped(vinfo.driver, player_ped, partner_ped, player_wanted, cops_by_ped, cops)
+				if #cops > before_n then
+					diag_supplemental_cops += 1
+				end
+			end
+		end
 	end
 
-	local vol = ensure_scan_volume(px :: number, py :: number, pz :: number)
-	if vol == -1 then
-		return
-	end
+	diag_scans_with_cops += 1
 
-	local vehs, vehs_by_id = collect_vehicles(vol, player_veh, parked_player_veh)
 	-- If another living NPC took over last_player_veh (e.g. player rode as passenger in a taxi/NPC car
 	-- or an NPC stole the parked car), stop treating it as the player's car.
 	if parked_player_veh ~= nil then
@@ -2651,7 +3050,7 @@ local function scan_world(player_ped: string)
 			pv_info.is_player_car = false
 		end
 	end
-	local npcs, npcs_by_ped, recent_dead_peds = collect_npcs(vol, player_ped, partner_ped, cops_by_ped, vehs_by_id)
+	local npcs, npcs_by_ped, recent_dead_peds = collect_npcs(vol, player_ped, partner_ped, player_wanted, cops, cops_by_ped, vehs_by_id)
 
 	-- 1. Maintain & escalate/release active incidents first
 	if active_incident_count > 0 then
@@ -2716,6 +3115,7 @@ local function scan_world(player_ped: string)
 			if active_incident_count >= MAX_ACTIVE_INCIDENTS or sense_budget.remaining <= 0 then
 				break
 			end
+			diag_candidates_seen += 1
 			start_incident(cand.npc, cand.tier, cand.reason, cops, sense_budget, cand.crash_victim)
 		end
 	else
@@ -2726,6 +3126,25 @@ local function scan_world(player_ped: string)
 	-- 3. Tier 0 equal gaze & scrutiny for remaining idle on-foot cops
 	if #npcs > 0 then
 		run_tier0_gaze(cops, npcs, sense_budget)
+	end
+
+	-- 4. Periodic 300s changed-only diagnostic summary (zero spam when idle)
+	if (elapsed_sec - diag_last_summary_sec) >= 300.0 then
+		diag_last_summary_sec = elapsed_sec
+		local tot = diag_incidents_started + diag_candidates_seen + diag_supplemental_cops
+		if tot ~= diag_last_summary_total then
+			diag_last_summary_total = tot
+			log_info(
+				string.format(
+					"summary: scans_with_cops=%d supp_cops=%d candidates=%d no_cop=%d started=%d",
+					diag_scans_with_cops,
+					diag_supplemental_cops,
+					diag_candidates_seen,
+					diag_candidates_no_cop,
+					diag_incidents_started
+				)
+			)
+		end
 	end
 end
 
@@ -2820,7 +3239,7 @@ end
 
 log_info(
 	string.format(
-		"loaded v1.4.2 (equal policing Tier 0-3 active; scan=%.2fs, radius=%.0fm, caps=%d/%d/%d, max_incidents=%d, timeout=%.0fs)",
+		"loaded v1.5.0 (equal policing Tier 0-3 active; scan=%.2fs, radius=%.0fm, caps=%d/%d/%d, max_incidents=%d, timeout=%.0fs)",
 		SCAN_INTERVAL_SEC,
 		SCAN_RADIUS_M,
 		MAX_COPS_PER_SCAN,
@@ -2964,5 +3383,19 @@ vise.on_unload(function(reason: string)
 	else
 		teardown_all("shutdown", false, false)
 	end
-	log_info("unloaded (reason=" .. tostring(reason) .. ")")
+	if diag_scans_with_cops > 0 or diag_candidates_seen > 0 or diag_incidents_started > 0 then
+		log_info(
+			string.format(
+				"unloaded (reason=%s, scans_with_cops=%d, supp_cops=%d, candidates=%d, no_cop=%d, started=%d)",
+				tostring(reason),
+				diag_scans_with_cops,
+				diag_supplemental_cops,
+				diag_candidates_seen,
+				diag_candidates_no_cop,
+				diag_incidents_started
+			)
+		)
+	else
+		log_info("unloaded (reason=" .. tostring(reason) .. ")")
+	end
 end)
